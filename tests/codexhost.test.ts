@@ -1,11 +1,18 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { buildHostExtension } from '../scripts/build-host.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { renderDisplayText } from '../src/codexhost/composer.js';
 import { activate, Studio, SETUP, cli, type Runner } from '../src/codexhost/backend.js';
+
+// The sidebar registration test only needs the entry point's signature.
+vi.mock('../src/codexhost/page.mjs', () => ({ mount: vi.fn() }));
+vi.mock('node:fs', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return { ...fs, renameSync: vi.fn(fs.renameSync) };
+});
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -21,7 +28,7 @@ function fixture() {
   const replies = new Map<string, any>();
   const run: Runner = async (args, input) => {
     const [,action,id] = args;
-    const harnessId = id.startsWith('a') ? 'antigravity' : 'claude-code';
+    const harnessId = id.startsWith('a') ? 'antigravity' : id.startsWith('019') ? 'codex' : 'claude-code';
     const base = { threadId:id, harnessId };
     if (action === 'send') {
       sent.push(input!);
@@ -226,6 +233,61 @@ it('hands a persisted story and MVU state from Claude to AGY and back exactly on
   finish('cc1','抵岸。');
   expect((await resumed.sync(cc)).floors.map(f=>f.harness)).toEqual(['claude-code','antigravity','claude-code']);
 });
+it('hands Claude and Antigravity history to Codex, retries across writers, and stops only the Codex turn', async () => {
+  const { dir, cc, run, sent, finish } = fixture();
+  const id = '019ba7cd-013c-7b13-a9ae-16491d5ad191';
+  const model = 'codex/gpt-6.3-astra';
+  const studio = new Studio(dir, async (args, input) => {
+    if (args[0] === 'harness') return { harnessId: args[2], inspection: { status: 'ready',
+      catalog: { models: args[2] === 'codex' ? [{ ref: { id: model }, supportedThinkingOptionIds: ['high'] }] : [] } } };
+    return run(args, input);
+  });
+  expect((await studio.catalog()).harnesses[2]).toEqual({ id: 'codex', ready: true,
+    models: [{ id: model, label: model, thinkingOptions: ['high'] }] });
+  await studio.bind(cc);
+  await studio.start(cc);
+  finish(cc.thread, '出港。<update>[{"op":"add","path":"/票","value":1}]</update>');
+  await studio.sync(cc);
+  const ag = { ...cc, revision: 1, harness: 'antigravity', thread: 'ag1', input: '探路' };
+  await studio.bind(ag);
+  await studio.start(ag);
+  finish(ag.thread, '靠岸。');
+  await studio.sync(ag);
+  const codex = { ...cc, revision: 2, harness: 'codex', thread: 'codex://threads/' + id, input: '登岸' };
+  await studio.bind(codex);
+  await studio.start({ ...codex, thread: 'thread://' + id + '?hostId=local' });
+  ordered(sent[2], ['出港。', '靠岸。', '{"票":1}', '登岸']);
+  finish(id, '抵达。');
+  const relay = await studio.sync(codex);
+  expect(relay.floors.map(f => f.harness)).toEqual(['claude-code', 'antigravity', 'codex']);
+  expect(relay.bindings.codex).toEqual({ thread: id, cursor: 't3' });
+  await studio.start({ ...ag, revision: 3, input: '进城' });
+  finish(ag.thread, '旧城门。<update>[{"op":"replace","path":"/票","value":0}]</update>');
+  const before = await studio.sync(ag);
+  await studio.regenerate({ ...codex, revision: 4 });
+  expect(sent[4]).toContain('进城');
+  expect(sent[4]).toContain('{"票":1}');
+  expect(sent[4]).not.toContain('旧城门。');
+  finish(id, '新城门。<update>[{"op":"remove","path":"/"}]</update>');
+  const saved = await studio.sync(codex);
+  expect(saved.floors).toEqual(before.floors);
+  expect(saved.draft).toMatchObject({ mode: 'regenerate', harness: 'codex', thread: id, turnId: 't5', input: '进城' });
+  expect(() => studio.rollback({ ...saved, keepFloors: 0 })).toThrow(/待处理草稿/);
+  expect(() => studio.editFloor({ ...saved, floorIndex: 1, input: '重写', text: '重写' })).toThrow(/待处理草稿/);
+  const done = await api(dir).call('draft.commit', { id: cc.id, revision: 5, text: saved.draft!.rawText, ignoreUpdate: true });
+  expect(done).toMatchObject({ revision: 6, totalFloors: 4, state: { 票: 1 }, draft: null });
+  expect(done.floors[3]).toMatchObject({ candidateCount: 2, candidateIndex: 1, text: '新城门。', harness: 'codex' });
+  const resumed = new Studio(dir, run);
+  const last = resumed.get(cc).floors.at(-1)!;
+  expect(last).toMatchObject({ thread: id, turnId: 't5', input: '进城' });
+  expect(last.candidates?.map(c => c.state)).toEqual([{ 票: 0 }, { 票: 1 }]);
+  const { pending } = await resumed.start({ ...codex, revision: 6, thread: id });
+  const stopped = await resumed.stop({ id: cc.id, key: pending!.key });
+  expect(stopped.pending).toBeUndefined();
+  expect(stopped.bindings).toEqual({ 'claude-code': { thread: cc.thread, cursor: 't1' },
+    antigravity: { thread: ag.thread, cursor: 't4' } });
+});
+
 it('refuses ordinary threads, mismatched harnesses, invalid references and oversized input', async () => {
   const {studio,cc,sent,replies} = fixture();
   await expect(studio.bind({...cc,thread:'--help'})).rejects.toThrow();
@@ -266,16 +328,241 @@ it('cancels only the pending generation and rejects stale revisions after undo',
   expect(reset.bindings).toEqual({});
   expect(reset.revision).toBe(2);
 });
-it('rejects malformed state updates without committing a floor', async () => {
-  const {studio,cc,finish} = fixture();
+it('saves malformed updates exactly once and accepts a corrected draft after restart', async () => {
+  const {studio,cc,finish,dir} = fixture();
+  await studio.bind(cc);
+  const { pending } = await studio.start(cc);
+  const rawText = '登船<update>bad</update>';
+  finish(cc.thread, rawText);
+  const [saved, again] = await Promise.all([studio.sync(cc), studio.sync(cc)]);
+  expect(again).toBe(saved);
+  expect(saved.floors).toHaveLength(0);
+  expect(saved.initState).toEqual({});
+  expect(saved.pending).toBeUndefined();
+  expect(saved.draft).toStrictEqual({ key: pending!.key, mode: 'append', harness: cc.harness, thread: cc.thread,
+    turnId: 't1', input: cc.input, rawText, proseText: '登船', reason: expect.stringMatching(/状态更新/),
+    matchedLoreCount: 1, durationMs: expect.any(Number) });
+  const p = { ...cc, revision: 1 };
+  await expect(studio.start(p)).rejects.toThrow(/待处理草稿/);
+  expect(() => studio.deleteStory(p)).toThrow(/待处理草稿/);
+  expect(() => studio.configure(p)).toThrow(/待处理草稿/);
+  expect(() => studio.branch(p)).toThrow(/待处理草稿/);
+  expect(() => studio.importChat({ ...p, jsonl: '' })).toThrow(/待处理草稿/);
+  expect(() => studio.patchState({ ...p, state: {} })).toThrow(/待处理草稿/);
+  const { call } = api(dir);
+  const view = await call('get', cc);
+  expect(view).toMatchObject({ pending: null, draft: saved.draft, revision: 1, floors: [], state: {},
+    bindings: { 'claude-code': { cursor: 't1' } } });
+  await expect(call('draft.discard', cc)).rejects.toThrow(/刷新/);
+  await expect(call('draft.commit', { ...cc, text: '旧稿' })).rejects.toThrow(/刷新/);
+  for (const text of ['', '   ', '雪'.repeat(88000), ' '.repeat(262144) + 'a', rawText,
+    '登船<update>[{"op":"add","path":"/_锁","value":1}]</update>']) {
+    await expect(call('draft.commit', { ...p, text })).rejects.toThrow();
+  }
+  expect(await api(dir).call('get', p)).toEqual(view);
+  const text = '登船。<update>[{"op":"add","path":"/票","value":1}]</update>';
+  const committed = await call('draft.commit', { ...p, text, ignoreUpdate: false });
+  expect(committed).toMatchObject({ revision: 2, draft: null, totalFloors: 1, state: { 票: 1 },
+    floors: [{ text: '登船。', input: cc.input, durationMs: saved.draft!.durationMs, matchedLoreCount: 1 }] });
+  const floor = new Studio(dir).get(cc).floors[0];
+  expect(floor).toMatchObject({ thread: cc.thread, turnId: 't1', harness: cc.harness, key: pending!.key });
+  expect(floor).not.toHaveProperty('rawText');
+  await expect(call('draft.commit', { ...committed, text })).rejects.toThrow(/草稿/);
+});
+
+it('strips partial, legacy and stray update tags without applying any patch, retaining memory and base state', async () => {
+  const { studio, cc, finish, dir } = fixture();
+  const p = { ...cc, revision: studio.patchState({ ...cc, state: { 票: 2 } }).revision };
+  await studio.bind(p);
+  await studio.start(p);
+  const rawText = '登船。</update><memory_summary>已登船</memory_summary><UpdateVariable foo>残缺';
+  finish(cc.thread, rawText);
+  const saved = await studio.sync(cc);
+  expect(saved.draft?.proseText).toBe('登船。<memory_summary>已登船</memory_summary>');
+  const { call } = api(dir);
+  const commit = (text: string) => call('draft.commit', { id: cc.id, revision: 2, text, ignoreUpdate: true });
+  await expect(commit('<memory_summary>摘要</memory_summary><update>bad')).rejects.toThrow(/正文为空/);
+  const done = await commit('<update>[{"op":"remove","path":"/票"}]</update>' + rawText);
+  expect(done).toMatchObject({ draft: null, revision: 3, state: { 票: 2 },
+    floors: [{ text: '登船。', memorySummary: '已登船' }] });
+  expect(await api(dir).call('get', cc)).toEqual(done);
+});
+
+it('retains the pending turn for empty or oversized replies and unbinds on draft discard', async () => {
+  const { studio, cc, finish, dir } = fixture();
+  await studio.bind(cc);
+  const { pending } = await studio.start(cc);
+  for (const text of ['  ', '雪'.repeat(88000) + '<update>bad']) {
+    finish(cc.thread, text);
+    await expect(studio.sync(cc)).rejects.toThrow();
+    expect(studio.get(cc).pending).toBe(pending);
+    expect(studio.get(cc).draft).toBeUndefined();
+  }
+  finish(cc.thread, '<update>' + 'x'.repeat(256 * 1024 - 8));
+  const draft = await studio.sync(cc);
+  expect(draft.draft?.proseText).toBe('');
+  const { call } = api(dir);
+  const result = await call('draft.discard', { id: cc.id, revision: 1 });
+  expect(result).toMatchObject({ revision: 2, pending: null, draft: null, floors: [] });
+  expect(result.bindings).toEqual({});
+  expect(await api(dir).call('get', cc)).toEqual(result);
+});
+
+it('keeps the draft editable if an escaped floor and its display text exceed the IPC limit', async () => {
+  const { studio, cc, finish, dir } = fixture();
   await studio.bind(cc);
   await studio.start(cc);
-  finish('cc1','登船<update>bad</update>');
-  await expect(studio.sync(cc)).rejects.toThrow();
-  expect(studio.get(cc).floors).toHaveLength(0);
+  finish(cc.thread, '出航。<update>bad');
+  const saved = await studio.sync(cc);
+  const { call } = api(dir);
+  const p = { id: cc.id, revision: saved.revision, ignoreUpdate: true };
+  await expect(call('draft.commit', { ...p, text: '\u0001'.repeat(200000) })).rejects.toThrow(/2 MiB/);
+  const view = await api(dir).call('get', cc);
+  expect(view.draft).toEqual(saved.draft);
+  expect(view.floors).toHaveLength(0);
+  const done = await call('draft.commit', { ...p, text: view.draft.proseText });
+  expect(done.floors[0].text).toBe('出航。');
+  expect(Buffer.byteLength(JSON.stringify(done))).toBeLessThan(2 * 1024 * 1024);
+});
+
+it('persists approval once and clears it on running or direct completion', async () => {
+  const { studio, cc, replies, run, finish, dir } = fixture();
+  await studio.bind(cc);
+  await studio.start(cc);
+  const reply = replies.get(cc.thread);
+  reply.pendingQuestions = [{ private: 'secret' }];
+  const blocked = await studio.sync(cc);
+  expect(blocked.pending?.blockedReason).toBe('approval');
+  expect(await studio.sync(cc)).toBe(blocked);
+  const resumed = new Studio(dir, run);
+  expect(resumed.view(resumed.get(cc)).pending?.blockedReason).toBe('approval');
+  expect(readFileSync(join(dir, 'stories-v1.json'), 'utf8')).not.toContain('secret');
+  reply.pendingQuestions = [];
+  expect((await resumed.sync(cc)).pending).not.toHaveProperty('blockedReason');
+  reply.pendingQuestions = [{}];
+  await resumed.sync(cc);
+  finish(cc.thread, '已获批准。');
+  const done = await resumed.sync(cc);
+  expect(done.revision).toBe(1);
+  expect(done.pending).toBeUndefined();
+  expect(done.floors[0]).not.toHaveProperty('blockedReason');
+  expect(done.floors[0].text).toBe('已获批准。');
+});
+
+it('clears stale approval even on empty completion and lets the writer supply missing prose', async () => {
+  const { studio, cc, replies, run, finish, dir } = fixture();
+  await studio.bind(cc);
+  await studio.start(cc);
+  replies.get(cc.thread).pendingQuestions = [{}];
+  await studio.sync(cc);
+  finish(cc.thread, ' ');
+  await expect(studio.sync(cc)).rejects.toThrow(/最终正文/);
+  const resumed = new Studio(dir, run);
+  expect(resumed.get(cc).pending).not.toHaveProperty('blockedReason');
+  const update = '<update>[{"op":"add","path":"/灯","value":1}]</update>';
+  finish(cc.thread, update);
+  const saved = await resumed.sync(cc);
+  expect(saved.draft).toMatchObject({ rawText: update, proseText: '' });
+  expect(saved.initState).toEqual({});
+  expect(saved.floors).toHaveLength(0);
+  expect(resumed.commitDraft({ ...saved, text: '点灯。' + update }).floors[0].state).toEqual({ 灯: 1 });
 });
 it('reports CLI errors without leaking arguments', async () => {
   await expect(cli('/does/not/exist')(['secret'])).rejects.toThrow(/CodexHost/);
+});
+
+it.each([
+  ['THREAD_BUSY', '写作会话正忙，请稍候或在原会话确认上一轮已结束。'],
+  ['THREAD_NOT_FOUND', '找不到该写作会话，请核对链接或重新绑定。'],
+  ['NOT_FOUND', '找不到该写作会话，请核对链接或重新绑定。'],
+  ['RUNTIME_UNREACHABLE', '无法连接本机 CodexHost 服务，请确认 CodexHost 正在运行。'],
+  ['UNKNOWN_ERROR', 'CodexHost 连接失败（UNKNOWN_ERROR），请检查本机服务和会话。'],
+  ['bad secret', 'CodexHost 连接失败（CLI），请检查本机服务和会话。'],
+])('maps CLI failure %s without echoing stderr or arguments', async (code, message) => {
+  const script = 'console.error(JSON.stringify({error:{code:process.argv[1],message:"sensitive stderr"}}));process.exitCode=1';
+  await expect(cli(process.execPath)(['-e', script, '--', code, 'private-argument'])).rejects.toMatchObject({ message });
+});
+
+it('recovers read-only path failures through the sync RPC without committing earlier valid operations', async () => {
+  const { studio, dir, cc } = fixture();
+  await studio.bind(cc);
+  await studio.start(cc);
+  const text = '登船。<update>[{"op":"add","path":"/船","value":1},{"op":"add","path":"/_locked","value":1}]</update>';
+  const reply = { threadId: cc.thread, harnessId: cc.harness, status: 'completed',
+    turn: { turnId: 't1', status: 'completed' }, result: { availability: 'available', text } };
+  const fake = join(dir, 'mock-cli');
+  writeFileSync(fake, '#!/usr/bin/env node\nconsole.log(JSON.stringify(' + JSON.stringify(reply) + '));\n', { mode: 0o700 });
+  vi.stubEnv('CODEXHOST_CLI_PATH', fake);
+  try {
+    const { call } = api(dir);
+    const view = await call('sync', cc);
+    expect(view).toMatchObject({ pending: null, revision: 1, floors: [],
+      draft: { rawText: text, proseText: '登船。', reason: expect.stringContaining('只读') } });
+    expect(view.state).toEqual({});
+    expect(await call('sync', cc)).toEqual(view);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it.each([
+  ['{"truncated":', '坏数据\n'],
+  ['{}', 'null'],
+  ['null', '{"personas":{}}'],
+  ['"not an array"', '{"personas":[]}'],
+])('recovers invalid JSON or structure from %s and %s with private byte-exact backups', async (stories, library) => {
+  const { dir } = fixture();
+  const originals = { 'stories-v1': stories, 'library-v1': library };
+  for (const [base, raw] of Object.entries(originals)) {
+    const file = join(dir, base + '.json');
+    writeFileSync(file, raw);
+    chmodSync(file, 0o644);
+  }
+  const index = await api(dir).call('library');
+  expect(index.stories).toEqual([]);
+  expect(index.personas).toEqual([{ id: 'default', name: '旅人', description: '' }]);
+  expect(index.warnings).toHaveLength(2);
+  expect(index.warnings.join('')).not.toContain(dir);
+  for (const [base, raw] of Object.entries(originals)) {
+    const backups = readdirSync(dir).filter(name => name.startsWith(base + '.corrupt-'));
+    expect(backups).toHaveLength(1);
+    const [backup] = backups;
+    expect(backup).toMatch(/\.corrupt-\d+-[a-f0-9]{8}\.json$/);
+    expect(index.warnings).toContain('检测到 ' + base + '.json 损坏，已自动备份为 ' + backup + ' 并恢复空白启动。');
+    expect(readFileSync(join(dir, backup))).toEqual(Buffer.from(raw));
+    for (const name of [backup, base + '.json']) expect(statSync(join(dir, name)).mode & 0o777).toBe(0o600);
+  }
+  expect(JSON.parse(readFileSync(join(dir, 'stories-v1.json'), 'utf8'))).toEqual([]);
+  expect(JSON.parse(readFileSync(join(dir, 'library-v1.json'), 'utf8')).personas).toEqual(index.personas);
+  expect(await api(dir).call('library')).toEqual({ ...index, warnings: [] });
+});
+
+it('copies the original bytes before resetting a corrupt archive if backup rename fails', () => {
+  const { dir } = fixture();
+  const path = join(dir, 'stories-v1.json');
+  const raw = Buffer.from([0xff, 0x00, 0x7b]);
+  writeFileSync(path, raw);
+  vi.mocked(renameSync).mockImplementationOnce(() => { throw Error('rename failed'); });
+  const studio = new Studio(dir);
+  expect(studio.library().warnings).toHaveLength(1);
+  const backup = readdirSync(dir).find(name => name.startsWith('stories-v1.corrupt-'))!;
+  expect(readFileSync(join(dir, backup))).toEqual(raw);
+  expect(statSync(join(dir, backup)).mode & 0o777).toBe(0o600);
+  expect(readFileSync(path, 'utf8')).toBe('[]');
+});
+
+it('keeps an intact story readable after its resource library is reset', async () => {
+  const { studio, cc, dir } = fixture();
+  const preset = studio.importPreset({ json: '{"main_prompt":"序"}' });
+  const book = studio.importLorebook({ json: '{"entries":[]}' });
+  const persona = studio.savePersona({ name: '行者', description: '故人' });
+  const story = studio.configure({ ...cc, presetId: preset.id, personaId: persona.id, lorebookIds: [book.id] });
+  studio.patchState({ ...story, state: { 灯: 1 } });
+  writeFileSync(join(dir, 'library-v1.json'), '{}');
+  const { call } = api(dir);
+  expect((await call('library')).warnings).toHaveLength(1);
+  expect(await call('get', cc)).toMatchObject({ name: '青禾', player: '行者', state: { 灯: 1 },
+    personaId: null, presetId: null, lorebookIds: [] });
 });
 
 it('exposes a narrow Web API and returns plain serializable snapshots', async () => {
@@ -319,21 +606,21 @@ function ordered(text: string, parts: string[]) {
   }
 }
 
-it('exposes exactly the 11 original, 17 workshop and 9 playthrough RPCs and initializes private JSON files', async () => {
+it('exposes exactly the 37 existing and 2 draft RPCs and initializes private JSON files', async () => {
   const { dir } = fixture();
   const { names, call } = api(dir);
-  expect(names).toHaveLength(37);
+  expect(names).toHaveLength(39);
   expect(names.sort()).toEqual([
     'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
     'catalog', 'previewDetail', 'story.configure', 'preset.import', 'preset.get', 'preset.togglePrompt',
     'preset.delete', 'lorebook.import', 'lorebook.get', 'lorebook.toggleEntry', 'lorebook.delete',
     'persona.save', 'persona.activate', 'persona.delete', 'regex.import', 'regex.toggle', 'regex.delete',
     'story.branch', 'story.delete', 'story.rollback', 'floor.edit', 'regenerate', 'floor.selectCandidate',
-    'state.patch', 'story.importChat', 'story.export',
+    'state.patch', 'story.importChat', 'story.export', 'draft.commit', 'draft.discard',
   ].sort());
   expect(await call('library')).toMatchObject({
     stories: [{ name: '青禾', count: 0, presetId: null }], setup: SETUP,
-    presets: [], lorebooks: [], regexScripts: [], activePersonaId: 'default',
+    warnings: [], presets: [], lorebooks: [], regexScripts: [], activePersonaId: 'default',
     personas: [{ id: 'default', name: '旅人', description: '' }],
   });
   for (const name of ['stories-v1.json', 'library-v1.json'])
@@ -848,10 +1135,15 @@ it('uses patched initState on first-floor retries and retains every candidate af
   const before = structuredClone(studio.get(cc).floors);
   expect(before[0].candidates?.map(c => c.text)).toEqual(['原文。', '重抽2', '重抽3']);
   expect(before[0].state).toEqual({ 灯: 1 });
-  const { pending } = await studio.regenerate({ ...cc, revision: 4 });
+  await studio.regenerate({ ...cc, revision: 4 });
   finish(cc.thread, '坏结果<update>invalid</update>');
-  await expect(studio.sync(cc)).rejects.toThrow(/未写入/);
-  expect(studio.discard({ id: cc.id, key: pending!.key }).floors).toStrictEqual(before);
+  const saved = await studio.sync(cc);
+  expect(saved.draft?.mode).toBe('regenerate');
+  expect(saved.floors).toStrictEqual(before);
+  const discarded = studio.discardDraft(saved);
+  expect(discarded.floors).toStrictEqual(before);
+  expect(discarded.bindings).toEqual({});
+  expect(discarded.revision).toBe(6);
 });
 
 it.each(['stop', 'discard'] as const)('keeps the last floor intact on regenerate %s', async action => {

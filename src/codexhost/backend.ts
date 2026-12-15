@@ -14,7 +14,7 @@ import { composePrompt, macroContext, renderDisplayText, renderOpening, resolveI
   VIEW_LIMIT, viewError } from './composer.js';
 import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrary, readStories,
   resources, storeCard, storyDefaults, writeJson,
-  type Floor, type Harness, type Library, type Pending, type Persona, type Story } from './store.js';
+  type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story } from './store.js';
 
 export const SETUP = '酒馆专用会话，请仅回复「就绪」，不要调用工具。';
 type Reply = {
@@ -58,8 +58,14 @@ export function cli(executable = process.env.CODEXHOST_CLI_PATH || (existsSync(m
           let code = 'CLI';
           try {
             const name = JSON.parse(stderr).error.code;
-            if (/^[A-Z_]{2,48}$/.test(name)) code = name;
+            if (typeof name === 'string' && /^[A-Z_]{2,48}$/.test(name)) code = name;
           } catch { /* Never expose command arguments or stderr to the page. */ }
+          switch (code) {
+            case 'THREAD_BUSY': return reject(new Error('写作会话正忙，请稍候或在原会话确认上一轮已结束。'));
+            case 'THREAD_NOT_FOUND':
+            case 'NOT_FOUND': return reject(new Error('找不到该写作会话，请核对链接或重新绑定。'));
+            case 'RUNTIME_UNREACHABLE': return reject(new Error('无法连接本机 CodexHost 服务，请确认 CodexHost 正在运行。'));
+          }
           return reject(new Error('CodexHost 连接失败（' + code + '），请检查本机服务和会话。'));
         }
         try { resolve(JSON.parse(stdout)); }
@@ -81,6 +87,8 @@ type Import = { json: string; name?: string };
 type Ref = { id: string };
 
 const IPC_LIMIT = 2 * 1024 * 1024;
+const REPLY_LIMIT = 256 * 1024;
+const DRAFT_BLOCKED = '当前有待处理草稿，请先提交或放弃。';
 const TRANSFER_LIMIT = 1.5 * 1024 * 1024;
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
@@ -176,29 +184,60 @@ function narrative(raw: string) {
   const { summary, strippedText, matchedTag } = extractMemorySummary(raw);
   const text = (matchedTag !== 'memory_summary' && /<memory_summary\b/i.test(raw)
     ? stripMemorySummaryTags(raw) : strippedText).trim();
-  if (!text) throw Error('正文为空，未写入。');
+  if (!text) throw new FloorError('正文为空，未写入。');
   return { text, memorySummary: summary || undefined };
 }
 
-function parseFloor(baseState: Story['initState'], pending: Pending, text: string): Floor {
-  const invalid = () => Error('状态更新格式有误，未写入。可在原线程检查结果或放弃本轮。');
+function stripUpdates(text: string) {
+  return text.replace(/<update(?:variable)?\b[\s\S]*?(?:<\/update(?:variable)?>|$)/gi, '')
+    .replace(/<\/update(?:variable)?>/gi, '').trim();
+}
+
+class FloorError extends Error {
+  constructor(message = '状态更新格式或路径有误，未写入。请修正更新或仅保留正文。', readonly protectedPath = false) {
+    super(message);
+  }
+}
+
+type Turn = Omit<Draft, 'mode' | 'rawText' | 'proseText' | 'reason'> & { startedAt?: number };
+
+function parseFloor(baseState: Story['initState'], turn: Turn, text: string): Floor {
+  const tagCount = text.match(/<\/?update(?:variable)?\b/gi)?.length ?? 0;
+  if (tagCount && tagCount !== 2) throw new FloorError();
   const blocks = [...text.matchAll(/<update>([\s\S]*?)<\/update>/gi)];
-  if ((text.match(/<\/?update(?:variable)?\b/gi)?.length ?? 0) !== blocks.length*2 || blocks.length>1) throw invalid();
+  if (tagCount !== blocks.length * 2) throw new FloorError();
   let count = 0;
   if (blocks.length) {
     let ops;
-    try { ops = JSON.parse(blocks[0][1]); } catch { throw invalid(); }
+    try { ops = JSON.parse(blocks[0][1]); } catch { throw new FloorError(); }
     if (!Array.isArray(ops) || ops.some(op=>!op || !['add','replace','remove'].includes(op.op) ||
       typeof op.path!=='string' || !op.path.startsWith('/') || /__proto__|constructor|prototype/.test(op.path) ||
-      (op.op !== 'remove' && !Object.hasOwn(op,'value')))) throw invalid();
+      (op.op !== 'remove' && !Object.hasOwn(op,'value')))) throw new FloorError();
     count=ops.length;
   }
   const update = applyMvuUpdates(baseState, text);
-  if (update.appliedCount!==count || update.rejectedPaths.length) throw invalid();
-  if (Buffer.byteLength(JSON.stringify(update.statData))+Buffer.byteLength(text)>256*1024) throw Error('结果过大，未写入。');
-  const { mode, stopping, ...turn } = pending;
-  return {...turn,...narrative(update.cleanedText),state:update.statData,
-    ...(pending.startedAt !== undefined ? {durationMs:Math.max(0, Date.now() - pending.startedAt)} : {})};
+  if (update.rejectedPaths.some(path => path.split('/').some(segment => segment.startsWith('_'))))
+    throw new FloorError('状态更新包含只读路径，未写入。请移除该操作或仅保留正文。', true);
+  if (update.appliedCount !== count || update.rejectedPaths.length) throw new FloorError();
+  if (jsonBytes(update.statData) + Buffer.byteLength(text) > REPLY_LIMIT)
+    throw new FloorError('结果过大，未写入。请精简正文或状态更新。');
+  return { ...turn, ...narrative(update.cleanedText), state: update.statData };
+}
+
+function completedFloors(s: Story, mode: Draft['mode'], turn: Turn, text: string, ignoreUpdate = false) {
+  const floors = s.floors.slice();
+  const previous = mode === 'regenerate' ? floors.pop() : undefined;
+  const baseState = floors.at(-1)?.state ?? s.initState;
+  const floor = ignoreUpdate
+    ? { ...turn, ...narrative(stripUpdates(text)), state: baseState }
+    : parseFloor(baseState, turn, text);
+  if (previous) {
+    const candidates = [...candidatesOf(previous), ...candidatesOf(floor)];
+    floors.push(activateCandidate(floor, candidates, candidates.length - 1));
+  } else {
+    floors.push(floor);
+  }
+  return floors;
 }
 
 type Preset = Library['presets'][number];
@@ -230,13 +269,23 @@ export class Studio {
   private stories: Story[];
   private readonly libraryFile: string;
   private data: Library;
+  private readonly warnings: string[] = [];
   private readonly activeStops = new Set<string>();
   constructor(dir:string, private run: Runner = cli()) {
     mkdirSync(dir,{recursive:true});
     this.file=join(dir,'stories-v1.json');
     this.libraryFile = join(dir, 'library-v1.json');
-    this.stories = readStories(this.file);
-    this.data = readLibrary(this.libraryFile);
+    this.stories = readStories(this.file, this.warnings);
+    this.data = readLibrary(this.libraryFile, this.warnings);
+    // A recovered library may no longer contain resources referenced by intact stories.
+    const presets = new Set(this.data.presets.map(p => p.id));
+    const books = new Set(this.data.lorebooks.map(b => b.id));
+    const personas = new Set(this.data.personas.map(p => p.id));
+    for (const s of this.stories) {
+      if (s.presetId !== null && !presets.has(s.presetId)) s.presetId = null;
+      if (s.personaId !== null && !personas.has(s.personaId)) s.personaId = null;
+      s.lorebookIds = s.lorebookIds.filter(id => books.has(id));
+    }
   }
   private save(story: Story) {
     const next = [story, ...this.stories.filter(s => s.id !== story.id)];
@@ -260,7 +309,7 @@ export class Studio {
   }
   library() {
     return {
-      stories: this.list(), setup: SETUP, ...this.presetList(), ...this.lorebookList(),
+      stories: this.list(), setup: SETUP, warnings: [...this.warnings], ...this.presetList(), ...this.lorebookList(),
       ...this.personaList(), ...this.regexList(),
     };
   }
@@ -273,7 +322,7 @@ export class Studio {
         const revised = { ...next, revision: s.revision + 1 };
         // A dispatched turn already has a baseline. Do not reinitialize it or
         // include its pending input and archive in the initial snapshot guard.
-        if (s.pending || s.floors.length) {
+        if (s.pending || s.draft || s.floors.length) {
           if (s.personaId !== null && next.personaId === s.personaId && changes.personas)
             this.checkInitialView(revised, data);
           return revised;
@@ -400,7 +449,7 @@ export class Studio {
     return (await this.catalog()).harnesses.filter(h => h.ready).map(h => h.id);
   }
   private checkInitialView(s: Story, data: Library) {
-    const initial = view({ ...s, pending: undefined, floors: [] }, data);
+    const initial = view({ ...s, pending: undefined, draft: undefined, floors: [] }, data);
     if (Buffer.byteLength(JSON.stringify(initial)) > VIEW_LIMIT) throw viewError();
   }
   private prepare(s: Story, data = this.data) {
@@ -471,6 +520,7 @@ export class Studio {
   }
   private idle(p: Revision) {
     const s=this.get(p);
+    if (s.draft) throw Error(DRAFT_BLOCKED);
     if (s.pending || s.revision!==p.revision) throw Error('存档正在生成或已更新，请刷新。');
     return s;
   }
@@ -494,6 +544,7 @@ export class Studio {
   }
   deleteStory(p: Ref) {
     const s = this.get(p);
+    if (s.draft) throw Error(DRAFT_BLOCKED);
     if (s.pending) throw Error('请先停止或放弃当前生成，再删除周目。');
     const next = this.stories.filter(x => x !== s);
     const response = checkedResponse({ deletedId: s.id, stories: this.list(next) });
@@ -596,7 +647,7 @@ export class Studio {
     if (reply.turn?.turnId!==req.turnId) throw Error('线程已切换回合，拒绝写入或取消。');
     return reply;
   }
-  async sync(p:{id:string}) {
+  async sync(p: Ref, { recoverProtectedPaths = false } = {}) {
     const run = rpcRunner(this.run);
     const s = this.get(p), req = s.pending;
     if (!req) return s;
@@ -609,21 +660,57 @@ export class Studio {
     // Reference cleanup keeps the pending object. Stop, discard and commit replace it.
     const current = this.get(p);
     if (current.pending !== req) return current;
-    if (reply.pendingQuestions?.length) throw Error('请在写作线程处理待确认事项。');
-    if (reply.status==='running') return current;
+    if (reply.pendingQuestions?.length) {
+      if (req.blockedReason === 'approval') return current;
+      return this.save({ ...current, pending: { ...req, blockedReason: 'approval' } });
+    }
+    if (req.blockedReason && (reply.status === 'running' || reply.status === 'completed')) {
+      const { blockedReason, ...pending } = req;
+      this.save({ ...current, pending });
+    }
+    if (reply.status === 'running') return this.get(p);
     if (reply.status!=='completed' || reply.turn?.status!=='completed' ||
         reply.result?.availability!=='available' || !reply.result.text?.trim()) throw Error('未取得成功的最终正文，未写入。');
-    const floors = current.floors.slice();
-    const previous = req.mode === 'regenerate' ? floors.pop() : undefined;
-    const floor = parseFloor(floors.at(-1)?.state ?? current.initState, req, reply.result.text);
-    if (previous) {
-      const candidates = [...candidatesOf(previous), ...candidatesOf(floor)];
-      floors.push(activateCandidate(previous, candidates, candidates.length - 1));
-    } else {
-      floors.push(floor);
+    const rawText = reply.result.text;
+    if (Buffer.byteLength(rawText) > REPLY_LIMIT) throw Error('结果超过 256 KiB，未写入。');
+    const { key, harness, thread, turnId, input, matchedLoreCount, mode = 'append', startedAt } = req;
+    const turn: Turn = { key, harness, thread, turnId, input,
+      ...(matchedLoreCount === undefined ? {} : { matchedLoreCount }),
+      ...(startedAt === undefined ? {} : { durationMs: Math.max(0, Date.now() - startedAt) }) };
+    const next = { ...current, pending: undefined, revision: current.revision + 1,
+      bindings: { ...current.bindings, [harness]: { thread, cursor: turnId } } };
+    let floors;
+    try {
+      floors = completedFloors(current, mode, { ...turn, startedAt }, rawText);
+    } catch (error) {
+      if (!(error instanceof FloorError) || !/<\/?update(?:variable)?\b/i.test(rawText)) throw error;
+      // Direct Studio callers can still retry a rejected read-only write on the same turn.
+      if (error.protectedPath && !recoverProtectedPaths) throw error;
+      const draft: Draft = { ...turn, mode, rawText, proseText: stripUpdates(rawText), reason: error.message };
+      return this.save({ ...next, draft });
     }
-    return this.save({...current,pending:undefined,revision:current.revision+1,floors,
-      bindings:{...current.bindings,[req.harness]:{thread:req.thread,cursor:req.turnId}}});
+    return this.save({ ...next, floors });
+  }
+  private currentDraft(p: Revision) {
+    const story = this.get(p);
+    if (story.pending || !story.draft || story.revision !== p.revision) throw Error('草稿不存在或存档已更新，请刷新。');
+    return { story, draft: story.draft };
+  }
+  commitDraft(p: Revision & { text: string; ignoreUpdate?: boolean }) {
+    const { story, draft } = this.currentDraft(p);
+    if (typeof p.text !== 'string' || !p.text.trim() || Buffer.byteLength(p.text) > REPLY_LIMIT)
+      throw Error('草稿不能为空或超过 256 KiB。');
+    const { mode, rawText, proseText, reason, ...turn } = draft;
+    const floors = completedFloors(story, mode, turn, p.text, p.ignoreUpdate === true);
+    const next = { ...story, floors, draft: undefined, revision: story.revision + 1 };
+    checkedResponse(this.view(next));
+    return this.save(next);
+  }
+  discardDraft(p: Revision) {
+    const { story, draft } = this.currentDraft(p);
+    const bindings = { ...story.bindings };
+    delete bindings[draft.harness];
+    return this.save({ ...story, bindings, draft: undefined, revision: story.revision + 1 });
   }
   async stop(p:{id:string;key?:string}) {
     const run = rpcRunner(this.run);
@@ -742,7 +829,8 @@ function view(s: Story, data: Library) {
     id: s.id, name: card.name, opening, player: s.player, revision: s.revision,
     cardId: s.cardId, playthroughName: s.playthroughName, preferredHarness: s.preferredHarness,
     memoryEnabled: s.memoryEnabled, recentFullFloors: s.recentFullFloors,
-    bindings: s.bindings, pending: s.pending ?? null, floors, state: s.floors.at(-1)?.state ?? s.initState,
+    bindings: s.bindings, pending: s.pending ?? null, draft: s.draft ?? null,
+    floors, state: s.floors.at(-1)?.state ?? s.initState,
     totalFloors: s.floors.length, personaId: s.personaId, personaDescription: persona,
     greetingIndex: s.greetingIndex, greetingCount: 1 + (card.alternateGreetings?.length ?? 0),
     presetId: s.presetId, lorebookIds: s.lorebookIds, authorsNote: s.authorsNote,
@@ -795,7 +883,10 @@ export function activate(ctx: Context) {
   register('state.patch', studio.patchState, s => studio.view(s));
   register('story.importChat', studio.importChat);
   register('story.export', studio.exportStory);
-  for (const action of ['get','bind','start','regenerate','sync','stop','discard','undo'] as const) {
+  register('draft.commit', studio.commitDraft, s => studio.view(s));
+  register('draft.discard', studio.discardDraft, s => studio.view(s));
+  register('sync', async (p: Ref) => studio.view(await studio.sync(p, { recoverProtectedPaths: true })));
+  for (const action of ['get','bind','start','regenerate','stop','discard','undo'] as const) {
     ctx.handle(action, async p=>{
       const params=p as Selection & {key:string};
       if (action==='stop' && !params.key) throw Error('缺少回合标识。');

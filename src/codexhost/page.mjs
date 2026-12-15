@@ -29,6 +29,7 @@ const MAX_NAME_CHARS = 64;
 const MAX_PERSONA_BYTES = 8 * 1024;
 const PROMPT_BUDGET = 256 * 1024; // the context size the preview gauge measures against
 const POLL_MS = 2500;
+const ASK_POLL_MS = 6000; // a turn held for approval is re-read gently; returning to the page reads it at once
 const CUSTOM = '__custom__';
 const MAX_CHAT_BYTES = 1.4 * 1024 * 1024; // a SillyTavern .jsonl crosses the same 2 MiB Host IPC limit as a card
 const MAX_STATE_BYTES = 128 * 1024;
@@ -63,6 +64,13 @@ const isStage3 = (story) => typeof story?.playthroughName === 'string' || typeof
 const runName = (item) => (typeof item?.playthroughName === 'string' && item.playthroughName.trim()) || DEFAULT_RUN;
 const hasBindings = (story) => Object.values(story?.bindings ?? {}).some(Boolean);
 const isRedraft = (pending) => pending?.mode === 'regenerate';
+// Stage-four backends: a turn can be held for approval, and an unreadable reply is kept as a draft.
+const isAsking = (pending) => pending?.blockedReason === 'approval';
+const draftOf = (story) => (story?.draft && typeof story.draft === 'object' ? story.draft : null);
+const draftKey = (draft) => (typeof draft?.key === 'string' && draft.key) || String(draft?.rawText ?? '');
+const draftRaw = (draft) => (typeof draft?.rawText === 'string' ? draft.rawText : String(draft?.proseText ?? ''));
+// A pending turn or an unresolved draft both freeze the floors, the settings and the dock.
+const held = (story) => Boolean(story?.pending) || Boolean(draftOf(story));
 const candidateTotal = (floor) => Math.max(1, Math.floor(Number(floor?.candidateCount)) || 1);
 const candidateAt = (floor) => Math.min(candidateTotal(floor) - 1, Math.max(0, Math.floor(Number(floor?.candidateIndex)) || 0));
 const candidateMeta = (floor, at) => list(floor?.candidates).find((c) => Number(c?.index) === at) ?? list(floor?.candidates)[at] ?? null;
@@ -313,6 +321,12 @@ export function mount(container, api, context) {
     edit: null, // { id, index, input, text, baseInput, baseText } floor being rewritten
     floorAsk: null, // { id, index, kind: 'rollback' | 'candidate', to, back } inline confirmation under a floor
     stateEdit: null, // { id, text, base } MVU state as JSON
+    draftEdit: new Map(), // story id -> { key, base, text } the reply draft being repaired; survives rebuilds
+    draftAsk: null, // { id, key } inline confirmation before a draft is discarded
+    salvaging: null, // 'fix' | 'prose' | 'discard' while a draft call is in flight
+    reading: false, // a manual re-read of a turn held for approval is in flight
+    warnings: [], // library.warnings: damaged files the backend backed up
+    warnSeen: '', // the warnings the reader dismissed with 知道了
     importFile: null,
     importPlayer: '',
     importPersona: null, // persona id, CUSTOM, or null to follow the default persona
@@ -336,6 +350,8 @@ export function mount(container, api, context) {
   let disposed = false;
   let pollTimer = 0;
   let polling = false;
+  let inflight = null;
+  let nudgedAt = 0;
   let copyTimer = 0;
   let libTimer = 0;
   let reqSeq = 0;
@@ -348,7 +364,7 @@ export function mount(container, api, context) {
 
   const root = h('div', { class: 'ts-root', lang: 'zh-CN' });
   const header = h('header', { class: 'ts-head' });
-  const scroller = h('main', { class: 'ts-scroll', tabindex: '0', 'aria-label': '故事正文' });
+  const scroller = h('main', { class: 'ts-scroll', tabindex: '0', 'aria-label': '故事正文', 'data-focus': 'manuscript' });
   const dock = h('footer', { class: 'ts-dock' });
   const sheet = h('section', { class: 'ts-sheet', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': `ts-sheet-${uid}` });
   const deskHead = h('div', { class: 'ts-desk-head' });
@@ -431,6 +447,8 @@ export function mount(container, api, context) {
     const story = state.story;
     if (!story) return HANDS[0].id;
     if (story.pending) return story.pending.harness;
+    const draft = draftOf(story);
+    if (draft && typeof draft.harness === 'string' && draft.harness) return draft.harness;
     const chosen = state.hands.get(story.id);
     if (chosen && usable(chosen)) return chosen;
     return defaultHand(story);
@@ -492,9 +510,16 @@ export function mount(container, api, context) {
     const edit = state.edit;
     if (edit && (edit.id !== view.id || !has(edit.index))) state.edit = null;
     const ask = state.floorAsk;
-    if (ask && (ask.id !== view.id || view.pending || !has(ask.index)
+    if (ask && (ask.id !== view.id || held(view) || !has(ask.index)
       || (ask.kind === 'rollback' && ask.index >= lastIndex(view)))) state.floorAsk = null;
     if (state.stateEdit && state.stateEdit.id !== view.id) state.stateEdit = null;
+    // A repaired draft is kept per story until that exact draft is committed or discarded.
+    const draft = draftOf(view);
+    const kept = state.draftEdit.get(view.id);
+    if (kept && (!draft || kept.key !== draftKey(draft))) state.draftEdit.delete(view.id);
+    const dropAsk = state.draftAsk;
+    if (dropAsk && (dropAsk.id !== view.id || !draft || dropAsk.key !== draftKey(draft))) state.draftAsk = null;
+    if (draft) state.confirmUndo = false;
   }
 
   // Accepts library() and every workshop response; only the lists present are replaced.
@@ -506,7 +531,20 @@ export function mount(container, api, context) {
     if (Array.isArray(result.personas)) lib.personas = result.personas;
     if (typeof result.activePersonaId === 'string') lib.activePersonaId = result.activePersonaId;
     if (Array.isArray(result.regexScripts)) lib.regexScripts = result.regexScripts;
+    // Older backends send no warnings; workshop responses leave the last library() reading alone.
+    if (Array.isArray(result.warnings)) {
+      state.warnings = result.warnings.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim());
+    }
     state.libRev += 1;
+  }
+
+  const warnSignature = () => state.warnings.join('\n');
+  const showWarnings = () => state.warnings.length > 0 && state.warnSeen !== warnSignature();
+
+  function dismissWarnings() {
+    state.warnSeen = warnSignature();
+    focusNext = state.view === 'reader' && state.story ? 'manuscript' : 'file';
+    render();
   }
 
   function selection(extra) {
@@ -566,29 +604,43 @@ export function mount(container, api, context) {
 
   // ---------- polling a pending turn
 
-  function schedulePoll(delay = POLL_MS) {
+  // Without an explicit delay, a turn held for approval is re-read at the gentler pace.
+  function schedulePoll(delay) {
     win.clearTimeout(pollTimer);
     pollTimer = 0;
     const pending = state.story?.pending;
     if (disposed || !pending || !pending.turnId || pending.stopping || state.syncError) return;
-    pollTimer = win.setTimeout(pollOnce, doc.hidden ? delay * 3 : delay);
+    const wait = delay ?? (isAsking(pending) ? ASK_POLL_MS : POLL_MS);
+    pollTimer = win.setTimeout(pollOnce, doc.hidden ? wait * 3 : wait);
   }
 
-  async function pollOnce() {
+  // A read already in flight is shared, so 继续读取 waits for it instead of reporting too early.
+  function pollOnce() {
     pollTimer = 0;
+    if (!polling) inflight = readPending();
+    return inflight;
+  }
+
+  async function readPending() {
     const before = state.story;
     if (disposed || !before?.pending) return;
-    if (state.busy || polling) return schedulePoll();
+    if (state.busy) return schedulePoll();
     polling = true;
     let changed = false;
     try {
       const { view, seq } = await call('sync', { id: before.id });
       if (disposed || state.story?.id !== before.id) return;
       changed = view.revision !== before.revision || view.pending?.turnId !== before.pending?.turnId
-        || Boolean(view.pending) !== Boolean(before.pending);
+        || Boolean(view.pending) !== Boolean(before.pending)
+        || (view.pending?.blockedReason ?? null) !== (before.pending?.blockedReason ?? null)
+        || draftKey(draftOf(view)) !== draftKey(draftOf(before));
       if (applyView(view, seq) && !view.pending) {
         const last = view.floors?.at(-1);
-        if (isRedraft(before.pending) && last && candidateTotal(last) > candidateTotal(before.floors?.at(-1))) {
+        const draft = draftOf(view);
+        if (draft && draftKey(draft) !== draftKey(draftOf(before))) {
+          pendingScroll = 'bottom';
+          announce(`${handName(draft.harness)} 的回复没能直接写进剧情，已经存成草稿，请在正文末尾处理。`);
+        } else if (isRedraft(before.pending) && last && candidateTotal(last) > candidateTotal(before.floors?.at(-1))) {
           pendingScroll = 'bottom';
           announce(`第 ${last.index} 楼的新候选写好了，现在显示第 ${candidateAt(last) + 1} / ${candidateTotal(last)} 稿`);
         } else if (lastIndex(view) > lastIndex(before)) {
@@ -613,6 +665,19 @@ export function mount(container, api, context) {
   }
   doc.addEventListener('visibilitychange', onVisibility);
 
+  // The approval happens in the writer's own session; coming back to this window or panel
+  // re-reads at once rather than waiting out the slow approval interval.
+  function onReturn() {
+    const pending = state.story?.pending;
+    if (disposed || doc.hidden || polling || state.syncError || !isAsking(pending)) return;
+    const now = Date.now();
+    if (now - nudgedAt < 2000) return;
+    nudgedAt = now;
+    schedulePoll(200);
+  }
+  win.addEventListener('focus', onReturn);
+  root.addEventListener('pointerenter', onReturn);
+
   // ---------- actions
 
   async function load() {
@@ -630,7 +695,8 @@ export function mount(container, api, context) {
     if (target) {
       try {
         const { view, seq } = await call('get', { id: target.id });
-        applyView(view, seq);
+        // Reopening on a turn held for approval usually means the reader just approved it.
+        if (applyView(view, seq) && isAsking(view.pending)) schedulePoll(200);
       } catch (error) {
         state.notice = { tone: 'error', text: errorText(error) };
       }
@@ -772,7 +838,7 @@ export function mount(container, api, context) {
     const story = state.story;
     const hand = currentHand();
     const text = draftBox.value.trim();
-    if (!story || story.pending || state.busy || !text || !story.bindings?.[hand]) return;
+    if (!story || held(story) || state.busy || !text || !story.bindings?.[hand]) return;
     const floor = lastIndex(story) + 1;
     return act(async () => {
       const { view, seq } = await call('start', selection({ input: text }));
@@ -821,6 +887,27 @@ export function mount(container, api, context) {
     void pollOnce();
   }
 
+  // 继续读取: the reader says the approval is handled; read now and say plainly if it is still held.
+  function resume() {
+    const story = state.story;
+    if (!story?.pending || state.busy || state.reading) return;
+    state.syncError = null;
+    state.notice = null;
+    state.reading = true;
+    focusNext = 'resume';
+    render();
+    void Promise.resolve(pollOnce()).finally(() => {
+      state.reading = false;
+      if (disposed) return;
+      const pending = state.story?.id === story.id ? state.story.pending : null;
+      if (isAsking(pending) && !state.syncError) {
+        info(`${handName(pending.harness)} 的会话还在等待确认。处理好之后，再点「继续读取」。`);
+      }
+      if (!focusNext) focusNext = pending ? 'resume' : draftOf(state.story) ? 'salvage-text' : dockFocus();
+      render();
+    });
+  }
+
   function undo() {
     void act(async () => {
       const { view, seq } = await call('undo', selection());
@@ -843,7 +930,7 @@ export function mount(container, api, context) {
     const story = state.story;
     const hand = currentHand();
     const last = story?.floors?.at(-1);
-    if (!story || story.pending || state.busy || !last || !story.bindings?.[hand]) return;
+    if (!story || held(story) || state.busy || !last || !story.bindings?.[hand]) return;
     void act(async () => {
       const { id, revision, harness, thread } = selection();
       const { view, seq } = await call('regenerate', { id, revision, harness, thread });
@@ -855,7 +942,7 @@ export function mount(container, api, context) {
 
   function pickCandidate(floor, to, back) {
     const story = state.story;
-    if (!story || story.pending || state.busy || to < 0 || to >= candidateTotal(floor)) return;
+    if (!story || held(story) || state.busy || to < 0 || to >= candidateTotal(floor)) return;
     if (hasBindings(story)) {
       // Switching drafts recomputes the state, so every bound session has to start over: ask once.
       state.floorAsk = { id: story.id, index: floor.index, kind: 'candidate', to, back };
@@ -869,7 +956,7 @@ export function mount(container, api, context) {
 
   function selectCandidate(index, to, back) {
     const story = state.story;
-    if (!story || story.pending) return;
+    if (!story || held(story)) return;
     const wasBound = hasBindings(story);
     void act(async () => {
       const { view, seq } = await call('floor.selectCandidate', {
@@ -887,7 +974,7 @@ export function mount(container, api, context) {
 
   function askRollback(floor) {
     const story = state.story;
-    if (!story || story.pending || state.busy) return;
+    if (!story || held(story) || state.busy) return;
     state.floorAsk = { id: story.id, index: floor.index, kind: 'rollback', back: `floor-rollback-${floor.index}` };
     focusNext = 'floor-ask-cancel';
     revealFocus = true;
@@ -904,7 +991,7 @@ export function mount(container, api, context) {
 
   function rollbackTo(keep) {
     const story = state.story;
-    if (!story || story.pending) return;
+    if (!story || held(story)) return;
     const removed = lastIndex(story) - keep;
     void act(async () => {
       const { view, seq } = await call('story.rollback', { id: story.id, revision: story.revision, keepFloors: keep });
@@ -918,7 +1005,7 @@ export function mount(container, api, context) {
 
   function openEdit(floor) {
     const story = state.story;
-    if (!story || story.pending || state.busy) return;
+    if (!story || held(story) || state.busy) return;
     const input = typeof floor.input === 'string' ? floor.input : '';
     const text = typeof floor.text === 'string' ? floor.text : '';
     state.floorAsk = null;
@@ -941,7 +1028,7 @@ export function mount(container, api, context) {
   function saveEdit() {
     const story = state.story;
     const edit = state.edit;
-    if (!story || !edit || edit.id !== story.id || story.pending || state.busy || !editDirty(edit)) return;
+    if (!story || !edit || edit.id !== story.id || held(story) || state.busy || !editDirty(edit)) return;
     if (!edit.text.trim()) {
       state.notice = { tone: 'error', text: '正文不能为空。想删掉这一楼，可以用「回滚至此」或「撤回上一楼」。' };
       announce(state.notice.text);
@@ -963,7 +1050,7 @@ export function mount(container, api, context) {
 
   function branchFrom(floor) {
     const story = state.story;
-    if (!story || story.pending || state.busy) return;
+    if (!story || held(story) || state.busy) return;
     void act(async () => {
       const { view: result, seq } = await call('story.branch', { id: story.id, revision: story.revision, fromFloor: floor.index });
       if (!result?.story) throw new Error('没有收到新周目，请刷新后再试。');
@@ -975,11 +1062,101 @@ export function mount(container, api, context) {
     }, { refresh: true });
   }
 
+  // ---------- reply drafts: a reply whose <update> could not be read waits here instead of in the story
+
+  function salvageEdit(story, draft) {
+    const key = draftKey(draft);
+    let edit = state.draftEdit.get(story.id);
+    if (!edit || edit.key !== key) {
+      const base = draftRaw(draft);
+      edit = { key, base, text: base };
+      state.draftEdit.set(story.id, edit);
+    }
+    return edit;
+  }
+
+  // 仅存正文 keeps the reader's own edits; untouched, it takes the prose the backend already separated.
+  function proseOnly(edit, draft) {
+    if (edit.text !== edit.base) return edit.text;
+    return typeof draft.proseText === 'string' && draft.proseText.trim() ? draft.proseText : edit.text;
+  }
+
+  function commitDraft(ignoreUpdate) {
+    const story = state.story;
+    const draft = draftOf(story);
+    if (!story || !draft || story.pending || state.busy) return;
+    const edit = salvageEdit(story, draft);
+    const text = ignoreUpdate ? proseOnly(edit, draft) : edit.text;
+    if (!text.trim()) {
+      state.notice = { tone: 'error', text: '草稿是空的。可以点「还原原始回复」找回原文，或者放弃这份草稿。' };
+      announce(state.notice.text);
+      focusNext = 'salvage-text';
+      render();
+      return;
+    }
+    const redraft = draft.mode === 'regenerate';
+    state.salvaging = ignoreUpdate ? 'prose' : 'fix';
+    void act(async () => {
+      const { view, seq } = await call('draft.commit', { id: story.id, revision: story.revision, text, ignoreUpdate });
+      state.draftEdit.delete(story.id);
+      state.draftAsk = null;
+      applyView(view, seq);
+      pendingScroll = 'bottom';
+      const last = list(view.floors).at(-1);
+      const kept = ignoreUpdate ? '当前状态保持不变。' : '状态已按 <update> 更新。';
+      info(redraft && last
+        ? `第 ${last.index} 楼的重抽稿已保存，现在显示第 ${candidateAt(last) + 1} / ${candidateTotal(last)} 稿。${kept}`
+        : `第 ${lastIndex(view)} 楼已写进剧情。${kept}`);
+      focusNext = draftOf(view) ? 'salvage-text' : dockFocus();
+    }, { refresh: true }).then(() => { state.salvaging = null; });
+  }
+
+  function askDiscardDraft() {
+    const story = state.story;
+    const draft = draftOf(story);
+    if (!draft || state.busy) return;
+    state.draftAsk = { id: story.id, key: draftKey(draft) };
+    focusNext = 'salvage-keep';
+    revealFocus = true;
+    render();
+  }
+
+  function cancelDiscardDraft() {
+    if (!state.draftAsk) return;
+    state.draftAsk = null;
+    focusNext = 'salvage-discard';
+    render();
+  }
+
+  function discardDraft() {
+    const story = state.story;
+    const draft = draftOf(story);
+    if (!story || !draft || state.busy) return;
+    const name = handName(draft.harness);
+    const safe = draft.mode === 'regenerate' ? `原来的第 ${lastIndex(story)} 楼没有变化` : '正式剧情没有变化';
+    state.salvaging = 'discard';
+    void act(async () => {
+      const { view, seq } = await call('draft.discard', { id: story.id, revision: story.revision });
+      state.draftEdit.delete(story.id);
+      state.draftAsk = null;
+      applyView(view, seq);
+      info(`已放弃草稿，${safe}。${name} 要重新绑定一个新会话后才能继续执笔。`);
+      focusNext = dockFocus();
+    }, { refresh: true }).then(() => { state.salvaging = null; });
+  }
+
+  // The dock's way back to the draft, which may sit far above in a long story.
+  function gotoDraft() {
+    focusNext = 'salvage-text';
+    revealFocus = true;
+    render();
+  }
+
   // ---------- MVU state editing
 
   function openStateEdit() {
     const story = state.story;
-    if (!story || story.pending || state.busy) return;
+    if (!story || held(story) || state.busy) return;
     const text = JSON.stringify(isPlainObject(story.state) ? story.state : {}, null, 2);
     state.stateEdit = { id: story.id, text, base: text };
     state.ledgerOpen = true;
@@ -997,7 +1174,7 @@ export function mount(container, api, context) {
   function saveState() {
     const story = state.story;
     const edit = state.stateEdit;
-    if (!story || !edit || edit.id !== story.id || story.pending || state.busy || edit.text === edit.base) return;
+    if (!story || !edit || edit.id !== story.id || held(story) || state.busy || edit.text === edit.base) return;
     const checked = checkStateText(edit.text);
     if (checked.error) {
       state.notice = { tone: 'error', text: checked.error };
@@ -1055,7 +1232,7 @@ export function mount(container, api, context) {
 
   function switchGreeting(step) {
     const story = state.story;
-    if (!story || story.pending || story.floors.length) return;
+    if (!story || held(story) || story.floors.length) return;
     const count = greetingTotal(story);
     const next = greetingAt(story) + step;
     if (next < 0 || next >= count) return;
@@ -1155,7 +1332,7 @@ export function mount(container, api, context) {
 
   function configure(patch, message) {
     const story = state.story;
-    if (!story || story.pending) return;
+    if (!story || held(story)) return;
     void act(async () => {
       const { view, seq } = await call('story.configure', { id: story.id, revision: story.revision, ...patch });
       applyView(view, seq);
@@ -1277,7 +1454,7 @@ export function mount(container, api, context) {
 
   function newBlankRun() {
     const story = state.story;
-    if (!story || story.pending || state.busy) return;
+    if (!story || held(story) || state.busy) return;
     void act(async () => {
       const { view: result, seq } = await call('story.branch', { id: story.id, revision: story.revision, fromFloor: 0 });
       if (!result?.story) throw new Error('没有收到新周目，请刷新后再试。');
@@ -1291,7 +1468,7 @@ export function mount(container, api, context) {
 
   function importChat(file) {
     const story = state.story;
-    if (!file || !story || story.pending || state.busy) return;
+    if (!file || !story || held(story) || state.busy) return;
     void act(async () => {
       const picked = await readChatFile(file);
       const params = { id: story.id, revision: story.revision, jsonl: picked.text };
@@ -1330,7 +1507,7 @@ export function mount(container, api, context) {
 
   function deleteStory() {
     const story = state.story;
-    if (!story || story.pending || state.busy) return;
+    if (!story || held(story) || state.busy) return;
     const gone = `已删除《${story.name}》的「${runName(story)}」。`;
     void act(async () => {
       const result = await invoke('story.delete', { id: story.id });
@@ -1538,6 +1715,13 @@ export function mount(container, api, context) {
     } else if (state.floorAsk) {
       event.stopPropagation();
       cancelAsk();
+    } else if (state.draftAsk) {
+      event.stopPropagation();
+      cancelDiscardDraft();
+    } else if (event.target?.getAttribute?.('data-focus') === 'salvage-text') {
+      // The draft has no cancel: Escape never resets it, and a repaired draft keeps Escape to itself.
+      const edit = state.draftEdit.get(state.story?.id);
+      if (edit && edit.text !== edit.base) event.stopPropagation();
     } else if (state.edit && !editDirty(state.edit)) {
       // An edited draft is never thrown away by a stray Escape; 取消 does that on purpose.
       event.stopPropagation();
@@ -1673,6 +1857,7 @@ export function mount(container, api, context) {
     h('span', { text: file ? '点按或拖入可以更换。' : '也可以把文件拖到这里。支持 PNG（V2/V3）和 JSON 角色卡。' }));
 
     return h('section', { class: 'ts-import ts-measure' },
+      warningSlip(),
       h('h2', { text: first ? '从一张角色卡开始' : '开始新故事' }),
       h('p', { class: 'ts-lede', text: '角色卡和剧情只保存在本机的插件目录里。每一楼由你选择的 Claude Code、Antigravity 或 Codex 专用会话执笔，可以随时换人接着写。' }),
       fileInput, zone,
@@ -1736,10 +1921,10 @@ export function mount(container, api, context) {
   function floorTools(story, floor, editing) {
     if (!isStage3(story)) return null;
     const n = floor.index;
-    const locked = state.busy || Boolean(story.pending) || Boolean(state.edit);
+    const locked = state.busy || held(story) || Boolean(state.edit);
     const kids = [];
     if (candidateTotal(floor) > 1) kids.push(candidateSwitch(floor, locked));
-    if (!story.pending && !editing) {
+    if (!held(story) && !editing) {
       kids.push(h('span', { class: 'ts-tools' },
         h('button', {
           class: 'ts-mini', type: 'button', 'data-focus': `floor-edit-${n}`, disabled: locked,
@@ -1788,7 +1973,7 @@ export function mount(container, api, context) {
 
   function floorConfirm(story, floor, ask) {
     const n = floor.index;
-    const locked = state.busy || Boolean(story.pending);
+    const locked = state.busy || held(story);
     const keep = h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'floor-ask-cancel', onclick: cancelAsk, text: '保留' });
     if (ask.kind === 'rollback') {
       const total = lastIndex(story);
@@ -1821,7 +2006,7 @@ export function mount(container, api, context) {
       text: state.busy ? '正在保存…' : '保存修改',
     });
     const sync = () => {
-      save.disabled = state.busy || Boolean(story.pending) || !edit.text.trim() || !editDirty(edit);
+      save.disabled = state.busy || held(story) || !edit.text.trim() || !editDirty(edit);
     };
     const onkeydown = (event) => {
       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
@@ -1831,6 +2016,7 @@ export function mount(container, api, context) {
     };
     const lines = edit.text.split('\n').length + Math.ceil(edit.text.length / 36);
     const hint = story.pending ? '等这一轮写完，才能保存修改。'
+      : draftOf(story) ? '先处理正文末尾的草稿，才能保存修改。'
       : hasBindings(story) ? '保存后，各后端的专用会话都会解除绑定，接着写之前要换一个新会话。'
         : '保存后，下一楼会按修改后的内容接着写。';
     const node = h('div', { class: 'ts-redact', role: 'group', 'aria-label': `修改第 ${n} 楼` },
@@ -1857,7 +2043,7 @@ export function mount(container, api, context) {
   function openingBlock(story) {
     const count = greetingTotal(story);
     const at = greetingAt(story);
-    const canSwitch = count > 1 && !story.floors.length && !story.pending;
+    const canSwitch = count > 1 && !story.floors.length && !held(story);
     return h('article', { class: 'ts-floor ts-opening', 'data-hand': 'card', 'aria-label': '开场白' },
       prose(story.opening),
       h('div', { class: 'ts-colophon' },
@@ -1880,6 +2066,7 @@ export function mount(container, api, context) {
     const name = handName(pending.harness);
     const n = redraft ? lastIndex(story) : lastIndex(story) + 1;
     const stalled = Boolean(state.syncError) || !pending.turnId || Boolean(pending.stopping);
+    const asking = isAsking(pending) && !stalled;
     const subject = redraft ? `第 ${n} 楼的重抽` : '这一楼';
     const label = !pending.turnId
       ? `${subject}没有收到发送回执。`
@@ -1887,10 +2074,12 @@ export function mount(container, api, context) {
         ? `${subject}正在停止或等待确认。`
         : state.syncError
           ? `${subject}暂时读不到结果。`
-          : redraft ? `正在用 ${name} 重抽第 ${n} 楼的新候选…` : `${name} 正在执笔…`;
+          : asking ? `${name} 正在写作会话里等待你的确认。`
+            : redraft ? `正在用 ${name} 重抽第 ${n} 楼的新候选…` : `${name} 正在执笔…`;
     const next = candidateTotal(story.floors.at(-1)) + 1;
     return h('article', {
-      class: `ts-floor is-pending${redraft ? ' is-redraft' : ''}${stalled ? ' is-stalled' : ''}`, 'data-hand': pending.harness,
+      class: `ts-floor is-pending${redraft ? ' is-redraft' : ''}${stalled ? ' is-stalled' : ''}${asking ? ' is-asking' : ''}`,
+      'data-hand': pending.harness,
       'aria-label': redraft ? `第 ${n} 楼的新候选，${name} 重抽中` : `第 ${n} 楼，${name} 执笔中`,
     },
     !redraft && pending.input ? h('p', { class: 'ts-action' }, h('span', { class: 'ts-who', text: `${story.player}：` }), pending.input) : null,
@@ -1899,6 +2088,121 @@ export function mount(container, api, context) {
     h('p', { class: 'ts-colophon' },
       h('span', { class: 'ts-floor-no', text: redraft ? `第 ${n} 楼，第 ${next} 稿` : `第 ${n} 楼` }),
       h('span', { class: 'ts-hand-tag', text: name })));
+  }
+
+  // A reply that could not be written in whole: a loose slip under the last floor, not yet part of the story.
+  // Its text lives in state.draftEdit, so rebuilding the manuscript never loses a repair in progress.
+  function salvageBlock(story, draft) {
+    const edit = salvageEdit(story, draft);
+    const name = handName(draft.harness);
+    const redraft = draft.mode === 'regenerate';
+    const n = redraft ? lastIndex(story) : lastIndex(story) + 1;
+    const textId = `ts-salvage-${uid}`;
+    const hintId = `ts-salvage-hint-${uid}`;
+    const blocked = state.busy || Boolean(story.pending);
+    const working = (kind) => state.busy && state.salvaging === kind;
+    const notes = [];
+    if (Number(draft.matchedLoreCount) > 0) notes.push(`世界书 ${draft.matchedLoreCount} 条`);
+    if (Number(draft.durationMs) > 0) notes.push(formatDuration(Number(draft.durationMs)));
+
+    const field = h('textarea', {
+      id: textId, class: 'ts-field ts-salvage-text', value: edit.text, spellcheck: 'false',
+      rows: String(Math.min(16, Math.max(6, edit.text.split('\n').length + Math.ceil(edit.text.length / 40)))),
+      'aria-describedby': hintId, 'data-focus': 'salvage-text', disabled: state.busy,
+      oninput: (event) => { edit.text = event.target.value; sync(); },
+      onkeydown: (event) => {
+        if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          commitDraft(false);
+        }
+      },
+    });
+    const fix = h('button', {
+      class: 'ts-primary', type: 'button', 'data-focus': 'salvage-fix', title: '⌘/Ctrl + Enter',
+      onclick: () => commitDraft(false), text: working('fix') ? '正在落盘…' : '修复并落盘',
+    });
+    const proseBtn = h('button', {
+      class: 'ts-ghost', type: 'button', 'data-focus': 'salvage-prose',
+      title: '去掉 <update> 后只把正文写进剧情，当前状态不变',
+      onclick: () => commitDraft(true), text: working('prose') ? '正在落盘…' : '仅存正文（忽略状态）',
+    });
+    const restore = h('button', {
+      class: 'ts-mini', type: 'button', 'data-focus': 'salvage-restore', disabled: state.busy,
+      onclick: () => {
+        edit.text = edit.base;
+        field.value = edit.base;
+        sync();
+        field.focus();
+      },
+      text: '还原原始回复',
+    });
+    const sync = () => {
+      fix.disabled = blocked || !edit.text.trim();
+      proseBtn.disabled = blocked || !proseOnly(edit, draft).trim();
+      restore.hidden = edit.text === edit.base;
+    };
+
+    // Discarding sits in the margin after the colophon, like a floor's own tools; its confirmation opens below.
+    const asking = state.draftAsk?.id === story.id;
+    const confirm = asking
+      ? h('div', { class: 'ts-confirm', role: 'group', 'aria-label': '确认放弃草稿' },
+        h('p', { text: `放弃这份草稿？${redraft ? `原来的第 ${n} 楼` : '正式剧情'}不会有任何变化，${name} 的专用会话会解除绑定，之后要重新绑定一个新会话。` }),
+        h('div', { class: 'ts-row ts-row-end' },
+          h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'salvage-keep', onclick: cancelDiscardDraft, text: '保留' }),
+          h('button', {
+            class: 'ts-danger', type: 'button', 'data-focus': 'salvage-discard-confirm', disabled: state.busy,
+            onclick: discardDraft, text: working('discard') ? '正在放弃…' : '放弃草稿',
+          })))
+      : null;
+    const session = openThread && draft.thread
+      ? h('button', {
+        class: 'ts-mini', type: 'button', 'data-focus': 'salvage-thread', onclick: () => openThread(draft.thread),
+        text: '打开写作会话',
+      })
+      : null;
+
+    const node = h('article', {
+      class: `ts-floor is-salvage${redraft ? ' is-redraft' : ''}`, 'data-hand': draft.harness,
+      'aria-label': redraft ? `第 ${n} 楼的重抽草稿，${name} 执笔，尚未保存` : `第 ${n} 楼的待处理草稿，${name} 执笔，尚未写入剧情`,
+    },
+    h('p', { class: 'ts-salvage-mark', text: redraft ? `第 ${n} 楼重抽草稿，不影响原楼层` : '待处理草稿，未写入正式剧情' }),
+    !redraft && draft.input ? h('p', { class: 'ts-action' }, h('span', { class: 'ts-who', text: `${story.player}：` }), draft.input) : null,
+    h('div', { class: 'ts-salvage' },
+      h('p', { class: 'ts-notice is-error', text: typeof draft.reason === 'string' && draft.reason.trim() ? draft.reason.trim() : '这次回复没能直接写进剧情。' }),
+      h('div', { class: 'ts-salvage-head' },
+        h('label', { class: 'ts-label', for: textId, text: `${name} 的原始回复` }),
+        session),
+      field,
+      h('div', { class: 'ts-salvage-foot' },
+        h('p', { class: 'ts-hint', id: hintId, text: '修复并落盘会重新检查 <update>；仅存正文会去掉它，当前状态保持不变。' }),
+        restore),
+      noticeLine(),
+      h('div', { class: 'ts-row ts-row-end ts-salvage-actions' }, proseBtn, fix)),
+    h('p', { class: 'ts-colophon' },
+      h('span', { class: 'ts-floor-no', text: redraft ? `第 ${n} 楼，重抽草稿` : `第 ${n} 楼，草稿` }),
+      h('span', { class: 'ts-hand-tag', text: name }),
+      notes.map((note) => h('span', { class: 'ts-floor-note', text: note })),
+      h('span', { class: 'ts-floor-tools' },
+        h('button', {
+          class: 'ts-mini is-danger', type: 'button', 'data-focus': 'salvage-discard', disabled: state.busy || asking,
+          'aria-expanded': String(asking), onclick: askDiscardDraft, text: '放弃草稿',
+        }))),
+    confirm);
+    sync();
+    return node;
+  }
+
+  // Damaged files the backend set aside: a quiet slip at the top of the page, gone once acknowledged.
+  function warningSlip() {
+    if (!showWarnings()) return null;
+    const items = state.warnings;
+    const shown = items.slice(0, 5);
+    return h('section', { class: 'ts-warn', 'aria-label': '文件备份提醒' },
+      h('div', { class: 'ts-warn-head' },
+        h('p', { class: 'ts-warn-title', text: '有文件已损坏，原件已自动备份。' }),
+        h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'warn-dismiss', onclick: dismissWarnings, text: '知道了' })),
+      h('ul', { class: 'ts-warn-list' }, shown.map((text) => h('li', { text }))),
+      items.length > shown.length ? h('p', { class: 'ts-hint', text: `另有 ${items.length - shown.length} 条没有列出。` }) : null);
   }
 
   // MVU state as a tree: consecutive leaves share one aligned list, objects open an indented group.
@@ -1937,7 +2241,7 @@ export function mount(container, api, context) {
       const checked = checkStateText(edit.text);
       status.textContent = checked.error ?? `格式正确，${kib(checked.bytes)} / 128 KiB`;
       status.classList.toggle('is-over', Boolean(checked.error));
-      save.disabled = state.busy || Boolean(story.pending) || Boolean(checked.error) || edit.text === edit.base;
+      save.disabled = state.busy || held(story) || Boolean(checked.error) || edit.text === edit.base;
     };
     const node = h('div', { class: 'ts-json-edit', role: 'group', 'aria-label': '编辑状态' },
       h('p', { class: 'ts-hint', text: '直接修改下面的 JSON。以 $ 开头的是隐藏的元数据，以 _ 开头的是只读变量，通常不需要改动。' }),
@@ -1969,7 +2273,7 @@ export function mount(container, api, context) {
     const budget = { left: TREE_ROWS };
     const tree = editing ? null : stateTree(stat, budget);
     const hidden = editing ? 0 : rows - (TREE_ROWS - budget.left);
-    const canEdit = isStage3(story) && !story.pending && !editing;
+    const canEdit = isStage3(story) && !held(story) && !editing;
     return h('details', {
       class: 'ts-ledger', open: state.ledgerOpen || editing,
       ontoggle: (event) => { state.ledgerOpen = event.currentTarget.open; },
@@ -1988,15 +2292,17 @@ export function mount(container, api, context) {
 
   function readerView(story) {
     const first = story.floors[0]?.index ?? 1;
-    const items = [];
+    const items = [warningSlip()];
     if (first > 1) {
       items.push(h('p', { class: 'ts-gap', text: `更早的 ${first - 1} 楼篇幅较长，没有载入。这里从第 ${first} 楼开始。` }));
     } else if (story.opening) {
       items.push(openingBlock(story));
     }
     for (const floor of story.floors) items.push(floorBlock(story, floor));
+    const draft = draftOf(story);
+    if (draft) items.push(salvageBlock(story, draft));
     if (story.pending) items.push(pendingBlock(story));
-    else if (!story.floors.length) {
+    else if (!story.floors.length && !draft) {
       items.push(h('p', { class: 'ts-empty', text: `写下${story.player}的第一个行动，再选一位执笔者，故事就从第 1 楼开始。` }));
     }
     items.push(ledger(story));
@@ -2007,18 +2313,25 @@ export function mount(container, api, context) {
   // depend on busy; a stage-two story only needs it for the greeting switcher.
   function bodySignature() {
     if (state.loading) return 'loading';
+    const warn = showWarnings() ? warnSignature() : '';
     if (state.view === 'import' || !state.story) {
       return JSON.stringify(['import', state.importFile?.name, state.busy, state.notice?.text, state.stories.length,
-        Boolean(state.story), state.importPersona, state.libRev]);
+        Boolean(state.story), state.importPersona, state.libRev, warn]);
     }
     const s = state.story;
     const ask = state.floorAsk;
+    const draft = draftOf(s);
+    // With a draft open, its notices and busy labels are drawn inside the draft card.
     return JSON.stringify([s.id, s.revision, lastIndex(s), s.floors.length, s.pending?.key, s.pending?.turnId,
-      s.pending?.mode ?? null, Boolean(s.pending?.stopping), Boolean(state.syncError), greetingAt(s), greetingTotal(s),
-      isStage3(s) || !s.floors.length ? state.busy : false, hasBindings(s),
+      s.pending?.mode ?? null, Boolean(s.pending?.stopping), s.pending?.blockedReason ?? null,
+      Boolean(state.syncError), greetingAt(s), greetingTotal(s),
+      isStage3(s) || !s.floors.length || draft ? state.busy : false, hasBindings(s),
       state.edit ? [state.edit.id, state.edit.index] : null,
       ask ? [ask.id, ask.kind, ask.index, ask.to ?? null] : null,
-      state.stateEdit?.id ?? null]);
+      state.stateEdit?.id ?? null,
+      draft ? [draftKey(draft), draft.mode ?? null, draft.reason ?? null, state.draftAsk?.id === s.id,
+        state.notice?.tone ?? null, state.notice?.text ?? null, state.salvaging] : null,
+      warn]);
   }
 
   // Returns true when the manuscript was rebuilt.
@@ -2049,7 +2362,11 @@ export function mount(container, api, context) {
   function handPicker(story, hand, locked) {
     const name = `ts-hand-${uid}`;
     return h('fieldset', { class: 'ts-hands', disabled: locked || state.busy },
-      h('legend', { text: !locked ? '下一楼由谁执笔' : isRedraft(story.pending) ? '这次重抽的执笔者' : '这一楼的执笔者' }),
+      h('legend', {
+        text: !locked ? '下一楼由谁执笔'
+          : !story.pending ? '这份草稿的执笔者'
+            : isRedraft(story.pending) ? '这次重抽的执笔者' : '这一楼的执笔者',
+      }),
       h('div', { class: 'ts-hand-row' }, HANDS.map((x) => {
         const off = !usable(x.id);
         const status = off ? '不可用' : story.bindings?.[x.id] ? '已绑定' : '待绑定';
@@ -2069,15 +2386,39 @@ export function mount(container, api, context) {
       })));
   }
 
-  // Antigravity threads created without a model reply "plan model not specified".
+  // Up to two model names from catalog(), without the harness prefix a bare id carries ("codex/…").
+  function modelNames(hand) {
+    const names = new Map();
+    const prefix = new RegExp(`^${hand.replace(/[^\w-]/g, '')}/`, 'i');
+    for (const raw of state.models.get(hand) ?? []) {
+      const name = String(raw).replace(prefix, '').trim();
+      const key = name.toLowerCase();
+      if (name && !names.has(key)) names.set(key, name);
+      if (names.size >= 2) break;
+    }
+    return [...names.values()];
+  }
+
+  // Antigravity threads created without a model reply "plan model not specified";
+  // a Codex thread started inside a code repository picks up that repository's own rules.
   function modelTip(hand) {
-    if (hand !== 'antigravity') return null;
-    const names = (state.models.get('antigravity') ?? []).slice(0, 2);
-    const example = names.length ? `（例如 ${names.join('、')}）` : '';
-    return h('p', {
-      class: 'ts-tip',
-      text: `新建时请先选定一个具体模型${example}。没有指定模型的会话会报 plan model not specified，无法回复。`,
-    });
+    if (hand === 'antigravity') {
+      const names = (state.models.get('antigravity') ?? []).slice(0, 2);
+      const example = names.length ? `（例如 ${names.join('、')}）` : '';
+      return h('p', {
+        class: 'ts-tip',
+        text: `新建时请先选定一个具体模型${example}。没有指定模型的会话会报 plan model not specified，无法回复。`,
+      });
+    }
+    if (hand === 'codex') {
+      const names = modelNames('codex');
+      const example = names.length ? `模型可以选 ${names.join(' 或 ')}。` : '';
+      return h('p', {
+        class: 'ts-tip',
+        text: `建议在一个空白的专用目录里新建 Codex 会话再发送启动语，以免混入代码仓库里 AGENTS.md 之类的规则。${example}`,
+      });
+    }
+    return null;
   }
 
   function bindPanel(hand) {
@@ -2199,6 +2540,39 @@ export function mount(container, api, context) {
           h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'retry', disabled: state.busy, onclick: retrySync, text: '重新读取' }),
           discardBtn));
     }
+    if (isAsking(pending)) {
+      // Held for approval: the way forward is in the writer's own session, so that is the main action here.
+      const open = openThread && pending.thread;
+      const resumeBtn = h('button', {
+        class: open ? 'ts-ghost' : 'ts-primary', type: 'button', 'data-focus': 'resume',
+        disabled: state.busy || state.reading, onclick: resume, text: state.reading ? '正在读取…' : '继续读取',
+      });
+      return h('div', { class: 'ts-asking', role: 'group', 'aria-label': `${name} 等待确认` },
+        h('p', {
+          class: 'ts-asking-text',
+          text: open
+            ? `${name} 的写作会话正在等待你的确认或审批。请打开会话处理，再回来继续读取。`
+            : `${name} 的写作会话正在等待你的确认或审批。请到 CodexHost 里打开这个会话处理，再回来继续读取。`,
+        }),
+        safe ? h('p', { class: 'ts-hint', text: safe }) : null,
+        noticeLine(),
+        h('div', { class: 'ts-row ts-asking-actions' },
+          h('span', { class: 'ts-row-tools' },
+            h('button', {
+              class: 'ts-danger', type: 'button', 'data-focus': 'stop', disabled: state.busy, onclick: stop,
+              text: state.busy ? '正在停止…' : `停止并放弃${round}`,
+            }),
+            h('button', {
+              class: 'ts-btn is-danger', type: 'button', 'data-focus': 'discard', disabled: state.busy,
+              title: `不再等待 ${name}，直接丢弃这一轮`, onclick: discard, text: `放弃${round}`,
+            })),
+          h('span', { class: 'ts-row-tools' },
+            resumeBtn,
+            open ? h('button', {
+              class: 'ts-primary', type: 'button', 'data-focus': 'ask-open', onclick: () => openThread(pending.thread),
+              text: '打开写作会话',
+            }) : null)));
+    }
     return h('div', { class: 'ts-waiting' },
       h('p', {
         class: 'ts-hint',
@@ -2223,10 +2597,22 @@ export function mount(container, api, context) {
     const hand = currentHand();
     let panel;
     if (story.pending) panel = pendingPanel(story);
+    else if (draftOf(story)) panel = heldPanel(story);
     else if (!story.bindings?.[hand]) panel = bindPanel(hand);
     else panel = writePanel(story, hand);
     dock.dataset.hand = hand;
-    dock.replaceChildren(h('div', { class: 'ts-measure' }, handPicker(story, hand, Boolean(story.pending)), panel));
+    dock.replaceChildren(h('div', { class: 'ts-measure' }, handPicker(story, hand, held(story)), panel));
+  }
+
+  // While a draft waits, the next action stays typed but cannot be sent; the draft card carries its own notices.
+  function heldPanel(story) {
+    draftBox.placeholder = `${story.player}接下来做什么？`;
+    draftBox.disabled = true;
+    return h('div', { class: 'ts-held' },
+      h('p', { class: 'ts-notice', text: '上方有一份待处理的草稿，请先提交或放弃后再继续续写。' }),
+      draftBox,
+      h('div', { class: 'ts-row ts-row-end' },
+        h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'salvage-goto', onclick: gotoDraft, text: '查看草稿' })));
   }
 
   function loreHits(hits) {
@@ -2526,11 +2912,16 @@ export function mount(container, api, context) {
   }
 
   function storyPanel(story) {
-    const locked = Boolean(story.pending);
+    const locked = held(story);
     const stage3 = isStage3(story);
-    const lockedText = isRedraft(story.pending)
-      ? `${handName(story.pending?.harness)} 正在重抽第 ${lastIndex(story)} 楼。等重抽结束，才能调整设定。`
-      : `${handName(story.pending?.harness)} 正在执笔。等这一轮写完，才能调整设定。`;
+    const pending = story.pending;
+    const lockedText = !pending
+      ? '正文末尾有一份待处理的草稿。提交或放弃之后，才能调整设定。'
+      : isAsking(pending)
+        ? `${handName(pending.harness)} 正在写作会话里等待你的确认。这一轮结束后，才能调整设定。`
+        : isRedraft(pending)
+          ? `${handName(pending.harness)} 正在重抽第 ${lastIndex(story)} 楼。等重抽结束，才能调整设定。`
+          : `${handName(pending.harness)} 正在执笔。等这一轮写完，才能调整设定。`;
     return h('div', { class: 'ts-panel' },
       h('p', {
         class: locked ? 'ts-notice' : 'ts-hint',
@@ -2882,7 +3273,9 @@ export function mount(container, api, context) {
       }
     }
     const pending = state.story?.pending;
-    context?.setTitle?.(!pending ? null : isRedraft(pending) ? '酒馆书房（重抽中）' : '酒馆书房（执笔中）');
+    context?.setTitle?.(pending
+      ? isAsking(pending) ? '酒馆书房（等待确认）' : isRedraft(pending) ? '酒馆书房（重抽中）' : '酒馆书房（执笔中）'
+      : draftOf(state.story) ? '酒馆书房（草稿待处理）' : null);
   }
 
   // ---------- lifecycle
@@ -2896,6 +3289,8 @@ export function mount(container, api, context) {
     themeObserver.disconnect();
     schemeQuery?.removeEventListener?.('change', syncInk);
     doc.removeEventListener('visibilitychange', onVisibility);
+    win.removeEventListener('focus', onReturn);
+    root.removeEventListener('pointerenter', onReturn);
     context?.setTitle?.(null);
     root.remove();
   }

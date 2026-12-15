@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, constants, copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import type { CharacterCard, Lorebook, Preset, RegexScript } from '../core/types.js';
 
 export const harnesses = ['claude-code', 'antigravity', 'codex'] as const;
@@ -8,12 +9,19 @@ export type Pending = {
   mode?: 'append' | 'regenerate';
   key: string; harness: Harness; thread: string; input: string;
   turnId?: string; stopping?: boolean; startedAt?: number; matchedLoreCount?: number;
+  blockedReason?: 'approval';
+};
+export type Draft = {
+  key: string; mode: 'append' | 'regenerate'; harness: Harness;
+  thread: string; turnId: string; input: string;
+  rawText: string; proseText: string; reason: string;
+  matchedLoreCount?: number; durationMs?: number;
 };
 export type Candidate = {
   harness: Harness; text: string; state: Record<string, unknown>;
   memorySummary?: string; matchedLoreCount?: number; durationMs?: number;
 };
-export type Floor = Omit<Pending, 'mode' | 'stopping'> & Candidate & {
+export type Floor = Omit<Pending, 'mode' | 'stopping' | 'blockedReason'> & Candidate & {
   candidates?: Candidate[]; activeCandidate?: number;
 };
 
@@ -39,6 +47,7 @@ export type Story = {
   id: string; revision: number; card: Card; player: string; floors: Floor[];
   bindings: Partial<Record<Harness, { thread: string; cursor: string }>>;
   pending?: Pending;
+  draft?: Draft;
   greetingIndex: number; presetId: string | null; lorebookIds: string[];
   embeddedLorebookEnabled: boolean; personaId: string | null;
   authorsNote: string; authorsNoteEnabled: boolean; initState: Record<string, unknown>;
@@ -59,13 +68,41 @@ export function writeJson(file: string, data: unknown) {
   renameSync(tmp, file);
 }
 
-export function readLibrary(file: string): Library {
-  if (existsSync(file)) return JSON.parse(readFileSync(file, 'utf8'));
-  const library = {
+function readJson<T>(file: string, warnings: string[], fallback: T, valid: (value: T) => boolean): T {
+  if (existsSync(file)) {
+    // A filesystem read error is not evidence of corruption.
+    const raw = readFileSync(file, 'utf8');
+    try {
+      const value = JSON.parse(raw);
+      if (valid(value)) return value;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+    const backup = file.replace(/\.json$/, '') + '.corrupt-' + Date.now() + '-' + randomUUID().slice(0, 8) + '.json';
+    chmodSync(file, 0o600);
+    try {
+      renameSync(file, backup);
+    } catch {
+      copyFileSync(file, backup, constants.COPYFILE_EXCL);
+      chmodSync(backup, 0o600);
+    }
+    warnings.push(`检测到 ${basename(file)} 损坏，已自动备份为 ${basename(backup)} 并恢复空白启动。`);
+  }
+  writeJson(file, fallback);
+  return fallback;
+}
+
+export function readLibrary(file: string, warnings: string[] = []): Library {
+  const library = readJson<Library>(file, warnings, {
     presets: [], lorebooks: [], regexScripts: [],
     personas: [{ id: 'default', name: '旅人', description: '' }], activePersonaId: 'default',
-  };
-  writeJson(file, library);
+  }, data => !!data && Array.isArray(data.personas) && data.personas.length > 0 &&
+    data.personas.every(p => typeof p?.id === 'string' && typeof p.name === 'string' && typeof p.description === 'string') &&
+    [data.presets, data.lorebooks, data.regexScripts].every(list => list === undefined || Array.isArray(list)));
+  library.presets ??= [];
+  library.lorebooks ??= [];
+  library.regexScripts ??= [];
+  if (!library.personas.some(p => p.id === library.activePersonaId)) library.activePersonaId = library.personas[0].id;
   return library;
 }
 
@@ -77,15 +114,14 @@ export function storyDefaults() {
   };
 }
 
-export function readStories(file: string): Story[] {
-  if (!existsSync(file)) return [];
-  const stories = JSON.parse(readFileSync(file, 'utf8'));
-  if (!Array.isArray(stories)) throw Error('存档无法读取。');
+export function readStories(file: string, warnings: string[] = []): Story[] {
+  const stories = readJson<Story[]>(file, warnings, [], Array.isArray);
   return stories.map(s => ({
     ...storyDefaults(), ...s, cardId: s.cardId || s.id,
     recentFullFloors: Number.isInteger(s.recentFullFloors)
       ? Math.max(1, Math.min(50, s.recentFullFloors)) : 10,
-    card: { systemPrompt: '', postHistoryInstructions: '', messageExample: '', ...s.card },
+    card: { ...s.card, systemPrompt: s.card.systemPrompt ?? '',
+      postHistoryInstructions: s.card.postHistoryInstructions ?? '', messageExample: s.card.messageExample ?? '' },
   }));
 }
 
