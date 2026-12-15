@@ -10,7 +10,7 @@ import { applyMvuUpdates } from '../core/mvu-engine.js';
 import { parsePresetJson } from '../core/preset-parser.js';
 import { parseRegexImportJson } from '../core/regex-parser.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
-import { composePrompt, macroContext, renderDisplayText, renderOpening, resolveInitState,
+import { composePrompt, ensureHostEjsLoaded, hasEjsInStory, macroContext, renderDisplayText, renderOpening, resolveInitState,
   VIEW_LIMIT, viewError } from './composer.js';
 import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrary, readStories,
   resources, storeCard, storyDefaults, writeJson,
@@ -82,7 +82,8 @@ type Selection = Dispatch & { input: string };
 type Configuration = Revision & Partial<Pick<Story,
   'memoryEnabled' | 'recentFullFloors' | 'playthroughName' | 'preferredHarness' |
   'presetId' | 'lorebookIds' | 'embeddedLorebookEnabled' | 'personaId' | 'player' |
-  'authorsNote' | 'authorsNoteEnabled' | 'greetingIndex'>>;
+  'authorsNote' | 'authorsNoteEnabled' | 'greetingIndex' | 'ejsEnabled' | 'richDisplayEnabled'>>;
+type Create = { json?: string; png?: string; player?: string; personaId?: string };
 type Import = { json: string; name?: string };
 type Ref = { id: string };
 
@@ -93,8 +94,10 @@ const TRANSFER_LIMIT = 1.5 * 1024 * 1024;
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 function checkedResponse<T>(value: T): T {
-  if (jsonBytes(value) >= IPC_LIMIT) throw Error('响应过大，超过 2 MiB 通信限制，请精简内容。');
-  return value;
+  const json = JSON.stringify(value);
+  if (Buffer.byteLength(json) >= IPC_LIMIT) throw Error('响应过大，超过 2 MiB 通信限制，请精简内容。');
+  // Strip any stray undefined own properties so CodexHost's strict JSON IPC check never rejects.
+  return JSON.parse(json) as T;
 }
 
 function inRange(value: number, min: number, max: number, label: string) {
@@ -460,22 +463,37 @@ export class Studio {
     this.checkInitialView(s, data);
     return s;
   }
-  create({json,png,player,personaId}:{json?:string;png?:string;player?:string;personaId?:string}) {
+  async ensureEjs() {
+    await ensureHostEjsLoaded();
+  }
+  async ensureEjsForStory(s: Story) {
+    if (s.ejsEnabled && hasEjsInStory(s, this.data)) await this.ensureEjs();
+  }
+  private initialStory({json,png,player,personaId}: Create): Story {
     if (!json && !png) throw Error('请选择角色卡。');
     const card = storeCard(png ? parseCharacterCardPng(Buffer.from(png,'base64')) : parseCharacterCardJson(JSON.parse(json!)));
     const persona = this.data.personas.find(p => p.id === personaId);
     const name = persona?.name || [...(player?.trim() ?? '')].slice(0, 64).join('') ||
       byId(this.data.personas, this.data.activePersonaId, '默认人设').name;
     const id = randomUUID();
-    return this.save(this.prepare({
+    return {
       ...storyDefaults(), id, cardId: id, revision: 0, card, player: name,
       personaId: persona?.id ?? null, floors: [], bindings: {},
-    }));
+    };
+  }
+  create(p: Create) {
+    return this.save(this.prepare(this.initialStory(p)));
+  }
+  async createForHost(p: Create) {
+    const story = this.initialStory(p);
+    await this.ensureEjsForStory(story);
+    return this.view(this.save(this.prepare(story)));
   }
   view(s: Story) { return view(s, this.data); }
-  configure(p: Configuration) {
-    const s = this.idle(p);
+  private configuredStory(s: Story, p: Configuration) {
     const next = { ...s, revision: s.revision + 1 };
+    if (p.ejsEnabled !== undefined) next.ejsEnabled = flag(p.ejsEnabled);
+    if (p.richDisplayEnabled !== undefined) next.richDisplayEnabled = flag(p.richDisplayEnabled);
     if (p.memoryEnabled !== undefined) next.memoryEnabled = flag(p.memoryEnabled);
     if (p.recentFullFloors !== undefined)
       next.recentFullFloors = inRange(p.recentFullFloors, 1, 50, '保留全文楼层数（1–50）');
@@ -505,6 +523,17 @@ export class Studio {
           p.greetingIndex > (s.card.alternateGreetings?.length ?? 0)) throw Error('开场白序号无效。');
       next.greetingIndex = p.greetingIndex;
     }
+    return next;
+  }
+  async configureForHost(p: Configuration) {
+    const next = this.configuredStory(this.idle(p), p);
+    await this.ensureEjsForStory(next);
+    // Re-check the revision and bindings after the asynchronous load.
+    return this.view(this.configure(p));
+  }
+  configure(p: Configuration) {
+    const s = this.idle(p);
+    const next = this.configuredStory(s, p);
     if (!s.floors.length && next.greetingIndex === s.greetingIndex && next.player === s.player &&
         next.embeddedLorebookEnabled === s.embeddedLorebookEnabled &&
         JSON.stringify(next.lorebookIds) === JSON.stringify(s.lorebookIds)) {
@@ -586,10 +615,10 @@ export class Studio {
   }
   exportStory(p: Ref) {
     const s = this.get(p);
-    const { persona } = resources(s, this.data);
+    const { persona, books } = resources(s, this.data);
     const json = JSON.stringify({
       version: 1, exportedAt: new Date().toISOString(), cardName: s.card.name,
-      playthroughName: s.playthroughName, player: s.player, opening: renderOpening(s, persona),
+      playthroughName: s.playthroughName, player: s.player, opening: renderOpening(s, persona, books),
       state: s.floors.at(-1)?.state ?? s.initState,
       floors: s.floors.map(f => ({ ...f, candidates: candidatesOf(f), activeCandidate: f.activeCandidate ?? 0 })),
     });
@@ -623,6 +652,7 @@ export class Studio {
     if (!binding || binding.thread!==localThreadId(p.thread)) throw Error('请先绑定专用会话。');
     const input = retry ? s.floors.at(-1)!.input : p.input ?? '';
     const historyFloors = retry ? s.floors.slice(0, -1) : s.floors;
+    await this.ensureEjsForStory(s);
     const { prompt, matchedLore } = composePrompt(s, input, this.data, {
       historyFloors, baseState: historyFloors.at(-1)?.state ?? s.initState,
     });
@@ -801,15 +831,21 @@ interface Context {
 
 // Keep the card, previous MVU snapshots and long archives out of the 2 MiB Host IPC channel.
 function view(s: Story, data: Library) {
-  const { preset, persona, globalRegex } = resources(s, data);
+  const { preset, persona, books, globalRegex } = resources(s, data);
   const scripts = resolveRegexScripts(globalRegex, preset, s.card);
-  const opening = renderOpening(s, persona);
+  const opening = renderOpening(s, persona, books);
+  const openingDisplay = renderDisplayText(opening, scripts, macroContext(s, persona, undefined, 0), {
+    richDisplay: s.richDisplayEnabled, depth: s.floors.length, supplyStatusPlaceholder: false,
+  });
+  let hasRichDisplay = !!openingDisplay.hasRichBlocks;
   const floors = [];
   let budget = 640 * 1024 - 2;
   for (let i = s.floors.length - 1; i >= 0; i--) {
     const floor = s.floors[i];
     const { text, input, harness, matchedLoreCount, durationMs, memorySummary } = floor;
-    const display = renderDisplayText(text, scripts, macroContext(s, persona, undefined, i + 1));
+    const display = renderDisplayText(text, scripts, macroContext(s, persona, undefined, i + 1), {
+      depth: s.floors.length - 1 - i, richDisplay: s.richDisplayEnabled,
+    });
     const candidates = candidatesOf(floor).map((c, index) => ({ index, harness: c.harness,
       ...(c.durationMs === undefined ? {} : { durationMs: c.durationMs }),
       ...(c.matchedLoreCount === undefined ? {} : { matchedLoreCount: c.matchedLoreCount }),
@@ -821,12 +857,15 @@ function view(s: Story, data: Library) {
       ...(durationMs === undefined ? {} : { durationMs }) };
     budget -= jsonBytes(item) + (floors.length ? 1 : 0);
     if (budget < 0 && floors.length) break;
+    if (display.hasRichBlocks) hasRichDisplay = true;
     floors.unshift(item);
   }
   const { card } = s;
   const embedded = card.embeddedLorebook;
   return {
     id: s.id, name: card.name, opening, player: s.player, revision: s.revision,
+    ejsEnabled: s.ejsEnabled, richDisplayEnabled: s.richDisplayEnabled, hasRichDisplay,
+    ...(openingDisplay.displaySegments ? { openingSegments: openingDisplay.displaySegments } : {}),
     cardId: s.cardId, playthroughName: s.playthroughName, preferredHarness: s.preferredHarness,
     memoryEnabled: s.memoryEnabled, recentFullFloors: s.recentFullFloors,
     bindings: s.bindings, pending: s.pending ?? null, draft: s.draft ?? null,
@@ -839,6 +878,7 @@ function view(s: Story, data: Library) {
       name: embedded.name, entryCount: embedded.entries.length, enabled: s.embeddedLorebookEnabled,
     } : null,
     cardMeta: {
+      hasEjs: hasEjsInStory(s, data),
       hasSystemPrompt: !!card.systemPrompt, hasPostHistory: !!card.postHistoryInstructions,
       regexCount: card.regexScripts?.length ?? 0,
     },
@@ -854,11 +894,18 @@ export function activate(ctx: Context) {
       return result instanceof Promise ? result.then(checkedResponse) : checkedResponse(result);
     });
   }
+  function registerStory<T extends Ref, R>(method: string, fn: (p: T) => R, project?: (value: R) => unknown) {
+    register(method, async (p: T) => {
+      await studio.ensureEjsForStory(studio.get(p));
+      const result = fn.call(studio, p);
+      return project ? project(result) : result;
+    });
+  }
   register('library', studio.library);
   register('available', studio.available);
   register('catalog', studio.catalog);
-  register('preview', studio.preview);
-  register('previewDetail', studio.previewDetail);
+  registerStory('preview', studio.preview);
+  registerStory('previewDetail', studio.previewDetail);
   register('preset.import', studio.importPreset, p => ({ preset: presetSummary(p), ...studio.presetList() }));
   register('preset.get', studio.getPreset, presetDetail);
   register('preset.togglePrompt', studio.togglePrompt, presetDetail);
@@ -873,24 +920,23 @@ export function activate(ctx: Context) {
   register('regex.import', studio.importRegex, rules => ({ added: rules.length, ...studio.regexList() }));
   register('regex.toggle', studio.toggleRegex, () => studio.regexList());
   register('regex.delete', studio.deleteRegex, () => studio.regexList());
-  register('create', studio.create, s => studio.view(s));
-  register('story.configure', studio.configure, s => studio.view(s));
-  register('story.branch', studio.branch);
+  register('create', studio.createForHost);
+  register('story.configure', studio.configureForHost);
+  registerStory('story.branch', studio.branch);
   register('story.delete', studio.deleteStory);
-  register('story.rollback', studio.rollback, s => studio.view(s));
-  register('floor.edit', studio.editFloor, s => studio.view(s));
-  register('floor.selectCandidate', studio.selectCandidate, s => studio.view(s));
-  register('state.patch', studio.patchState, s => studio.view(s));
-  register('story.importChat', studio.importChat);
-  register('story.export', studio.exportStory);
-  register('draft.commit', studio.commitDraft, s => studio.view(s));
-  register('draft.discard', studio.discardDraft, s => studio.view(s));
-  register('sync', async (p: Ref) => studio.view(await studio.sync(p, { recoverProtectedPaths: true })));
+  registerStory('story.rollback', studio.rollback, s => studio.view(s));
+  registerStory('floor.edit', studio.editFloor, s => studio.view(s));
+  registerStory('floor.selectCandidate', studio.selectCandidate, s => studio.view(s));
+  registerStory('state.patch', studio.patchState, s => studio.view(s));
+  registerStory('story.importChat', studio.importChat);
+  registerStory('story.export', studio.exportStory);
+  registerStory('draft.commit', studio.commitDraft, s => studio.view(s));
+  registerStory('draft.discard', studio.discardDraft, s => studio.view(s));
+  registerStory('sync', async (p: Ref) => studio.view(await studio.sync(p, { recoverProtectedPaths: true })));
   for (const action of ['get','bind','start','regenerate','stop','discard','undo'] as const) {
-    ctx.handle(action, async p=>{
-      const params=p as Selection & {key:string};
+    registerStory(action, async (params: Selection & {key:string}) => {
       if (action==='stop' && !params.key) throw Error('缺少回合标识。');
-      return checkedResponse(studio.view(await studio[action](params)));
+      return studio.view(await studio[action](params));
     });
   }
 }

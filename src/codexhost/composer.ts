@@ -3,7 +3,8 @@ import { evaluateMacros, type MacroContext } from '../core/macro-engine.js';
 import { applyMvuUpdates, extractInitVarFromLorebooks, extractInitVarFromText,
   findMvuBlocks, mergeInitVarDefaults } from '../core/mvu-engine.js';
 import { compilePreset, compareInChatDepthBlocks } from '../core/preset-parser.js';
-import { applyRegexScripts, closeDanglingCotTags, resolveRegexScripts } from '../core/regex-engine.js';
+import { applyRegexScripts, closeDanglingCotTags, foldUnknownCustomTags, resolveRegexScripts,
+  sanitizeStaticHtml, splitFloorSegments, type FloorSegment } from '../core/regex-engine.js';
 import { blankSpans, findProtectedSpans, removeSpans, type TextSpan } from '../core/text-ranges.js';
 import type { Lorebook, RegexScript } from '../core/types.js';
 import { resources, type Card, type Floor, type Library, type Story } from './store.js';
@@ -11,6 +12,34 @@ import { resources, type Card, type Floor, type Library, type Story } from './st
 const PROMPT_LIMIT = 256 * 1024;
 export const VIEW_LIMIT = 1024 * 1024;
 export const viewError = () => Error('角色卡展开后的快照超过 1 MiB，请精简开场内容。');
+
+let renderTemplate: typeof import('./ejs-sandbox.js').renderHostEjsTemplate | undefined;
+
+export async function ensureHostEjsLoaded(): Promise<void> {
+  if (renderTemplate) return;
+  const mod = await import('./ejs-sandbox.js');
+  await mod.initHostEjsSandbox();
+  renderTemplate = mod.renderHostEjsTemplate;
+}
+
+export function isHostEjsLoaded(): boolean {
+  return !!renderTemplate;
+}
+
+export function hasEjsTemplate(text?: string | null): boolean {
+  return typeof text === 'string' && text.includes('<%');
+}
+
+export function hasEjsInStory(s: Story, library: Library): boolean {
+  const { card } = s;
+  const { books, preset, persona } = resources(s, library);
+  return [card.name, card.description, card.personality, card.scenario, card.systemPrompt,
+    card.postHistoryInstructions, card.messageExample, card.firstMessage, ...(card.alternateGreetings ?? []),
+    persona, s.authorsNote].some(hasEjsTemplate) ||
+    !!preset?.prompts.some(p => p.enabled && !p.unused && hasEjsTemplate(p.content)) ||
+    selectedBooks(card, books, s.embeddedLorebookEnabled)
+      .some(book => book.entries.some(e => e.enabled && hasEjsTemplate(e.content)));
+}
 
 function selectedBooks(card: Card, external: Lorebook[], embedded: boolean) {
   return embedded && card.embeddedLorebook ? [card.embeddedLorebook, ...external] : external;
@@ -53,15 +82,29 @@ export function macroContext(s: Story, persona: string, input?: string, turn = s
   };
 }
 
-export function renderOpening(s: Story, persona: string) {
+function openingResult(s: Story, persona: string, books: Lorebook[]) {
   const raw = greeting(s.card, s.greetingIndex);
-  const narrative = removeSpans(raw, findMvuBlocks(raw)).replace(/<initvar>[\s\S]*?<\/initvar>/gi, '');
+  let narrative = removeSpans(raw, findMvuBlocks(raw)).replace(/<initvar>[\s\S]*?<\/initvar>/gi, '');
+  const ejsEvaluated = s.ejsEnabled && hasEjsTemplate(narrative) && isHostEjsLoaded();
+  const statData = ejsEvaluated ? structuredClone(s.initState) : s.initState;
+  const vars = {};
+  if (ejsEvaluated) {
+    narrative = renderTemplate!(narrative, { statData, vars, card: s.card, userName: s.player,
+      lorebooks: selectedBooks(s.card, books, s.embeddedLorebookEnabled) });
+    if (Buffer.byteLength(narrative) > VIEW_LIMIT) throw viewError();
+  }
   guardExpansion(narrative, { char: s.card.name, charifnotgroup: s.card.name, user: s.player,
     persona, scenario: s.card.scenario, original: s.card.postHistoryInstructions });
-  return evaluateMacros(narrative, {
+  const opening = evaluateMacros(narrative, {
     char: s.card.name, user: s.player, persona, scenario: s.card.scenario,
-    statData: s.initState, vars: {}, original: s.card.postHistoryInstructions,
+    statData, vars, original: s.card.postHistoryInstructions,
   }).trim();
+  if (Buffer.byteLength(opening) > VIEW_LIMIT) throw viewError();
+  return { opening, ejsEvaluated };
+}
+
+export function renderOpening(s: Story, persona: string, books: Lorebook[] = []) {
+  return openingResult(s, persona, books).opening;
 }
 
 const outputRules = [
@@ -76,8 +119,21 @@ export function composePrompt(s: Story, input: string, library: Library,
   const floors = options.historyFloors ?? s.floors;
   const { preset, books, persona, globalRegex } = resources(s, library);
   const ctx = macroContext({ ...s, floors }, persona, input);
-  if (options.baseState !== undefined) ctx.statData = options.baseState;
-  const expand = (raw: string) => evaluateMacros(raw, ctx);
+  const active = selectedBooks(card, books, s.embeddedLorebookEnabled);
+  const ejsStatData = structuredClone(options.baseState ?? ctx.statData ?? {});
+  const ejsVars: Record<string, string> = {};
+  ctx.vars = ejsVars;
+  ctx.statData = ejsStatData;
+  const initial = openingResult(s, persona, books);
+  const opening = initial.opening;
+  let ejsEvaluated = initial.ejsEvaluated;
+  // Only authored settings go through this path. History and action are data.
+  const renderEjs = (raw: string) => {
+    if (!s.ejsEnabled || !hasEjsTemplate(raw) || !renderTemplate) return raw;
+    ejsEvaluated = true;
+    return renderTemplate(raw, { statData: ejsStatData, vars: ejsVars, card, lorebooks: active, userName: player });
+  };
+  const expand = (raw: string) => evaluateMacros(renderEjs(raw), ctx);
   const scripts = resolveRegexScripts(globalRegex, preset, card);
   const filter = (text: string, placement: number, depth: number) =>
     applyRegexScripts(text, scripts, { placement, depth, target: 'prompt', macroCtx: ctx });
@@ -94,9 +150,7 @@ export function composePrompt(s: Story, input: string, library: Library,
   recent.forEach((f, i) => history.push(
     player + '：' + f.input + '\n' + card.name + '：' + filter(f.text, 2, recent.length - 1 - i)));
   const action = filter(input, 1, 0);
-  const opening = renderOpening(s, persona);
   if (!floors.length) ctx.lastCharMessage = opening;
-  const active = selectedBooks(card, books, s.embeddedLorebookEnabled);
   const names = new Map(active.map(b => [b.id, b.name]));
   const scan = scanLorebooks(active.map(b => ({ ...b, recursiveScanning: true })), {
     recentMessages: [opening, ...history, action], currentTurn: floors.length + 1,
@@ -114,7 +168,7 @@ export function composePrompt(s: Story, input: string, library: Library,
     charPersonality: card.personality, scenario: card.scenario, personaDescription: persona,
     worldInfoAfter: worldInfo('after_char'), dialogueExamples: card.messageExample,
   };
-  const compiled = preset ? compilePreset(preset, ctx, slots, { ejsRender: s => s }) : null;
+  const compiled = preset ? compilePreset(preset, ctx, slots, { ejsRender: renderEjs }) : null;
   const settings = compiled?.staticText ?? [
     slots.worldInfoBefore, card.systemPrompt, slots.charDescription, slots.charPersonality,
     slots.scenario, persona, slots.worldInfoAfter, slots.dialogueExamples,
@@ -146,14 +200,29 @@ export function composePrompt(s: Story, input: string, library: Library,
     const bytes = Buffer.byteLength(prompt);
     if (bytes <= PROMPT_LIMIT) {
       return { prompt, bytes, truncatedFloors: floors.length - history.length,
-        matchedLore, presetName: preset?.name ?? null };
+        matchedLore, presetName: preset?.name ?? null, ejsEvaluated };
     }
     if (!history.length) throw Error('本轮设定和输入超过 256 KiB，请精简。');
     history.shift();
   }
 }
 
-export function renderDisplayText(text: string, scripts: RegexScript[], macroCtx: MacroContext) {
+function boundedSegments(segments: FloorSegment[]): FloorSegment[] {
+  if (segments.length > 16) {
+    const tail = segments.splice(15).map(seg => seg.kind === 'text' ? seg.content : seg.html);
+    segments.push({ kind: 'text', content: tail.join('\n') });
+  }
+  return segments.map(seg => {
+    if (seg.kind === 'text') return seg;
+    if (Buffer.byteLength(seg.html) > 128 * 1024) return { kind: 'text', content: seg.html };
+    if (seg.kind === 'html') return { kind: 'html', html: sanitizeStaticHtml(seg.html) };
+    // Omit undefined title: CodexHost 0.47.1 rejects own keys with undefined values over IPC.
+    return seg.title ? { kind: 'widget', html: seg.html, title: seg.title } : { kind: 'widget', html: seg.html };
+  });
+}
+
+export function renderDisplayText(text: string, scripts: RegexScript[], macroCtx: MacroContext,
+  options: { depth?: number; richDisplay?: boolean; supplyStatusPlaceholder?: boolean } = {}) {
   const source = closeDanglingCotTags(text);
   const scannable = blankSpans(source, findProtectedSpans(source, { inlineCode: true, fencedCode: true }));
   const tags = /<(\/?)(think|thought|thinking|reasoning|cot|scratchpad|think_nya)(?:\s[^>]*)?>/gi;
@@ -177,6 +246,11 @@ export function renderDisplayText(text: string, scripts: RegexScript[], macroCtx
   }
   const body = removeSpans(source, spans).trim();
   const thinking = thoughts.filter(Boolean).join('\n\n');
-  const cleaned = applyRegexScripts(body, scripts, { placement: 2, target: 'display', depth: 0, macroCtx });
-  return { displayText: cleaned.trim() || body || text, ...(thinking ? { thinking } : {}) };
+  const cleaned = applyRegexScripts(body, scripts, { placement: 2, target: 'display', depth: options.depth ?? 0,
+    macroCtx, supplyMissingStatusPlaceholder: options.supplyStatusPlaceholder ?? true });
+  const segments = splitFloorSegments(foldUnknownCustomTags(cleaned, 'fold', false));
+  const rich = segments.some(seg => seg.kind !== 'text');
+  return { displayText: cleaned.trim() || body || text, ...(thinking ? { thinking } : {}),
+    ...(rich ? { hasRichBlocks: true as const } : {}),
+    ...(rich && options.richDisplay === true ? { displaySegments: boundedSegments(segments) } : {}) };
 }

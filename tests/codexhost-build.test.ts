@@ -39,7 +39,7 @@ function fixture(overrides = {}) {
 // Exercise native ESM outside Vite and the repository's node_modules resolution path.
 function runBackend(outDir: string, script: string) {
   const output = execFileSync(process.execPath, ['--input-type=module'], {
-    cwd: outDir, encoding: 'utf8',
+    cwd: outDir, encoding: 'utf8', timeout: 5000, env: { ...process.env, NODE_PATH: '', NODE_OPTIONS: '' },
     input: `
       const { activate, Studio, SETUP } = await import('./backend.mjs');
       ${script}
@@ -48,7 +48,7 @@ function runBackend(outDir: string, script: string) {
   return JSON.parse(output);
 }
 
-it('builds only declared files and runs the bundled handlers in a clean Node process', async () => {
+it('builds six files and runs plain stories even when the sandbox module is absent', async () => {
   const { sourceDir, outDir } = fixture();
   mkdirSync(outDir);
   writeFileSync(join(outDir, 'stale.html'), '');
@@ -56,12 +56,15 @@ it('builds only declared files and runs the bundled handlers in a clean Node pro
   await buildHostExtension({ sourceDir, outDir });
 
   const assets = ['manifest.json', 'page.mjs', 'reader.css', 'web.mjs'];
-  expect(readdirSync(outDir).sort()).toEqual(['backend.mjs', ...assets]);
+  expect(readdirSync(outDir).sort()).toEqual(['backend.mjs', 'ejs-sandbox.mjs', ...assets]);
   for (const name of assets) {
     expect(readFileSync(join(outDir, name))).toEqual(readFileSync(join(sourceDir, name)));
   }
-  const bytes = statSync(join(outDir, 'backend.mjs')).size;
-  expect(bytes).toBeLessThanOrEqual(limit);
+  for (const file of validateHostPackage(outDir)) {
+    expect(file.name).not.toMatch(/\.(wasm|html)$/i);
+    if (file.name.endsWith('.mjs')) expect(file.bytes).toBeLessThanOrEqual(limit);
+  }
+  rmSync(join(outDir, 'ejs-sandbox.mjs'));
 
   const { stories, prompt } = runBackend(outDir, `
     const methods = {};
@@ -71,12 +74,37 @@ it('builds only declared files and runs the bundled handlers in a clean Node pro
       character_book: { entries: [{ keys: ['灯塔'], content: '守塔人每晚巡逻。' }] },
     } }) });
     const { stories } = await methods.library();
-    const prompt = await methods.preview({ ...story, input: '走向灯塔' });
+    const { prompt } = await methods.previewDetail({ ...await methods.get(story), input: '走向灯塔' });
     console.log(JSON.stringify({ stories, prompt }));
   `);
   expect(stories).toMatchObject([{ name: '远岚', count: 0 }]);
   expect(prompt).toContain('远岚点起灯。');
   expect(prompt).toContain('守塔人每晚巡逻。');
+});
+
+it('runs packaged QuickJS from memory with no node_modules, interrupts loops and recovers', async () => {
+  const { root, sourceDir, outDir } = fixture();
+  await buildHostExtension({ sourceDir, outDir });
+  expect(readdirSync(root)).not.toContain('node_modules');
+  const result = runBackend(outDir, `
+    const methods = {};
+    await activate({ dataDir: '../data', handle(name, fn) { methods[name] = fn; } });
+    const story = await methods.create({ json: JSON.stringify({
+      name: '远岚', first_mes: '<initvar>{"score":42}</initvar>分数=<%= getvar("stat_data.score") %>',
+      description: '<%= _.upperCase("northWind") %> <%= getvar("stat_data.score") %>',
+    }) });
+    const sandbox = await import('./ejs-sandbox.mjs');
+    const loop = '<% while (true) {} %>';
+    const bad = await methods['story.configure']({ ...story, authorsNote: loop, authorsNoteEnabled: true });
+    const interrupted = await methods.previewDetail({ ...bad, input: '继续' });
+    const good = await methods['story.configure']({ ...bad, authorsNote: '<%= char %>回来了' });
+    const next = await methods.previewDetail({ ...good, input: '继续' });
+    console.log(JSON.stringify({ ready: sandbox.isHostEjsSandboxReady(), opening: story.opening,
+      stopped: interrupted.prompt.includes(loop), next }));
+  `);
+  expect(result).toMatchObject({ ready: true, opening: '分数=42', stopped: true, next: { ejsEvaluated: true } });
+  expect(result.next.prompt).toContain('NORTH WIND 42');
+  expect(result.next.prompt).toContain('远岚回来了');
 });
 
 it('runs the CLI against a temporary project and reports the custom output sizes', () => {
@@ -91,7 +119,8 @@ it('runs the CLI against a temporary project and reports the custom output sizes
   const files = validateHostPackage(outDir);
   const bytes = statSync(join(outDir, 'backend.mjs')).size;
   expect(report).toContain(`backend.mjs  ${bytes} bytes`);
-  expect(report).toContain(`5 files, ${files.reduce((sum, file) => sum + file.bytes, 0)} bytes total`);
+  expect(report).toContain(`ejs-sandbox.mjs  ${statSync(join(outDir, 'ejs-sandbox.mjs')).size} bytes`);
+  expect(report).toContain(`6 files, ${files.reduce((sum, file) => sum + file.bytes, 0)} bytes total`);
 });
 
 it('validates MVU patches in the bundled Studio without running the Host CLI', async () => {

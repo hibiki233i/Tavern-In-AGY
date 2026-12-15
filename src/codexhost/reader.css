@@ -757,6 +757,122 @@
   margin-top: 4px;
 }
 
+/* ---------- rich display */
+
+/* The card has rich display but it is switched off: one washed line, no alarm. */
+.ts-rich-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 10px;
+  padding: 7px 6px 7px 12px;
+  background: var(--ts-wash);
+  border-radius: 6px;
+}
+
+.ts-rich-hint p {
+  min-width: 0;
+  margin: 0;
+  color: var(--ts-ink-muted);
+  font-size: 12.5px;
+}
+
+.ts-rich-hint .ts-btn {
+  flex: none;
+  margin: -3px 0;
+  color: var(--ts-ink);
+}
+
+.ts-segments {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+/* Card HTML is a plate tipped into the manuscript: a sheet of its own, mounted with a margin,
+   and a perforated seam under the caption where the reader's page ends and the sandbox begins. */
+.ts-sandbox {
+  min-width: 0;
+  margin: 0;
+  background: var(--ts-sheet);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+}
+
+.ts-sandbox-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 10px;
+  padding: 4px 4px 4px 12px;
+  border-bottom: 1px dashed var(--ts-rule-strong);
+}
+
+.ts-sandbox-title {
+  min-width: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 12.5px;
+  letter-spacing: 0.04em;
+  overflow-wrap: anywhere;
+}
+
+/* The seal's square says what may run: hollow for static layout, inked when the panel's scripts run. */
+.ts-sandbox-seal {
+  color: var(--ts-ink-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.ts-sandbox-seal::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 5px;
+  border: 1px solid currentColor;
+  border-radius: 1px;
+}
+
+.ts-sandbox.is-widget .ts-sandbox-seal::before {
+  background: currentColor;
+}
+
+.ts-sandbox-toggle {
+  margin-left: auto;
+}
+
+/* Height arrives from the frame's own report; the mount margin keeps the card's art off the plate edge. */
+.ts-sandbox-frame {
+  display: block;
+  width: calc(100% - 24px);
+  margin: 10px 12px 12px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color-scheme: inherit;
+}
+
+.ts-sandbox-src {
+  max-height: 22rem;
+  margin: 0;
+  padding: 10px 12px 12px;
+  overflow: auto;
+  color: var(--ts-ink);
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+}
+
+.ts-gauge .ts-tag {
+  align-self: center;
+}
+
 /* ---------- state ledger */
 
 .ts-ledger {
@@ -2190,6 +2306,9 @@
   .ts-floor.is-salvage { padding-right: 10px; padding-left: 16px; }
   .ts-floor.is-salvage::before { left: 6px; }
   .ts-asking { padding-inline: 10px; }
+  .ts-sandbox-head { padding-left: 8px; }
+  .ts-sandbox-frame { width: calc(100% - 16px); margin: 8px; }
+  .ts-sandbox-src { padding-inline: 8px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

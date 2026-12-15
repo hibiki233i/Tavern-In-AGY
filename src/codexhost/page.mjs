@@ -286,6 +286,140 @@ function builder(doc) {
   };
 }
 
+// ---------- rich display: card HTML only ever runs inside null-origin sandboxed frames.
+// The reader never parses card markup itself; the string goes into srcdoc and nowhere else.
+//
+// Two frames per plate. The outer shell holds only our own code; the card lives in a frame
+// inside it. The shell's CSP has frame-src 'none', and the browser checks a frame's navigation
+// against its parent's policy, so a card that tries to leave its document (a script setting
+// location, a meta refresh, a link) is refused before any request goes out. The Navigation API
+// cannot do this: its events are disabled in opaque-origin documents. The shell also keeps the
+// reader's token to itself, so card scripts never see it.
+
+const SANDBOX_MIN = 40;
+const SANDBOX_MAX = 2400;
+const SANDBOX_START = 120;
+const SANDBOX_MESSAGE = 'ts-sandbox-height';
+const SANDBOX_INNER = 'ts-sandbox-inner';
+const SANDBOX_INK = {
+  dark: { ink: '#d8cfbf', bright: '#eee6d7', rule: '#554c40', stop: '#e07259' },
+  light: { ink: '#2a2721', bright: '#14120e', rule: '#a2a498', stop: '#ab3d28' },
+};
+const SANDBOX_STOP_TEXT = '这个面板试图跳转到沙箱之外，已停止显示。可以查看源码了解它的内容。';
+
+const richOn = (story) => story?.richDisplayEnabled === true;
+const richSegments = (value) => (Array.isArray(value) && value.length ? value : null);
+// Exact for a double-quoted attribute value: the tokenizer only ends it at " and decodes &.
+const attrText = (text) => text.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+
+function randomToken() {
+  const bytes = new Uint8Array(16);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') globalThis.crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function sandboxPolicy(scripts) {
+  return "default-src 'none'; style-src 'unsafe-inline'; "
+    + `script-src ${scripts}; img-src data:; font-src data:; connect-src 'none'; `
+    + "frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
+}
+
+// The CSP is always the first element in <head>, ahead of anything else in the document.
+function sandboxHead(policy, tone, style) {
+  return '<!doctype html><html><head>'
+    + `<meta http-equiv="Content-Security-Policy" content="${policy}">`
+    + '<meta http-equiv="x-dns-prefetch-control" content="off">'
+    + '<meta name="referrer" content="no-referrer">'
+    + `<meta name="color-scheme" content="${tone}">`
+    + `<style>${style}</style>`;
+}
+
+// Card frame defaults: low specificity so the card's own styles always win; transparent so the plate shows through.
+function sandboxBase(tone) {
+  const c = SANDBOX_INK[tone];
+  return `:where(:root){color-scheme:${tone}}`
+    + '*,*::before,*::after{box-sizing:border-box}'
+    + ':where(html,body){margin:0;padding:0;background:transparent}'
+    + `:where(body){display:flow-root;color:${c.ink};font:14px/1.75 "Songti SC","Noto Serif SC","Source Han Serif SC",`
+    + '"Noto Serif CJK SC","STSong",serif;letter-spacing:.02em;overflow-wrap:anywhere}'
+    + `:where(a){color:${c.bright};text-decoration-color:${c.rule};text-underline-offset:3px}`
+    + ':where(img,video,canvas){max-width:100%;height:auto}:where(svg){max-width:100%}'
+    + ':where(table){max-width:100%;border-collapse:collapse}:where(pre){white-space:pre-wrap}'
+    + `:where(hr){border:0;border-top:1px solid ${c.rule}}`;
+}
+
+function sandboxShellStyle(tone) {
+  const c = SANDBOX_INK[tone];
+  return `:root{color-scheme:${tone}}html,body{height:100%;margin:0;padding:0;background:transparent;overflow:hidden}`
+    + 'iframe{display:block;width:100%;height:100%;border:0;background:transparent}'
+    + `p{margin:0;padding:2px 0 2px 10px;color:${c.ink};border-left:2px solid ${c.stop};`
+    + 'font:12.5px/1.6 "PingFang SC","Hiragino Sans GB","Noto Sans SC","Microsoft YaHei",system-ui,sans-serif}';
+}
+
+// Runs in the card frame before any card markup, so an unclosed tag in the card can neither
+// swallow it nor borrow its nonce. It only reports the content height to the shell. Height comes
+// from the body's children rather than scrollHeight, so `min-height: 100vh` cards settle at their
+// content instead of growing with every report.
+function sandboxProbe() {
+  return '(function(){var last=-1,queued=0,ro=null;'
+    + 'function px(v){v=parseFloat(v);return isFinite(v)?v:0;}'
+    + 'function measure(){queued=0;var b=document.body;if(!b)return;var r=document.createRange(),bottom=0;'
+    + 'for(var n=b.firstChild;n;n=n.nextSibling){'
+    + 'if(n.nodeType===1){var s=getComputedStyle(n);if(s.position==="fixed"||s.display==="none")continue;'
+    + 'if(s.display==="contents"){r.selectNodeContents(n);bottom=Math.max(bottom,r.getBoundingClientRect().bottom);continue;}'
+    + 'bottom=Math.max(bottom,n.getBoundingClientRect().bottom+px(s.marginBottom));if(ro)ro.observe(n);}'
+    + 'else if(n.nodeType===3&&/\\S/.test(n.data)){r.selectNodeContents(n);bottom=Math.max(bottom,r.getBoundingClientRect().bottom);}}'
+    + 'var bs=getComputedStyle(b);'
+    + 'var h=Math.ceil(bottom+(window.scrollY||0)+px(bs.paddingBottom)+px(bs.borderBottomWidth)+px(bs.marginBottom));'
+    + `if(h===last)return;last=h;parent.postMessage({type:${JSON.stringify(SANDBOX_INNER)},height:h},"*");}`
+    + 'function schedule(){if(!queued)queued=requestAnimationFrame(measure);}'
+    + 'if(typeof ResizeObserver==="function"){ro=new ResizeObserver(schedule);ro.observe(document.documentElement);}'
+    + 'new MutationObserver(schedule).observe(document.documentElement,{childList:true,subtree:true,attributes:true,characterData:true});'
+    + 'document.addEventListener("DOMContentLoaded",function(){if(ro&&document.body)ro.observe(document.body);schedule();});'
+    + 'document.addEventListener("load",schedule,true);document.addEventListener("toggle",schedule,true);'
+    + 'addEventListener("load",schedule);if(document.fonts&&document.fonts.ready)document.fonts.ready.then(schedule);'
+    + '})();';
+}
+
+// Runs in the shell. Accepts heights only from its own card frame and relays them with the token.
+// Any blocked child-frame navigation fires a frame-src CSP violation on the shell (even when a
+// script redirects synchronously before the first load) or a second load; the frame is removed
+// and a short note takes its place.
+function sandboxRelay(token) {
+  return `(function(){var t=${JSON.stringify(token)},f=document.querySelector("iframe"),loads=0,last=-1;`
+    + `function send(h){h=Math.max(0,Math.min(${SANDBOX_MAX},Math.ceil(h)));if(h===last)return;last=h;`
+    + `parent.postMessage({type:${JSON.stringify(SANDBOX_MESSAGE)},token:t,height:h},"*");}`
+    + 'function stop(){if(!f)return;f.remove();f=null;'
+    + `var p=document.createElement("p");p.textContent=${JSON.stringify(SANDBOX_STOP_TEXT)};document.body.append(p);`
+    + 'send(p.getBoundingClientRect().bottom);}'
+    + 'addEventListener("securitypolicyviolation",function(e){if(/frame-src/i.test(e.effectiveDirective||e.violatedDirective||""))stop();});'
+    + 'addEventListener("message",function(e){if(!f||e.source!==f.contentWindow)return;var d=e.data;'
+    + `if(!d||typeof d!=="object"||d.type!==${JSON.stringify(SANDBOX_INNER)}||typeof d.height!=="number"||!isFinite(d.height))return;`
+    + `var h=Math.max(0,Math.min(${SANDBOX_MAX},Math.ceil(d.height)));f.style.height=h+"px";send(h);});`
+    + 'if(f)f.addEventListener("load",function(){loads+=1;if(loads>=2)stop();});'
+    + '})();';
+}
+
+// Builds the shell's srcdoc for one segment; the card document rides inside it as an escaped srcdoc.
+// Card markup follows our prologue as-is: the HTML parser folds a full document's
+// <!doctype>/<html>/<head> into the prologue, and a fragment lands in <body>.
+// Both frames share one policy (a srcdoc frame also inherits its parent's). 'html' segments get a
+// nonce-only script-src, which blocks the card's own scripts, inline handlers and javascript: URLs.
+function buildSandboxDoc(rawHtml, { token, allowCardScripts, ink }) {
+  const tone = ink === 'light' ? 'light' : 'dark';
+  const markup = String(rawHtml ?? '').replace(/<base\b[^>]*>/gi, '');
+  const nonce = allowCardScripts ? '' : randomToken();
+  const policy = sandboxPolicy(allowCardScripts ? "'unsafe-inline'" : `'nonce-${nonce}'`);
+  const nonceAttr = nonce ? ` nonce="${nonce}"` : '';
+  const card = sandboxHead(policy, tone, sandboxBase(tone))
+    + `<script${nonceAttr}>${sandboxProbe()}</script>`
+    + markup;
+  return sandboxHead(policy, tone, sandboxShellStyle(tone)) + '</head><body>'
+    + `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" title="卡片内容" srcdoc="${attrText(card)}"></iframe>`
+    + `<script${nonceAttr}>${sandboxRelay(token)}</script></body></html>`;
+}
+
 export function mount(container, api, context) {
   const doc = container.ownerDocument ?? document;
   const win = doc.defaultView ?? globalThis;
@@ -314,7 +448,7 @@ export function mount(container, api, context) {
     notice: null, // { tone: 'error' | 'info', text }
     syncError: null,
     confirmUndo: false,
-    preview: null, // { prompt, bytes, detailed, truncatedFloors, matchedLore, presetName }
+    preview: null, // { prompt, bytes, detailed, truncatedFloors, matchedLore, presetName, ejsEvaluated }
     ledgerOpen: false,
     thoughts: new Set(), // `${story id}:${floor index}` with the reasoning unfolded
     summaries: new Set(), // `${story id}:${floor index}` with the memory summary unfolded
@@ -331,6 +465,7 @@ export function mount(container, api, context) {
     importPlayer: '',
     importPersona: null, // persona id, CUSTOM, or null to follow the default persona
     copied: false,
+    sandboxSource: new Set(), // `${story id}:${place}:${segment}` plates showing their HTML source
     desk: {
       open: false,
       tab: 'story',
@@ -361,6 +496,8 @@ export function mount(container, api, context) {
   let focusNext = null;
   let revealFocus = false;
   let deskScrollReset = false;
+  const sandboxFrames = new Map(); // token -> iframe in the current manuscript
+  const sandboxHeights = new Map(); // plate key -> last reported height, so rebuilds keep their layout
 
   const root = h('div', { class: 'ts-root', lang: 'zh-CN' });
   const header = h('header', { class: 'ts-head' });
@@ -407,7 +544,13 @@ export function mount(container, api, context) {
     if (scheme === 'dark' || scheme === 'light') return scheme;
     return win.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   }
-  const syncInk = () => { root.dataset.ink = detectInk(); };
+  // Sandboxed plates carry their base ink inside srcdoc, so a theme change redraws them.
+  const syncInk = () => {
+    const ink = detectInk();
+    if (root.dataset.ink === ink) return;
+    root.dataset.ink = ink;
+    if (state.view === 'reader' && richOn(state.story)) render();
+  };
   const themeObserver = new win.MutationObserver(syncInk);
   for (const node of [doc.documentElement, doc.body].filter(Boolean)) {
     themeObserver.observe(node, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
@@ -677,6 +820,30 @@ export function mount(container, api, context) {
   }
   win.addEventListener('focus', onReturn);
   root.addEventListener('pointerenter', onReturn);
+
+  // The only thing a sandboxed plate may say is its own content height. The token finds the
+  // frame, the source must be that exact frame's window, and every other message is dropped.
+  function onSandboxMessage(event) {
+    if (event.origin !== 'null') return;
+    const data = event.data;
+    if (!data || typeof data !== 'object' || typeof data.token !== 'string') return;
+    const frame = sandboxFrames.get(data.token);
+    if (!frame || event.source !== frame.contentWindow) return;
+    if (data.type !== SANDBOX_MESSAGE || typeof data.height !== 'number' || !Number.isFinite(data.height)) return;
+    const px = Math.round(Math.min(SANDBOX_MAX, Math.max(SANDBOX_MIN, data.height)));
+    if (frame.style.height === `${px}px`) return;
+    // A reader parked at the end of the story stays there while plates settle.
+    const atEnd = scroller.scrollHeight > scroller.clientHeight
+      && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 24;
+    frame.style.height = `${px}px`;
+    const key = frame.getAttribute('data-sandbox');
+    if (key) {
+      if (sandboxHeights.size > 400) sandboxHeights.clear();
+      sandboxHeights.set(key, px);
+    }
+    if (atEnd) scroller.scrollTop = scroller.scrollHeight;
+  }
+  win.addEventListener('message', onSandboxMessage);
 
   // ---------- actions
 
@@ -1213,11 +1380,14 @@ export function mount(container, api, context) {
           truncatedFloors: Math.max(0, Number(detail.truncatedFloors) || 0),
           matchedLore: list(detail.matchedLore),
           presetName: typeof detail.presetName === 'string' ? detail.presetName : '',
+          ejsEvaluated: detail.ejsEvaluated === true,
         };
       } catch {
         // Older backends only know preview(); its errors are the ones worth showing.
         const prompt = String(await invoke('preview', params));
-        result = { detailed: false, prompt, bytes: byteLength(prompt), truncatedFloors: 0, matchedLore: [], presetName: '' };
+        result = {
+          detailed: false, prompt, bytes: byteLength(prompt), truncatedFloors: 0, matchedLore: [], presetName: '', ejsEvaluated: false,
+        };
       }
       state.preview = result;
       focusNext = 'sheet-close';
@@ -1277,6 +1447,20 @@ export function mount(container, api, context) {
     state.desk.confirm = null;
     deskScrollReset = true;
     focusNext = `tab-${state.desk.tab}`;
+    render();
+  }
+
+  // From the plain-text hint: open 本故事 with focus on the sandbox switch, so the reader
+  // reads the safety note and turns it on themselves instead of it changing silently.
+  function openRichSettings() {
+    if (state.view !== 'reader' || !state.story) return;
+    state.desk.tab = 'story';
+    state.desk.open = true;
+    state.desk.notice = null;
+    state.desk.confirm = null;
+    deskScrollReset = true;
+    revealFocus = true;
+    focusNext = 'story-rich';
     render();
   }
 
@@ -1749,6 +1933,85 @@ export function mount(container, api, context) {
     return h('div', { class: className }, lines.map((line) => h('p', { text: line })));
   }
 
+  // Display segments with the sandbox view on: text stays plain DOM, HTML goes onto a sandboxed plate.
+  // `place` is 'open' for the greeting or the floor number, which keeps plate keys stable across rebuilds.
+  function segmentsView(story, place, segments) {
+    return h('div', { class: 'ts-segments' }, segments.map((seg, index) => {
+      if (!seg || typeof seg !== 'object') return null;
+      if (seg.kind === 'text') return typeof seg.content === 'string' && seg.content.trim() ? prose(seg.content) : null;
+      if ((seg.kind === 'html' || seg.kind === 'widget') && typeof seg.html === 'string' && seg.html.trim()) {
+        return sandboxPlate(story, place, index, seg);
+      }
+      return null;
+    }));
+  }
+
+  // One plate tipped into the manuscript. Switching to the source redraws only this plate,
+  // so the other panels keep whatever state their own scripts were holding.
+  function sandboxPlate(story, place, index, seg) {
+    const widget = seg.kind === 'widget';
+    const key = `${story.id}:${place}:${index}`;
+    const sizeKey = `${key}:${seg.html.length}`;
+    const focus = `sandbox-${place}-${index}`;
+    const title = (typeof seg.title === 'string' && seg.title.trim()) || (widget ? '美化面板' : '排版块');
+    const seal = widget ? '空源沙箱' : '静态沙箱';
+    const plate = h('figure', { class: `ts-sandbox${widget ? ' is-widget' : ''}`, 'aria-label': `${title}，${seal}` });
+    let token = '';
+
+    const toggle = () => {
+      const current = bodySignature() === bodyKey;
+      if (state.sandboxSource.has(key)) state.sandboxSource.delete(key);
+      else state.sandboxSource.add(key);
+      if (!current) { focusNext = focus; render(); return; } // the manuscript is stale anyway: rebuild it
+      draw();
+      bodyKey = bodySignature();
+      findFocus(focus)?.focus({ preventScroll: true });
+    };
+
+    function draw() {
+      if (token) sandboxFrames.delete(token);
+      token = '';
+      const source = state.sandboxSource.has(key);
+      let body;
+      if (source) {
+        body = h('pre', { class: 'ts-sandbox-src', tabindex: '0', 'aria-label': `${title}的源码`, text: seg.html });
+      } else {
+        token = randomToken();
+        body = sandboxFrame(token, seg.html, widget, `${title}（${seal}）`, sizeKey);
+      }
+      plate.replaceChildren(
+        h('figcaption', { class: 'ts-sandbox-head' },
+          h('span', { class: 'ts-sandbox-title', text: title }),
+          h('span', {
+            class: 'ts-sandbox-seal',
+            title: widget ? '面板脚本只在空源沙箱里运行，不能联网，也读不到书房的任何数据。' : '只显示排版，卡片里的脚本一律不运行。',
+            text: seal,
+          }),
+          h('button', {
+            class: 'ts-mini ts-sandbox-toggle', type: 'button', 'data-focus': focus, onclick: toggle,
+            title: source ? '回到沙箱里的显示效果' : '以纯文本查看这段 HTML，不会运行其中的任何代码',
+            text: source ? '返回视图' : '查看源码',
+          })),
+        body);
+    }
+
+    draw();
+    return plate;
+  }
+
+  // sandbox="allow-scripts" and nothing else: no same-origin, forms, popups, modals, downloads
+  // or top navigation. The shell inside holds no card markup, so this frame never navigates.
+  function sandboxFrame(token, html, widget, label, sizeKey) {
+    const frame = h('iframe', {
+      class: 'ts-sandbox-frame', sandbox: 'allow-scripts', referrerpolicy: 'no-referrer', loading: 'lazy',
+      title: label, 'data-sandbox': sizeKey,
+      srcdoc: buildSandboxDoc(html, { token, allowCardScripts: widget, ink: root.dataset.ink }),
+    });
+    frame.style.height = `${sandboxHeights.get(sizeKey) ?? SANDBOX_START}px`;
+    sandboxFrames.set(token, frame);
+    return frame;
+  }
+
   // Playthroughs of one card sit together under the card's name; a lone one names its card inline.
   function switchOptions() {
     const groups = new Map();
@@ -1890,6 +2153,7 @@ export function mount(container, api, context) {
 
   function floorBlock(story, floor) {
     const body = floor.displayText ?? floor.text;
+    const segments = richOn(story) ? richSegments(floor.displaySegments) : null;
     const thinking = typeof floor.thinking === 'string' ? floor.thinking.trim() : '';
     const summary = typeof floor.memorySummary === 'string' ? floor.memorySummary.trim() : '';
     const key = `${story.id}:${floor.index}`;
@@ -1905,7 +2169,7 @@ export function mount(container, api, context) {
     editing ? floorEditor(story, floor) : [
       floor.input ? h('p', { class: 'ts-action' }, h('span', { class: 'ts-who', text: `${story.player}：` }), floor.input) : null,
       thinking ? foldable(state.thoughts, key, 'ts-thought', '思考过程', thinking) : null,
-      prose(body),
+      segments ? segmentsView(story, floor.index, segments) : prose(body),
       summary ? foldable(state.summaries, key, 'ts-summary', '剧情摘要', summary) : null,
     ],
     h('div', { class: 'ts-colophon' },
@@ -2044,8 +2308,9 @@ export function mount(container, api, context) {
     const count = greetingTotal(story);
     const at = greetingAt(story);
     const canSwitch = count > 1 && !story.floors.length && !held(story);
+    const segments = richOn(story) ? richSegments(story.openingSegments) : null;
     return h('article', { class: 'ts-floor ts-opening', 'data-hand': 'card', 'aria-label': '开场白' },
-      prose(story.opening),
+      segments ? segmentsView(story, 'open', segments) : prose(story.opening),
       h('div', { class: 'ts-colophon' },
         h('span', { class: 'ts-hand-tag', text: '开场白，来自角色卡' }),
         canSwitch ? h('span', { class: 'ts-greet', role: 'group', 'aria-label': '切换开场白' },
@@ -2205,6 +2470,17 @@ export function mount(container, api, context) {
       items.length > shown.length ? h('p', { class: 'ts-hint', text: `另有 ${items.length - shown.length} 条没有列出。` }) : null);
   }
 
+  // The card has rich display but the reader has not opted in: one quiet line, and the way to the switch.
+  function richHint(story) {
+    if (typeof story.richDisplayEnabled !== 'boolean' || richOn(story) || story.hasRichDisplay !== true) return null;
+    return h('aside', { class: 'ts-rich-hint', 'aria-label': '美化排版提示' },
+      h('p', { text: '这张卡包含美化排版，当前按纯文本显示。' }),
+      h('button', {
+        class: 'ts-btn', type: 'button', 'data-focus': 'open-rich-settings', 'aria-haspopup': 'dialog',
+        onclick: openRichSettings, text: '开启沙箱视图',
+      }));
+  }
+
   // MVU state as a tree: consecutive leaves share one aligned list, objects open an indented group.
   function stateTree(value, budget) {
     const out = [];
@@ -2292,10 +2568,10 @@ export function mount(container, api, context) {
 
   function readerView(story) {
     const first = story.floors[0]?.index ?? 1;
-    const items = [warningSlip()];
+    const items = [warningSlip(), richHint(story)];
     if (first > 1) {
       items.push(h('p', { class: 'ts-gap', text: `更早的 ${first - 1} 楼篇幅较长，没有载入。这里从第 ${first} 楼开始。` }));
-    } else if (story.opening) {
+    } else if (story.opening || (richOn(story) && richSegments(story.openingSegments))) {
       items.push(openingBlock(story));
     }
     for (const floor of story.floors) items.push(floorBlock(story, floor));
@@ -2331,7 +2607,10 @@ export function mount(container, api, context) {
       state.stateEdit?.id ?? null,
       draft ? [draftKey(draft), draft.mode ?? null, draft.reason ?? null, state.draftAsk?.id === s.id,
         state.notice?.tone ?? null, state.notice?.text ?? null, state.salvaging] : null,
-      warn]);
+      warn,
+      // Sandboxed plates bake their ink into srcdoc, and each one may be showing its source instead.
+      Boolean(s.richDisplayEnabled), Boolean(s.ejsEnabled), Boolean(s.hasRichDisplay),
+      richOn(s) ? [root.dataset.ink, [...state.sandboxSource].filter((k) => k.startsWith(`${s.id}:`)).sort()] : null]);
   }
 
   // Returns true when the manuscript was rebuilt.
@@ -2339,6 +2618,7 @@ export function mount(container, api, context) {
     const key = bodySignature();
     if (key === bodyKey) return false;
     bodyKey = key;
+    sandboxFrames.clear(); // the old frames are about to leave the document
     let content;
     if (state.loading) content = h('p', { class: 'ts-loading ts-measure', text: '正在打开书房…' });
     else if (state.view === 'import' || !state.story) content = importView();
@@ -2645,7 +2925,8 @@ export function mount(container, api, context) {
       h('p', { class: 'ts-gauge' },
         h('span', { class: 'ts-gauge-size', text: size }),
         preview.detailed ? h('span', { text: preview.presetName ? `预设「${preview.presetName}」` : '未使用预设' }) : null,
-        h('span', { text: `共 ${preview.prompt.length.toLocaleString('zh-CN')} 字` })),
+        h('span', { text: `共 ${preview.prompt.length.toLocaleString('zh-CN')} 字` }),
+        preview.ejsEvaluated ? h('span', { class: 'ts-tag', text: '已执行 EJS 沙箱' }) : null),
       preview.truncatedFloors > 0
         ? h('p', { class: 'ts-notice', text: `历史较长，最早的 ${preview.truncatedFloors} 楼没有放进这一轮的上下文。` })
         : null,
@@ -2817,10 +3098,41 @@ export function mount(container, api, context) {
         ['后置指令', meta.hasPostHistory ? '卡内自带' : '没有'],
         ['内嵌正则', Number(meta.regexCount) > 0 ? `${meta.regexCount} 条` : '没有'],
       );
+      if (typeof meta.hasEjs === 'boolean') rows.push(['动态模板', meta.hasEjs ? '检测到 EJS' : '没有']);
     }
     return part('角色卡',
       h('dl', { class: 'ts-facts' }, rows.map(([key, value]) => [h('dt', { text: key }), h('dd', { text: value })])),
       count > 1 && !story.floors.length ? h('p', { class: 'ts-hint', text: '尚未开篇时，可以在开场白下方切换版本。' }) : null);
+  }
+
+  // Each switch appears only when the backend reports its flag, so an older backend never
+  // receives a parameter it does not know.
+  function templatePart(story) {
+    const ejsKnown = typeof story.ejsEnabled === 'boolean';
+    const richKnown = typeof story.richDisplayEnabled === 'boolean';
+    if (!ejsKnown && !richKnown) return null;
+    const rich = Boolean(story.richDisplayEnabled);
+    return part('模板与沙箱', h('div', { class: 'ts-entries' },
+      ejsKnown ? toggleRow({
+        focus: 'story-ejs', checked: story.ejsEnabled !== false, title: 'EJS 动态模板',
+        tags: story.cardMeta?.hasEjs ? ['检测到模板'] : [],
+        meta: '在隔离的 QuickJS 沙箱中渲染卡片、预设与世界书里的动态模板；不接触本机文件与网络。',
+        onchange: (on) => {
+          if (state.busy) return;
+          story.ejsEnabled = on;
+          configure({ ejsEnabled: on }, on ? '已启用 EJS 动态模板。' : '已停用 EJS 动态模板。');
+        },
+      }) : null,
+      richKnown ? toggleRow({
+        focus: 'story-rich', checked: rich, title: '美化卡片沙箱视图',
+        tags: [rich ? null : '默认关闭', story.hasRichDisplay ? '检测到美化内容' : null],
+        meta: '仅在独立空源沙箱内渲染美化排版与面板；禁止联网、访问宿主数据或触发写作。',
+        onchange: (on) => {
+          if (state.busy) return;
+          story.richDisplayEnabled = on;
+          configure({ richDisplayEnabled: on }, on ? '已开启美化卡片沙箱视图。' : '已关闭美化卡片沙箱视图，恢复纯文本显示。');
+        },
+      }) : null));
   }
 
   function memoryPart(story) {
@@ -2931,6 +3243,7 @@ export function mount(container, api, context) {
         h('legend', { class: 'ts-sr', text: `《${story.name}》的设定` }),
         presetPart(story), lorePart(story), playerPart(story), notePart(story),
         stage3 ? memoryPart(story) : null,
+        templatePart(story),
         cardPart(story),
         stage3 ? archivePart(story) : null));
   }
@@ -3290,7 +3603,9 @@ export function mount(container, api, context) {
     schemeQuery?.removeEventListener?.('change', syncInk);
     doc.removeEventListener('visibilitychange', onVisibility);
     win.removeEventListener('focus', onReturn);
+    win.removeEventListener('message', onSandboxMessage);
     root.removeEventListener('pointerenter', onReturn);
+    sandboxFrames.clear();
     context?.setTitle?.(null);
     root.remove();
   }

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -73,6 +74,37 @@ export function validateHostPackage(outDir) {
   return files;
 }
 
+const inlineEjsAssets = {
+  name: 'inline-ejs-assets',
+  setup({ onLoad }) {
+    onLoad({ filter: /[/\\]ejs-assets\.ts$/ }, ({ path: file }) => {
+      const require = createRequire(file);
+      const qjsRequire = createRequire(require.resolve('quickjs-emscripten'));
+      const wasm = qjsRequire.resolve('@jitl/quickjs-wasmfile-release-sync/wasm');
+      const lodash = require.resolve('lodash/lodash.min.js');
+      const entry = require.resolve('ejs');
+      const ejs = ['../..', '..', '.'].map(dir => path.resolve(path.dirname(entry), dir, 'ejs.min.js'))
+        .find(candidate => fs.existsSync(candidate));
+      if (!ejs) throw Error(`Could not locate ejs.min.js near ${entry}`);
+      return { contents: `
+        export function loadEjsAssets() {
+          return {
+            wasmBinary: Buffer.from('${fs.readFileSync(wasm, 'base64')}', 'base64'),
+            lodashSrc: ${JSON.stringify(fs.readFileSync(lodash, 'utf8'))},
+            ejsSrc: ${JSON.stringify(fs.readFileSync(ejs, 'utf8'))},
+          };
+        }` };
+    });
+  },
+};
+
+const lazySandbox = {
+  name: 'lazy-ejs-sandbox',
+  setup({ onResolve }) {
+    onResolve({ filter: /^\.\/ejs-sandbox\.js$/ }, () => ({ path: './ejs-sandbox.mjs', external: true }));
+  },
+};
+
 export async function buildHostExtension({
   sourceDir = path.join(projectRoot, 'src', 'codexhost'),
   outDir = path.join(projectRoot, 'dist', 'host-extension'),
@@ -91,15 +123,16 @@ export async function buildHostExtension({
   fs.mkdirSync(path.dirname(outDir), { recursive: true });
   const staging = fs.mkdtempSync(`${outDir}.tmp-`);
   try {
-    await build({
-      entryPoints: [path.join(sourceDir, 'backend.ts')],
-      outfile: path.join(staging, backend),
-      bundle: true,
-      platform: 'node',
-      format: 'esm',
-      target: 'node20',
-      packages: 'bundle',
-    });
+    const backendEntry = fs.realpathSync(path.join(sourceDir, 'backend.ts'));
+    const sandbox = path.join(path.dirname(backendEntry), 'ejs-sandbox.ts');
+    const options = { bundle: true, platform: 'node', format: 'esm', target: 'node20', packages: 'bundle' };
+    const plugins = [];
+    if (fs.existsSync(sandbox)) {
+      await build({ ...options, entryPoints: [sandbox], outfile: path.join(staging, 'ejs-sandbox.mjs'),
+        plugins: [inlineEjsAssets] });
+      plugins.push(lazySandbox);
+    }
+    await build({ ...options, entryPoints: [backendEntry], outfile: path.join(staging, backend), plugins });
     fs.writeFileSync(path.join(staging, 'manifest.json'), raw, { flag: 'wx' });
     for (const name of assets) {
       const dest = path.join(staging, name);

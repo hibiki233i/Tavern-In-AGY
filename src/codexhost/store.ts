@@ -44,6 +44,7 @@ export type Card = Pick<CharacterCard, 'name' | 'description' | 'personality' | 
 export type Story = {
   cardId: string; playthroughName: string; preferredHarness: Harness | null;
   memoryEnabled: boolean; recentFullFloors: number;
+  ejsEnabled: boolean; richDisplayEnabled: boolean;
   id: string; revision: number; card: Card; player: string; floors: Floor[];
   bindings: Partial<Record<Harness, { thread: string; cursor: string }>>;
   pending?: Pending;
@@ -109,6 +110,7 @@ export function readLibrary(file: string, warnings: string[] = []): Library {
 export function storyDefaults() {
   return {
     playthroughName: '周目 1', preferredHarness: null, memoryEnabled: false, recentFullFloors: 10,
+    ejsEnabled: true, richDisplayEnabled: false,
     greetingIndex: 0, presetId: null, lorebookIds: [], embeddedLorebookEnabled: true,
     personaId: null, authorsNote: '', authorsNoteEnabled: false, initState: {},
   };

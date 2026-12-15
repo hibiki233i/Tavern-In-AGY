@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { buildHostExtension } from '../scripts/build-host.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { renderDisplayText } from '../src/codexhost/composer.js';
+import { isHostEjsLoaded, renderDisplayText } from '../src/codexhost/composer.js';
 import { activate, Studio, SETUP, cli, type Runner } from '../src/codexhost/backend.js';
 
 // The sidebar registration test only needs the entry point's signature.
@@ -636,7 +636,7 @@ it('compiles ST prompt_order, markers, depth and trailing blocks, toggles prompt
       { constant: true, position: 4, depth: 1, role: 1, content: '用户深度' },
       { constant: true, position: 4, depth: 0, role: 2, content: '助手零层' },
     ] } }) });
-  expect(story.cardMeta).toEqual({ hasSystemPrompt: true, hasPostHistory: true, regexCount: 0 });
+  expect(story.cardMeta).toEqual({ hasEjs: false, hasSystemPrompt: true, hasPostHistory: true, regexCount: 0 });
   const prompts = [
     { identifier: 'charDescription', marker: true },
     { identifier: 'intro', content: '{{setvar::a::帆}}先行{{char}}' },
@@ -843,7 +843,7 @@ it('loads legacy archives, counts omitted floors, and trims by UTF-8 bytes in th
   const save = (floors: unknown[]) =>
     writeFileSync(join(dir, 'stories-v1.json'), JSON.stringify([{ ...legacy, floors }]));
   save([]);
-  expect(await api(dir).call('get', cc)).toMatchObject({ opening: '青禾出发', greetingIndex: 0, greetingCount: 1,
+  expect(await api(dir).call('get', cc)).toMatchObject({ opening: '青禾出发', ejsEnabled: true, richDisplayEnabled: false, greetingIndex: 0, greetingCount: 1,
     presetId: null, lorebookIds: [], personaId: null, authorsNote: '', authorsNoteEnabled: false, state: {}, totalFloors: 0 });
   const floors = Array.from({ length: 18 }, (_, i) =>
     ({ harness: cc.harness, input: '行动', text: '记录-' + i + '。', state: { i } }));
@@ -1298,4 +1298,167 @@ it('bundles the backend alone below the Host limit without a WASM runtime', asyn
   expect(bundle.length).toBeLessThan(2 * 1024 * 1024);
   expect(bundle.toString()).not.toMatch(/WebAssembly|\.wasm|quickjs-emscripten|ejs-engine\.ts|prompt-assembler\.ts/i);
   console.info('backend.mjs', bundle.length, 'bytes');
+});
+
+it('does not initialize QuickJS for plain stories, even with template syntax in player input', async () => {
+  const { dir, studio, cc } = fixture();
+  const { call } = api(dir);
+  const story = await call('create', { json: JSON.stringify(card) });
+  expect(studio.view(studio.get(cc)).cardMeta.hasEjs).toBe(false);
+  expect(await call('previewDetail', { ...story, input: '<%= 3 + 9 %>' }))
+    .toMatchObject({ ejsEvaluated: false, prompt: expect.stringContaining('<%= 3 + 9 %>') });
+  expect(isHostEjsLoaded()).toBe(false);
+});
+
+it('renders authored EJS before macros with isolated opening and per-turn variables', async () => {
+  const { dir } = fixture();
+  const { call } = api(dir);
+  const story = await call('create', { json: JSON.stringify({
+    name: '青禾', first_mes: '<initvar>{"好感":8}</initvar><%= getvar("stat_data.好感") %>点<% print("{{char}}") %>',
+    description: '值=<%= getvar("flag") %>，好感=<%= stat_data.好感 %>',
+    post_history_instructions: '后记=<%= char %>',
+  }) });
+  expect(story).toMatchObject({ opening: '8点青禾', ejsEnabled: true, cardMeta: { hasEjs: true } });
+  const { lorebook } = await call('lorebook.import', { json: JSON.stringify({ entries: [
+    { comment: '码头', keys: ['未命中'], content: '石桥' },
+    { constant: true, position: 4, depth: 1, content: '世界=<%= getwi("码头") %>' },
+  ] }) });
+  const prompts = [
+    { identifier: 'set', content: '<% setvar("flag", _.capitalize("HELLO")); setvar("stat_data.好感", 9) %>' },
+    { identifier: 'charDescription', marker: true },
+    { identifier: 'read', content: '预设=<%= variables.flag %>/{{getvar::flag}}' },
+  ];
+  const { preset } = await call('preset.import', { json: JSON.stringify({
+    prompts, prompt_order: [{ character_id: 100001, order: prompts.map(({ identifier }) => ({ identifier, enabled: true })) }],
+  }) });
+  const bound = await call('story.configure', { ...story, presetId: preset.id, lorebookIds: [lorebook.id],
+    authorsNoteEnabled: true, authorsNote: '注=<%= getvar("flag") %>给<%= user %>' });
+  const input = '<%= "input".toUpperCase() %>';
+  const detail = await call('previewDetail', { ...bound, input });
+  expect(detail.ejsEvaluated).toBe(true);
+  ordered(detail.prompt, ['值=Hello，好感=9', '预设=Hello/Hello', '8点青禾', '世界=石桥', '注=Hello给旅人', input, '后记=青禾']);
+  expect((await call('get', story)).state).toEqual({ 好感: 8 });
+  expect(JSON.parse((await call('story.export', story)).json).opening).toBe('8点青禾');
+  const disabled = await call('story.configure', { ...bound, ejsEnabled: false });
+  expect(disabled.opening).toContain('<%= getvar("stat_data.好感") %>');
+  expect(await call('previewDetail', { ...disabled, input })).toMatchObject({
+    ejsEvaluated: false, prompt: expect.stringContaining('<%= getwi("码头") %>'),
+  });
+  for (const patch of [{ ejsEnabled: 1 }, { richDisplayEnabled: 'true' }])
+    await expect(call('story.configure', { ...disabled, ...patch })).rejects.toThrow(/开关/);
+});
+
+it('keeps template syntax in actions and history inert and never writes EJS mutations into floor state', async () => {
+  const { studio, cc, finish, sent } = fixture();
+  const text = '<% setvar("secret", "changed") %><%= 900 + 1 %>';
+  const story = studio.configure({ ...cc, authorsNoteEnabled: true,
+    authorsNote: '<% setvar("stat_data.x", 7) %><%= getvar("secret", { defaults: "unchanged" }) %>' });
+  const sel = { ...cc, revision: story.revision, input: text };
+  await studio.bind(sel);
+  await studio.start(sel);
+  expect(sent[0]).toContain('【作者注释】unchanged');
+  finish(cc.thread, text);
+  const saved = await studio.sync(sel);
+  const detail = studio.previewDetail({ ...sel, revision: saved.revision });
+  expect(detail.prompt.split(text)).toHaveLength(4);
+  expect(detail.prompt).not.toContain('901');
+  expect(saved.floors[0].state).toEqual({});
+  expect(saved.initState).toEqual({});
+});
+
+it('interrupts runaway EJS, filters unsafe paths, and recovers without a Node bridge', async () => {
+  const { initHostEjsSandbox, renderHostEjsTemplate: render } = await import('../src/codexhost/ejs-sandbox.js');
+  await initHostEjsSandbox();
+  const ctx = { vars: {}, statData: {} };
+  expect(render('<%= typeof process %>/<%= typeof require %>', ctx)).toBe('undefined/undefined');
+  const loop = '<% globalThis.tainted = true; while (true) {} %>';
+  const start = performance.now();
+  expect(render(loop, ctx)).toBe(loop);
+  expect(performance.now() - start).toBeLessThan(1000);
+  expect(render('<%= typeof tainted %>/<%= 6 * 7 %>', ctx)).toBe('undefined/42');
+  expect(render(`<% setvar('__proto__.polluted', 1); setvar('stat_data.constructor.prototype.polluted', 1);
+    setvar('stat_data.safe', JSON.parse('{"__proto__":{"polluted":1},"value":2}')) %>ok`, ctx)).toBe('ok');
+  expect(ctx).toStrictEqual({ vars: {}, statData: { safe: { value: 2 } } });
+  expect(Object.prototype).not.toHaveProperty('polluted');
+  const bad = '<% throw Error("bad") %>';
+  expect(render(bad, ctx)).toBe(bad);
+  expect(render('<%= _.capitalize("OK") %>', ctx)).toBe('Ok');
+});
+
+it('rejects oversized EJS greetings before persisting a new story', async () => {
+  const { dir } = fixture();
+  const { call } = api(dir);
+  const before = readFileSync(join(dir, 'stories-v1.json'), 'utf8');
+  await expect(call('create', { json: JSON.stringify({ name: '大', first_mes: '<%- "x".repeat(1048577) %>' }) }))
+    .rejects.toThrow(/1 MiB/);
+  expect(readFileSync(join(dir, 'stories-v1.json'), 'utf8')).toBe(before);
+});
+
+it('detects opening and floor blocks by depth, returning segments only after opt-in', async () => {
+  const { studio, dir, cc, finish } = fixture();
+  const opening = '<details><summary>前情</summary>渡口</details>';
+  const story = studio.create({ json: JSON.stringify({
+    name: '青禾', first_mes: opening, extensions: { regex_scripts: [{
+      scriptName: '最新楼', placement: [2], markdownOnly: true, maxDepth: 0, findRegex: '灯火',
+      replaceString: '<style>div{color:red}</style><div>照亮</div>',
+    }] },
+  }) });
+  const sel = { ...cc, id: story.id };
+  await studio.bind(sel);
+  for (const revision of [0, 1]) {
+    await studio.start({ ...sel, revision });
+    finish(cc.thread, '正文 灯火<details><summary>信息</summary>一</details>');
+    await studio.sync(sel);
+  }
+  const { call } = api(dir);
+  const plain = await call('get', sel);
+  expect(plain).toMatchObject({ opening, richDisplayEnabled: false, hasRichDisplay: true });
+  expect(plain).not.toHaveProperty('openingSegments');
+  for (const f of plain.floors) {
+    expect(f.hasRichBlocks).toBe(true);
+    expect(f).not.toHaveProperty('displaySegments');
+  }
+  const rich = await call('story.configure', { id: plain.id, revision: plain.revision, richDisplayEnabled: true });
+  expect(rich.opening).toBe(opening);
+  expect(rich.openingSegments).toEqual([{ kind: 'html', html: opening }]);
+  expect(rich.floors[0].displayText).toContain('灯火');
+  expect(rich.floors[1].displayText).toContain('照亮');
+  expect(rich.floors[1].displaySegments).toMatchObject([{ kind: 'text', content: '正文' },
+    { kind: 'widget', html: expect.stringContaining('照亮') }, { kind: 'html' }]);
+  // CodexHost 0.47.1 rejects IPC payloads carrying own properties with undefined values.
+  const hasUndefinedOwnProp = (value: unknown): boolean => Array.isArray(value)
+    ? value.some(v => v === undefined || hasUndefinedOwnProp(v))
+    : !!value && typeof value === 'object' && Object.values(value).some(v => v === undefined || hasUndefinedOwnProp(v));
+  expect(hasUndefinedOwnProp(rich)).toBe(false);
+  expect(Object.hasOwn(rich.floors[1].displaySegments[1], 'title')).toBe(false);
+  expect(Buffer.byteLength(JSON.stringify(rich))).toBeLessThan(2 * 1024 * 1024);
+  expect((await api(dir).call('get', sel)).openingSegments).toEqual(rich.openingSegments);
+});
+
+it('limits rich segments by count and UTF-8 size and sanitizes static fragments', () => {
+  const display = (text: string) => renderDisplayText(text, [], { char: '青禾', user: '旅人', vars: {} },
+    { richDisplay: true }).displaySegments;
+  expect(display('纯文字')).toBeUndefined();
+  const huge = '<html>' + '雪'.repeat(44000) + '</html>';
+  expect(display(huge)).toEqual([{ kind: 'text', content: huge }]);
+  const pieces = display(Array.from({ length: 19 }, (_, i) => '<details>' + i + '</details>').join(''))!;
+  expect(pieces).toHaveLength(16);
+  expect(pieces[15]).toEqual({ kind: 'text', content: [15, 16, 17, 18].map(i => '<details>' + i + '</details>').join('\n') });
+  expect(display('<details><a href="java&#115;cript:bad">静态</a></details>'))
+    .toEqual([{ kind: 'html', html: '<details><a >静态</a></details>' }]);
+});
+
+it('counts rich content towards the IPC guard before committing a draft', async () => {
+  const { studio, cc, dir, finish } = fixture();
+  const { revision } = studio.configure({ ...cc, richDisplayEnabled: true });
+  await studio.bind({ ...cc, revision });
+  await studio.start({ ...cc, revision });
+  finish(cc.thread, '保留草稿。<update>bad');
+  const saved = await studio.sync(cc);
+  const { call } = api(dir);
+  // Raw and display text fit together, but copying the segment crosses 2 MiB after escaping.
+  const text = '<details>' + '\u0001'.repeat(120000) + '</details>';
+  await expect(call('draft.commit', { id: cc.id, revision: saved.revision, text, ignoreUpdate: true }))
+    .rejects.toThrow(/2 MiB/);
+  expect((await call('get', cc)).draft).toEqual(saved.draft);
 });
