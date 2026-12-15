@@ -13,6 +13,6 @@
     "declaration": true,
     "sourceMap": true
   },
-  "include": ["src/core/**/*", "src/agy/**/*"],
+  "include": ["src/core/**/*", "src/agy/**/*", "src/codexhost/**/*"],
   "exclude": ["src/ui/**/*", "node_modules", "dist"]
 }

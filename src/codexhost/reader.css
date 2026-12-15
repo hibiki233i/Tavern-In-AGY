@@ -1,0 +1,873 @@
+/* Tavern Studio reader.
+   Injected globally for the Web right sidebar and inside Shadow DOM for the page,
+   so every rule is scoped under .ts-root and the theme comes from data-ink.
+
+   Identity: warm ink manuscript. Each writer leaves its own pigment in the margin.
+   Claude Code is gamboge, Antigravity azurite, Codex malachite; vermilion is reserved
+   for stopping and errors. */
+
+:host {
+  display: block;
+  height: 100%;
+}
+
+.ts-root {
+  --ts-paper: #1d1b17;
+  --ts-sheet: #25221d;
+  --ts-rule: #38332b;
+  --ts-rule-strong: #554c40;
+  --ts-ink: #d8cfbf;
+  --ts-ink-bright: #eee6d7;
+  --ts-ink-muted: #948a7a;
+  --ts-card: #8a8171;
+  --ts-gamboge: #d9ae48;
+  --ts-azurite: #74a0c9;
+  --ts-malachite: #66b093;
+  --ts-cinnabar: #e07259;
+  --ts-on-pigment: #1d1b17;
+  --ts-wash: rgba(238, 230, 215, 0.045);
+
+  --ts-serif: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "Noto Serif CJK SC", "STSong", serif;
+  --ts-sans: "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+
+  --hand: var(--ts-card);
+
+  box-sizing: border-box;
+  position: relative;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  container-type: inline-size;
+  container-name: ts;
+  color: var(--ts-ink);
+  background: var(--ts-paper);
+  font-family: var(--ts-sans);
+  font-size: 13px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  color-scheme: dark;
+}
+
+.ts-root[data-ink="light"] {
+  --ts-paper: #e6e8e1;
+  --ts-sheet: #eff1eb;
+  --ts-rule: #c8cabf;
+  --ts-rule-strong: #a2a498;
+  --ts-ink: #2a2721;
+  --ts-ink-bright: #14120e;
+  --ts-ink-muted: #625e55;
+  --ts-card: #7c776c;
+  --ts-gamboge: #7c5a07;
+  --ts-azurite: #2b5c8a;
+  --ts-malachite: #216f57;
+  --ts-cinnabar: #ab3d28;
+  --ts-on-pigment: #f4f5f0;
+  --ts-wash: rgba(20, 18, 14, 0.04);
+  color-scheme: light;
+}
+
+.ts-root *,
+.ts-root *::before,
+.ts-root *::after {
+  box-sizing: border-box;
+}
+
+.ts-root [data-hand="claude-code"] { --hand: var(--ts-gamboge); }
+.ts-root [data-hand="antigravity"] { --hand: var(--ts-azurite); }
+.ts-root [data-hand="codex"] { --hand: var(--ts-malachite); }
+.ts-root [data-hand="card"] { --hand: var(--ts-card); }
+
+.ts-root [hidden] {
+  display: none !important;
+}
+
+.ts-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* A single reading measure shared by header, manuscript and dock, so wide pages
+   keep the text column steady instead of stretching to the window. */
+.ts-measure {
+  width: 100%;
+  max-width: 38rem;
+  margin-inline: auto;
+}
+
+/* ---------- header */
+
+.ts-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 12px 16px 10px;
+  background: var(--ts-paper);
+  border-bottom: 1px solid var(--ts-rule);
+}
+
+.ts-head-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ts-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ts-title h1 {
+  margin: 0;
+  overflow: hidden;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.08em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ts-count {
+  flex: none;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-head-tools {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+.ts-select {
+  max-width: 11rem;
+  padding: 4px 22px 4px 8px;
+  color: var(--ts-ink);
+  background: transparent
+    linear-gradient(45deg, transparent 50%, var(--ts-ink-muted) 50%) no-repeat right 11px center / 5px 5px,
+    linear-gradient(-45deg, transparent 50%, var(--ts-ink-muted) 50%) no-repeat right 7px center / 5px 5px;
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12px;
+  appearance: none;
+  text-overflow: ellipsis;
+}
+
+.ts-select:hover:not(:disabled) {
+  border-color: var(--ts-rule-strong);
+}
+
+/* ---------- manuscript */
+
+.ts-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 22px 16px 28px;
+  scrollbar-color: var(--ts-rule-strong) transparent;
+  scrollbar-width: thin;
+}
+
+.ts-manuscript {
+  display: flex;
+  flex-direction: column;
+  gap: 30px;
+}
+
+/* The signature: a pigment stripe in the margin marks who wrote each floor. */
+.ts-floor {
+  position: relative;
+  padding-left: 18px;
+}
+
+.ts-floor::before {
+  content: "";
+  position: absolute;
+  top: 5px;
+  bottom: 5px;
+  left: 0;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--hand);
+}
+
+.ts-opening::before {
+  opacity: 0.55;
+}
+
+.ts-action {
+  margin: 0 0 10px;
+  color: var(--ts-ink-muted);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.ts-who {
+  color: var(--ts-ink);
+  font-weight: 500;
+}
+
+.ts-prose {
+  color: var(--ts-ink);
+  font-family: var(--ts-serif);
+  font-size: 15.5px;
+  line-height: 1.9;
+  letter-spacing: 0.02em;
+  overflow-wrap: anywhere;
+}
+
+.ts-prose p {
+  margin: 0 0 0.7em;
+}
+
+.ts-prose p:last-child {
+  margin-bottom: 0;
+}
+
+.ts-colophon {
+  display: flex;
+  gap: 10px;
+  margin: 12px 0 0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-floor-no {
+  color: var(--ts-ink-muted);
+}
+
+.ts-hand-tag {
+  color: var(--hand);
+  font-weight: 500;
+}
+
+.ts-opening .ts-hand-tag {
+  color: var(--ts-ink-muted);
+  font-weight: 400;
+}
+
+/* Pending: the stripe fills top to bottom like ink soaking into paper. */
+.ts-floor.is-pending::before {
+  background: linear-gradient(to bottom, var(--hand) 0 50%, var(--ts-rule) 50% 100%) 0 100% / 100% 200%;
+  animation: ts-steep 2.4s ease-in-out infinite alternate;
+}
+
+.ts-floor.is-stalled::before {
+  background: repeating-linear-gradient(to bottom, var(--ts-cinnabar) 0 6px, transparent 6px 10px);
+  animation: none;
+}
+
+@keyframes ts-steep {
+  to { background-position: 0 0; }
+}
+
+.ts-penning {
+  margin: 0;
+  color: var(--ts-ink-muted);
+  font-family: var(--ts-serif);
+  font-size: 15px;
+}
+
+.ts-gap,
+.ts-empty,
+.ts-loading {
+  margin: 0;
+  color: var(--ts-ink-muted);
+  font-size: 12.5px;
+}
+
+.ts-empty {
+  padding-left: 18px;
+}
+
+/* ---------- state ledger */
+
+.ts-ledger {
+  border-top: 1px solid var(--ts-rule);
+  padding-top: 12px;
+}
+
+.ts-ledger summary {
+  width: fit-content;
+  color: var(--ts-ink-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.ts-ledger summary:hover {
+  color: var(--ts-ink);
+}
+
+.ts-ledger dl {
+  display: grid;
+  grid-template-columns: minmax(6em, max-content) minmax(0, 1fr);
+  gap: 6px 16px;
+  margin: 12px 0 0;
+  font-size: 12.5px;
+}
+
+.ts-ledger dt {
+  color: var(--ts-ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.ts-ledger dd {
+  margin: 0;
+  color: var(--ts-ink);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.ts-note {
+  margin-left: 8px;
+  color: var(--ts-ink-muted);
+}
+
+/* ---------- dock */
+
+.ts-dock {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  padding: 12px 16px 14px;
+  background: var(--ts-sheet);
+  border-top: 1px solid var(--ts-rule);
+}
+
+.ts-dock > .ts-measure {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ts-hands {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.ts-hands legend {
+  margin-bottom: 6px;
+  padding: 0;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+}
+
+.ts-hand-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.ts-hand {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  padding: 6px 8px 6px 15px;
+  cursor: pointer;
+}
+
+.ts-hand + .ts-hand {
+  border-left: 1px solid var(--ts-rule);
+}
+
+.ts-hand::before {
+  content: "";
+  position: absolute;
+  top: 9px;
+  bottom: 9px;
+  left: 7px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--hand);
+  opacity: 0.4;
+}
+
+.ts-hand input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+
+.ts-hand-name {
+  overflow: hidden;
+  color: var(--ts-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ts-hand-state {
+  color: var(--ts-ink-muted);
+  font-size: 11px;
+}
+
+.ts-hand:hover {
+  background: var(--ts-wash);
+}
+
+.ts-hand:has(input:checked) {
+  background: color-mix(in srgb, var(--hand) 14%, transparent);
+}
+
+.ts-hand:has(input:checked)::before {
+  opacity: 1;
+}
+
+.ts-hand:has(input:checked) .ts-hand-name {
+  color: var(--ts-ink-bright);
+}
+
+.ts-hand:has(input:focus-visible) {
+  outline: 2px solid var(--hand);
+  outline-offset: -2px;
+}
+
+.ts-hand:has(input:disabled) {
+  cursor: not-allowed;
+}
+
+.ts-hand:has(input:disabled:not(:checked)) .ts-hand-name {
+  color: var(--ts-ink-muted);
+}
+
+.ts-hands:disabled .ts-hand {
+  cursor: default;
+}
+
+.ts-hands:disabled .ts-hand:hover {
+  background: transparent;
+}
+
+.ts-hands:disabled .ts-hand:has(input:checked) {
+  background: color-mix(in srgb, var(--hand) 14%, transparent);
+}
+
+.ts-write,
+.ts-bind,
+.ts-waiting,
+.ts-stalled {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ts-thread {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-thread .ts-btn {
+  padding: 0 4px;
+  font-size: 12px;
+}
+
+.ts-draft {
+  width: 100%;
+  min-height: 4.6em;
+  max-height: 40vh;
+  padding: 9px 11px;
+  color: var(--ts-ink-bright);
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+  font-family: var(--ts-serif);
+  font-size: 14.5px;
+  line-height: 1.7;
+  resize: vertical;
+}
+
+.ts-draft::placeholder,
+.ts-field::placeholder {
+  color: var(--ts-ink-muted);
+}
+
+.ts-draft:focus,
+.ts-field:focus {
+  border-color: var(--hand);
+  outline: none;
+  box-shadow: 0 0 0 1px var(--hand);
+}
+
+.ts-draft:disabled {
+  opacity: 0.6;
+}
+
+.ts-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ts-row-end {
+  justify-content: flex-end;
+}
+
+.ts-aux {
+  display: flex;
+  gap: 2px;
+  margin-left: -8px;
+}
+
+.ts-hint {
+  margin: 0;
+  color: var(--ts-ink-muted);
+  font-size: 12.5px;
+}
+
+.ts-notice {
+  margin: 0;
+  padding-left: 10px;
+  border-left: 2px solid var(--ts-ink-muted);
+  color: var(--ts-ink);
+  font-size: 12.5px;
+}
+
+.ts-notice.is-error {
+  border-left-color: var(--ts-cinnabar);
+}
+
+.ts-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--ts-cinnabar) 45%, var(--ts-rule));
+  border-radius: 6px;
+}
+
+.ts-confirm p {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+/* ---------- binding a dedicated session */
+
+.ts-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding-left: 1.4em;
+  font-size: 12.5px;
+}
+
+.ts-steps li::marker {
+  color: var(--hand);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.ts-steps label {
+  display: block;
+}
+
+.ts-setup {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 7px 6px 7px 10px;
+  background: var(--ts-paper);
+  border: 1px dashed var(--ts-rule-strong);
+  border-radius: 6px;
+}
+
+.ts-setup-text {
+  flex: 1;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 13.5px;
+  user-select: all;
+}
+
+.ts-inline {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ts-inline .ts-field {
+  flex: 1;
+  min-width: 0;
+}
+
+/* ---------- controls */
+
+.ts-field {
+  padding: 6px 9px;
+  color: var(--ts-ink-bright);
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+  font: inherit;
+}
+
+.ts-btn,
+.ts-primary,
+.ts-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ts-btn {
+  padding: 5px 8px;
+  color: var(--ts-ink-muted);
+  background: transparent;
+  border: 0;
+}
+
+.ts-btn:hover:not(:disabled) {
+  color: var(--ts-ink-bright);
+  background: var(--ts-wash);
+}
+
+.ts-primary {
+  padding: 6px 14px;
+  color: var(--ts-on-pigment);
+  background: var(--hand);
+  border: 1px solid var(--hand);
+  font-weight: 600;
+}
+
+.ts-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--hand) 86%, var(--ts-ink-bright));
+}
+
+.ts-danger {
+  padding: 5px 12px;
+  color: var(--ts-cinnabar);
+  background: transparent;
+  border: 1px solid color-mix(in srgb, var(--ts-cinnabar) 55%, transparent);
+}
+
+.ts-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ts-cinnabar) 12%, transparent);
+}
+
+.ts-btn:disabled,
+.ts-primary:disabled,
+.ts-danger:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.ts-root :is(button, select, a, pre, main):focus-visible {
+  outline: 2px solid var(--hand);
+  outline-offset: 2px;
+}
+
+.ts-root .ts-scroll:focus-visible {
+  outline-offset: -2px;
+}
+
+/* ---------- import */
+
+.ts-import {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 8px;
+}
+
+.ts-import h2 {
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+
+.ts-lede {
+  max-width: 34em;
+  margin: 0 0 6px;
+  color: var(--ts-ink-muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.ts-file {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+.ts-drop {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 26px 18px 24px 22px;
+  position: relative;
+  border: 1px dashed var(--ts-rule-strong);
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.ts-drop::before {
+  content: "";
+  position: absolute;
+  top: 20px;
+  bottom: 20px;
+  left: 0;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--ts-card);
+  opacity: 0;
+}
+
+.ts-drop strong {
+  overflow: hidden;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 15px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ts-drop span {
+  color: var(--ts-ink-muted);
+  font-size: 12.5px;
+}
+
+.ts-drop:hover,
+.ts-drop.is-over {
+  background: var(--ts-wash);
+  border-color: var(--ts-ink-muted);
+}
+
+.ts-drop.has-file {
+  border-style: solid;
+}
+
+.ts-drop.has-file::before {
+  opacity: 1;
+}
+
+.ts-file:focus-visible + .ts-drop {
+  outline: 2px solid var(--ts-ink-bright);
+  outline-offset: 2px;
+}
+
+.ts-label {
+  margin-top: 4px;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+}
+
+.ts-import .ts-field {
+  max-width: 16rem;
+}
+
+.ts-import .ts-primary {
+  --hand: var(--ts-ink-bright);
+}
+
+/* ---------- context preview sheet */
+
+.ts-sheet {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  overflow-y: auto;
+  padding: 14px 16px 20px;
+  background: var(--ts-paper);
+}
+
+.ts-sheet-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ts-sheet h2 {
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.ts-prompt {
+  margin: 6px 0 0;
+  padding: 12px 14px;
+  color: var(--ts-ink);
+  background: var(--ts-sheet);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+  font-family: var(--ts-serif);
+  font-size: 13px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- wide page and narrow sidebar */
+
+@container ts (min-width: 720px) {
+  .ts-head { padding: 18px 32px 14px; }
+  .ts-scroll { padding: 36px 32px 48px; }
+  .ts-dock { padding: 14px 32px 18px; }
+  .ts-title h1 { font-size: 21px; }
+  .ts-prose { font-size: 16.5px; line-height: 1.95; }
+  .ts-floor { padding-left: 24px; }
+  .ts-manuscript { gap: 38px; }
+}
+
+@container ts (max-width: 340px) {
+  .ts-head,
+  .ts-scroll,
+  .ts-dock { padding-inline: 12px; }
+  .ts-hand { padding-left: 13px; }
+  .ts-hand::before { left: 6px; }
+  .ts-hand-state { display: none; }
+  .ts-select { max-width: 8rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ts-floor.is-pending::before {
+    animation: none;
+    background: repeating-linear-gradient(to bottom, var(--hand) 0 6px, transparent 6px 10px);
+  }
+}
