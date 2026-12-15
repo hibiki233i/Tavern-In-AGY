@@ -6,7 +6,7 @@ import { compilePreset, compareInChatDepthBlocks } from '../core/preset-parser.j
 import { applyRegexScripts, closeDanglingCotTags, resolveRegexScripts } from '../core/regex-engine.js';
 import { blankSpans, findProtectedSpans, removeSpans, type TextSpan } from '../core/text-ranges.js';
 import type { Lorebook, RegexScript } from '../core/types.js';
-import { resources, type Card, type Library, type Story } from './store.js';
+import { resources, type Card, type Floor, type Library, type Story } from './store.js';
 
 const PROMPT_LIMIT = 256 * 1024;
 export const VIEW_LIMIT = 1024 * 1024;
@@ -69,18 +69,30 @@ const outputRules = [
   '需要更新状态时，在文末追加 <update>[JSON Patch]</update>，标签内填写有效的 JSON Patch 数组。',
 ].join('\n');
 
-export function composePrompt(s: Story, input: string, library: Library) {
+export function composePrompt(s: Story, input: string, library: Library,
+  options: { historyFloors?: Floor[]; baseState?: Record<string, unknown> } = {}) {
   if (typeof input !== 'string' || !input.trim()) throw Error('请先输入行动。');
-  const { card, player, floors } = s;
+  const { card, player } = s;
+  const floors = options.historyFloors ?? s.floors;
   const { preset, books, persona, globalRegex } = resources(s, library);
-  const ctx = macroContext(s, persona, input);
+  const ctx = macroContext({ ...s, floors }, persona, input);
+  if (options.baseState !== undefined) ctx.statData = options.baseState;
   const expand = (raw: string) => evaluateMacros(raw, ctx);
   const scripts = resolveRegexScripts(globalRegex, preset, card);
   const filter = (text: string, placement: number, depth: number) =>
     applyRegexScripts(text, scripts, { placement, depth, target: 'prompt', macroCtx: ctx });
-  const recent = floors.slice(-16);
-  const history = recent.map((f, i) =>
-    player + '：' + f.input + '\n' + card.name + '：' + filter(f.text, 2, recent.length - 1 - i));
+  const recent = floors.slice(-(s.memoryEnabled ? s.recentFullFloors : 16));
+  const boundary = floors.length - recent.length;
+  const history: string[] = [];
+  if (s.memoryEnabled) {
+    for (let i = Math.max(0, boundary - 40); i < boundary; i++) {
+      const f = floors[i];
+      const summary = f.memorySummary || [...f.text.slice(0, 360)].slice(0, 180).join('');
+      history.push(`[第 ${i + 1} 楼摘要] ${summary}`);
+    }
+  }
+  recent.forEach((f, i) => history.push(
+    player + '：' + f.input + '\n' + card.name + '：' + filter(f.text, 2, recent.length - 1 - i)));
   const action = filter(input, 1, 0);
   const opening = renderOpening(s, persona);
   if (!floors.length) ctx.lastCharMessage = opening;
@@ -123,6 +135,9 @@ export function composePrompt(s: Story, input: string, library: Library) {
     ...blocks.filter(b => b.depth <= 0).map(b => b.text),
     compiled?.trailingPostBlocks.join('\n\n') || expand(card.postHistoryInstructions),
     outputRules,
+    s.memoryEnabled
+      ? '请在正文末尾、<update> 之前或之外，用 <memory_summary>...</memory_summary> 包裹约 150–250 字的客观剧情小总结。'
+      : '',
   ].filter(Boolean);
 
   // Freeze macro/regex output across retries (random macros must only run once).

@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { buildHostExtension } from '../scripts/build-host.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { renderDisplayText } from '../src/codexhost/composer.js';
@@ -317,14 +319,17 @@ function ordered(text: string, parts: string[]) {
   }
 }
 
-it('exposes exactly the 11 original and 17 workshop RPCs and initializes private JSON files', async () => {
+it('exposes exactly the 11 original, 17 workshop and 9 playthrough RPCs and initializes private JSON files', async () => {
   const { dir } = fixture();
   const { names, call } = api(dir);
+  expect(names).toHaveLength(37);
   expect(names.sort()).toEqual([
     'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
     'catalog', 'previewDetail', 'story.configure', 'preset.import', 'preset.get', 'preset.togglePrompt',
     'preset.delete', 'lorebook.import', 'lorebook.get', 'lorebook.toggleEntry', 'lorebook.delete',
     'persona.save', 'persona.activate', 'persona.delete', 'regex.import', 'regex.toggle', 'regex.delete',
+    'story.branch', 'story.delete', 'story.rollback', 'floor.edit', 'regenerate', 'floor.selectCandidate',
+    'state.patch', 'story.importChat', 'story.export',
   ].sort());
   expect(await call('library')).toMatchObject({
     stories: [{ name: '青禾', count: 0, presetId: null }], setup: SETUP,
@@ -713,4 +718,292 @@ it('rejects oversized single and cumulative UTF-8 regex imports without changing
   await expect(call('regex.import', rule(90000))).rejects.toThrow(/512 KiB/);
   expect((await call('library')).regexScripts).toStrictEqual(first.regexScripts);
   expect((await api(dir).call('library')).regexScripts).toStrictEqual(first.regexScripts);
+});
+
+async function twoFloors() {
+  const f = fixture();
+  const { studio, cc, finish } = f;
+  await studio.bind(cc);
+  await studio.start(cc);
+  finish(cc.thread, '初见。<update>[{"op":"add","path":"/票","value":1}]</update>');
+  await studio.sync(cc);
+  await studio.start({ ...cc, revision: 1, input: '登船' });
+  finish(cc.thread, '旧航线。<memory_summary>交出船票</memory_summary>' +
+    '<update>[{"op":"add","path":"/已登船","value":true}]</update>');
+  await studio.sync(cc);
+  return { ...f, cc: { ...cc, revision: 2 } };
+}
+
+it('branches at zero or a selected snapshot, keeps card identity and deletes only idle stories', async () => {
+  const { studio, cc, dir, run, finish } = await twoFloors();
+  await studio.start(cc);
+  finish(cc.thread, '抵岸。<update>[{"op":"replace","path":"/票","value":0}]</update>');
+  await studio.sync(cc);
+  const configured = studio.configure({ ...cc, revision: 3, authorsNote: '小心', memoryEnabled: true, recentFullFloors: 2 });
+  const ref = { id: cc.id, revision: configured.revision };
+  const { call } = api(dir);
+  const fresh = await call('story.branch', ref);
+  expect(fresh.story).toMatchObject({ cardId: cc.id, revision: 0, bindings: {}, floors: [], state: {},
+    pending: null, playthroughName: '周目 2', preferredHarness: cc.harness, memoryEnabled: true,
+    recentFullFloors: 2, authorsNote: '小心' });
+  expect(fresh.story.id).not.toBe(cc.id);
+  const fork = await call('story.branch', { ...ref, fromFloor: 2 });
+  expect(fork.story).toMatchObject({ cardId: cc.id, revision: 0, bindings: {}, totalFloors: 2,
+    state: { 票: 1, 已登船: true } });
+  expect(new Set(fork.stories.map((s: any) => s.playthroughName)).size).toBe(3);
+  expect(fork.stories[0]).toStrictEqual({ id: fork.story.id, cardId: cc.id, name: '青禾',
+    playthroughName: fork.story.playthroughName, count: 2, presetId: null, preferredHarness: cc.harness });
+  await call('state.patch', { id: fork.story.id, revision: 0, state: { 票: 9 } });
+  expect((await call('get', ref)).state).toEqual({ 票: 0, 已登船: true });
+  await expect(call('story.branch', { ...ref, fromFloor: 4 })).rejects.toThrow(/楼层/);
+  const removed = await call('story.delete', fresh.story);
+  expect(removed.deletedId).toBe(fresh.story.id);
+  expect(removed.stories.map((x: any) => x.id)).toEqual([fork.story.id, cc.id]);
+  const resumed = new Studio(dir, run);
+  await resumed.start({ ...cc, ...ref });
+  await expect(api(dir).call('story.delete', ref)).rejects.toThrow(/停止或放弃/);
+  await expect(api(dir).call('get', fresh.story)).rejects.toThrow(/不存在/);
+});
+
+it('edits historical prose and action, refreshes display and rolls back to an arbitrary snapshot or opening', async () => {
+  const { cc, dir, run } = await twoFloors();
+  const { call } = api(dir);
+  const patch = { ...cc, floorIndex: 1, input: '  买票 ', text: '<think>想</think>出票。<memory_summary>购票</memory_summary>' };
+  for (const bad of [{ input: ' ' }, { input: '雪'.repeat(22000) }, { text: '雪'.repeat(70000) },
+    { text: '<memory_summary>无正文</memory_summary>' }, { floorIndex: 0 }, { floorIndex: 1.2 }])
+    await expect(call('floor.edit', { ...patch, ...bad })).rejects.toThrow();
+  const edited = await call('floor.edit', patch);
+  expect(edited.bindings).toEqual({});
+  expect(edited.floors[0]).toMatchObject({ input: '买票', text: '<think>想</think>出票。',
+    displayText: '出票。', thinking: '想', memorySummary: '购票' });
+  expect(edited.floors[1].text).toBe('旧航线。');
+  await expect(call('story.rollback', { ...cc, keepFloors: 1 })).rejects.toThrow(/更新/);
+  const resumed = new Studio(dir, run);
+  await resumed.bind({ ...cc, thread: 'cc3', revision: 3 });
+  const rpc = api(dir);
+  await expect(rpc.call('story.rollback', { ...edited, keepFloors: 2 })).rejects.toThrow(/楼层/);
+  const one = await rpc.call('story.rollback', { ...edited, keepFloors: 1 });
+  expect(one).toMatchObject({ bindings: {}, totalFloors: 1, revision: 4, state: { 票: 1 } });
+  expect(await rpc.call('story.rollback', { ...one, keepFloors: 0 }))
+    .toMatchObject({ revision: 5, state: {}, floors: [] });
+});
+
+it('regenerates across harnesses from the prior snapshot and selects persistent light-weight candidates', async () => {
+  const { cc, studio, dir, sent, finish, run } = await twoFloors();
+  const ag = { ...cc, thread: 'ag1', harness: 'antigravity', input: '不应使用' };
+  await expect(studio.regenerate(ag)).rejects.toThrow(/绑定/);
+  await studio.bind(ag);
+  const started = await studio.regenerate(ag);
+  expect(started).toMatchObject({ preferredHarness: ag.harness, pending: { mode: 'regenerate', input: '登船' } });
+  expect(sent[2]).toContain('初见。');
+  expect(sent[2]).toContain('旅人：登船');
+  expect(sent[2]).toContain('{"票":1}');
+  expect(sent[2]).not.toMatch(/已登船|旧航线|交出船票|不应使用/);
+  finish('ag1', '改道。<update>[{"op":"replace","path":"/票","value":2}]</update>');
+  const resumed = new Studio(dir, run);
+  await Promise.all([resumed.sync(cc), resumed.sync(cc)]);
+  const { call } = api(dir);
+  const view = await call('get', cc);
+  expect(view).toMatchObject({ revision: 3, pending: null, totalFloors: 2, preferredHarness: ag.harness,
+    bindings: { antigravity: { cursor: 't3' }, 'claude-code': { cursor: 't2' } } });
+  expect(view.state).toEqual({ 票: 2 });
+  const last = view.floors[1];
+  expect(last).toMatchObject({ text: '改道。', candidateIndex: 1, candidateCount: 2, harness: ag.harness });
+  expect(last).not.toHaveProperty('memorySummary');
+  expect(last.candidates).toStrictEqual([cc, ag].map(({ harness }, index) =>
+    ({ harness, index, matchedLoreCount: 1, durationMs: expect.any(Number) })));
+  const select = { ...cc, revision: 3, floorIndex: 2, candidateIndex: 0 };
+  await expect(call('floor.selectCandidate', { ...select, candidateIndex: 2 })).rejects.toThrow();
+  const old = await call('floor.selectCandidate', select);
+  expect(old.bindings).toEqual({});
+  expect(old.state).toEqual({ 票: 1, 已登船: true });
+  expect(old.floors[1]).toMatchObject({ candidateIndex: 0, text: '旧航线。', memorySummary: '交出船票' });
+  await call('state.patch', { ...old, state: { 票: 7 } });
+  await call('floor.edit', { ...select, revision: 5, text: '修订。', input: '渡河' });
+  const chosen = await call('floor.selectCandidate', { ...select, revision: 6, candidateIndex: 1 });
+  expect(chosen.state).toEqual({ 票: 2 });
+  expect(chosen.floors[1]).toMatchObject({ harness: ag.harness, text: '改道。', input: '渡河' });
+  const saved = JSON.parse((await api(dir).call('story.export', cc)).json);
+  expect(saved.floors[1].candidates).toMatchObject([
+    { text: '修订。', state: { 票: 7 } }, { text: '改道。', state: { 票: 2 } },
+  ]);
+});
+
+it('uses patched initState on first-floor retries and retains every candidate after a failed retry', async () => {
+  const { studio, cc, finish, sent } = fixture();
+  await expect(studio.regenerate(cc)).rejects.toThrow(/楼层/);
+  studio.patchState({ ...cc, state: { 灯: 1 } });
+  const first = { ...cc, revision: 1 };
+  await studio.bind(first);
+  await studio.start(first);
+  finish(cc.thread, '原文。<update>[{"op":"add","path":"/船","value":1}]</update>');
+  await studio.sync(first);
+  for (const revision of [2, 3]) {
+    await studio.regenerate({ ...cc, revision });
+    expect(sent.at(-1)).toContain('{"灯":1}');
+    expect(sent.at(-1)).not.toContain('原文。');
+    finish(cc.thread, '重抽' + revision);
+    await studio.sync(cc);
+  }
+  const before = structuredClone(studio.get(cc).floors);
+  expect(before[0].candidates?.map(c => c.text)).toEqual(['原文。', '重抽2', '重抽3']);
+  expect(before[0].state).toEqual({ 灯: 1 });
+  const { pending } = await studio.regenerate({ ...cc, revision: 4 });
+  finish(cc.thread, '坏结果<update>invalid</update>');
+  await expect(studio.sync(cc)).rejects.toThrow(/未写入/);
+  expect(studio.discard({ id: cc.id, key: pending!.key }).floors).toStrictEqual(before);
+});
+
+it.each(['stop', 'discard'] as const)('keeps the last floor intact on regenerate %s', async action => {
+  const { cc, studio, dir, run } = await twoFloors();
+  const ag = { ...cc, thread: 'ag1', harness: 'antigravity' };
+  await studio.bind(ag);
+  const before = structuredClone(studio.get(cc).floors);
+  const { pending } = await studio.regenerate(ag);
+  await studio[action]({ id: cc.id, key: pending!.key });
+  const after = new Studio(dir, run).get(cc);
+  expect(after.floors).toEqual(before);
+  expect(after.revision).toBe(2);
+  expect(after.pending).toBeUndefined();
+  expect(after.bindings).toEqual({ 'claude-code': { thread: 'cc1', cursor: 't2' } });
+});
+
+it('validates manual MVU snapshots and retains a patched opening across memory configuration', async () => {
+  const { cc, dir } = fixture();
+  const { call } = api(dir);
+  for (const state of [null, [], 'text', 42, new Date(), { value: '雪'.repeat(44000) },
+    ...['constructor', 'prototype', '__proto__'].map(key => ({ nested: [{ [key]: 1 }] }))])
+    await expect(call('state.patch', { ...cc, state })).rejects.toThrow();
+  const initial = await call('state.patch', { ...cc, state: { 票: 9 } });
+  expect(initial.state).toEqual({ 票: 9 });
+  for (const invalid of [{ memoryEnabled: 1 }, { recentFullFloors: 0 }, { recentFullFloors: 51 },
+    { recentFullFloors: 1.5 }, { preferredHarness: 'any' }, { playthroughName: ' ' }, { playthroughName: '字'.repeat(65) }])
+    await expect(call('story.configure', { ...initial, ...invalid })).rejects.toThrow();
+  const configured = await call('story.configure', { ...initial, memoryEnabled: true, recentFullFloors: 50,
+    preferredHarness: 'codex', playthroughName: '  漂流  ' });
+  expect(configured).toMatchObject({ state: { 票: 9 }, preferredHarness: 'codex', playthroughName: '漂流' });
+  const reset = await call('story.branch', { id: cc.id, revision: 2 });
+  expect(reset.story.state).toEqual({});
+  expect((await call('story.configure', { ...configured, preferredHarness: null })).preferredHarness).toBeNull();
+});
+
+it('extracts summaries after MVU, compresses old floors and refuses a summary-only response', async () => {
+  const { cc, studio, finish, sent } = fixture();
+  studio.configure({ ...cc, memoryEnabled: true, recentFullFloors: 1 });
+  await studio.bind({ ...cc, revision: 1 });
+  await studio.start({ ...cc, revision: 1 });
+  expect(sent[0]).toContain('<memory_summary>');
+  expect(sent[0]).not.toContain('story_commit_turn');
+  finish(cc.thread, '雾中出港。<memory_summary>已启程</memory_summary><update>[{"op":"add","path":"/天","value":1}]</update>');
+  const first = studio.view(await studio.sync(cc));
+  expect(first.floors[0]).toMatchObject({ memorySummary: '已启程', text: '雾中出港。', displayText: '雾中出港。' });
+  expect(first.state).toEqual({ 天: 1 });
+  await studio.start({ ...cc, revision: 2 });
+  finish(cc.thread, '日出。');
+  await studio.sync(cc);
+  await studio.start({ ...cc, revision: 3 });
+  ordered(sent[2], ['[第 1 楼摘要] 已启程', '日出。', '【当前状态】']);
+  expect(sent[2]).not.toContain('雾中出港');
+  finish(cc.thread, '<memory_summary>没有正文</memory_summary>');
+  await expect(studio.sync(cc)).rejects.toThrow(/正文为空/);
+  expect(studio.get(cc).floors).toHaveLength(2);
+});
+
+it('migrates phase two stories and keeps at most 40 older summaries before trimming full prose', async () => {
+  const { cc, dir, studio } = fixture();
+  const { cardId, playthroughName, preferredHarness, memoryEnabled, recentFullFloors, ...legacy } = studio.get(cc);
+  const floors = Array.from({ length: 43 }, (_, i) => ({ harness: cc.harness, input: '继续',
+    text: '景'.repeat(180) + '省略', state: { i } }));
+  floors[42].text = '最后一楼';
+  writeFileSync(join(dir, 'stories-v1.json'), JSON.stringify([{ ...legacy, floors }]));
+  const { call } = api(dir);
+  const view = await call('get', cc);
+  expect(view).toMatchObject({ cardId: cc.id, playthroughName: '周目 1', preferredHarness: null,
+    memoryEnabled: false, recentFullFloors: 10 });
+  expect(view.floors[0]).toMatchObject({ candidateCount: 1, candidateIndex: 0,
+    candidates: [{ index: 0, harness: cc.harness }] });
+  const next = await call('story.configure', { ...cc, memoryEnabled: true, recentFullFloors: 1 });
+  const { prompt, truncatedFloors } = await call('previewDetail', { ...next, input: '继续' });
+  expect(truncatedFloors).toBe(2);
+  ordered(prompt, ['[第 3 楼摘要] ' + '景'.repeat(180), '[第 42 楼摘要]', '最后一楼']);
+  expect(prompt).not.toContain('省略');
+  const tight = await call('previewDetail', { ...next, input: 'a'.repeat(250 * 1024) });
+  expect(tight.truncatedFloors).toBeGreaterThan(2);
+  expect(tight.prompt).not.toContain('[第 3 楼摘要]');
+  expect(tight.prompt).toContain('最后一楼');
+  expect(tight.bytes).toBeLessThanOrEqual(256 * 1024);
+});
+
+it('imports ST JSONL as a new playthrough with alternate greeting, carried snapshots and complete JSON export', async () => {
+  const { dir } = fixture();
+  const { call } = api(dir);
+  const s = await call('create', { json: JSON.stringify({ name: '青禾', first_mes: '清晨。',
+    alternate_greetings: ['黄昏。<initvar>{"灯":1}</initvar>'] }) });
+  const source = await call('story.configure', { ...s, preferredHarness: 'antigravity' });
+  const jsonl = [
+    { user_name: '旅人', character_name: '青禾', chat_metadata: {} },
+    { name: '青禾', is_user: false, swipe_id: 1, mes: '黄昏。<initvar>{"灯":1}</initvar>' },
+    { is_system: true, mes: '系统' },
+    { name: '旅人', is_user: true, mes: '点灯' },
+    { name: '青禾', is_user: false, mes: '亮了。<memory_summary>灯亮</memory_summary>',
+      swipe_id: 1, variables: [{}, { stat_data: { 灯: 2 } }] },
+    { name: '旅人', is_user: true, mes: '看天' },
+    { name: '青禾', is_user: false, mes: '夜深。' },
+  ].map(row => JSON.stringify(row)).join('\n') + '\ninvalid';
+  const result = await call('story.importChat', { ...source, jsonl, playthroughName: '归航' });
+  expect(result).toMatchObject({ importedFloors: 2, skippedLines: 2, story: { cardId: s.id,
+    opening: '黄昏。', greetingIndex: 1, revision: 0, state: { 灯: 2 }, bindings: {}, playthroughName: '归航' } });
+  expect(result.story.id).not.toBe(s.id);
+  expect((await call('get', s)).floors).toEqual([]);
+  const exported = await api(dir).call('story.export', result.story);
+  expect(exported.bytes).toBe(Buffer.byteLength(exported.json));
+  expect(exported.filename).toMatch(/\.json$/);
+  expect(JSON.parse(exported.json)).toMatchObject({ version: 1, exportedAt: expect.any(String),
+    cardName: '青禾', playthroughName: '归航', player: '旅人', opening: '黄昏。', state: { 灯: 2 },
+    floors: [{ harness: 'antigravity', input: '点灯', text: '亮了。', memorySummary: '灯亮',
+      candidates: [{ state: { 灯: 2 } }] }, { input: '看天', text: '夜深。', state: { 灯: 2 } }] });
+  expect((await call('story.rollback', { ...result.story, keepFloors: 0 })).state).toEqual({ 灯: 1 });
+});
+
+it('rejects invalid and oversized chat imports atomically and checks escaped IPC and export sizes', async () => {
+  const { cc, dir } = fixture();
+  const { call } = api(dir);
+  const row = (mes: string) => JSON.stringify({ mes });
+  const hugeState = JSON.stringify({ mes: '起', variables: [{ stat_data: { a: 'x'.repeat(500000) } }] });
+  for (const jsonl of [null, '', row(card.data.first_mes), '雪'.repeat(525000),
+    [hugeState, ...Array(4).fill(row('续'))].join('\n'), row('a'.repeat(1100000))])
+    await expect(call('story.importChat', { ...cc, jsonl })).rejects.toThrow();
+  expect((await api(dir).call('library')).stories).toHaveLength(1);
+  const imported = await call('story.importChat', { ...cc, jsonl: row('a'.repeat(800000)) });
+  await expect(call('story.export', imported.story)).rejects.toThrow(/1.5 MiB/);
+  const quoted = await call('story.importChat', { ...cc, jsonl: row('"'.repeat(300000)) });
+  await expect(call('story.export', quoted.story)).rejects.toThrow(/2 MiB/);
+});
+
+it('counts UTF-8 summaries and candidate metadata toward the 640 KiB floor window', async () => {
+  const { studio, cc, dir } = fixture();
+  const floor = { key: 'k', thread: cc.thread, harness: cc.harness, input: '继续', text: '夜', state: {} };
+  const second = { ...floor, memorySummary: '雪'.repeat(10000), candidates: Array(1000).fill(floor) };
+  const first = { ...floor, text: 'a'.repeat(300000) };
+  writeFileSync(join(dir, 'stories-v1.json'), JSON.stringify([{ ...studio.get(cc), floors: [first, second] }]));
+  const view = await api(dir).call('get', cc);
+  expect(view.totalFloors).toBe(2);
+  expect(view.floors).toHaveLength(1);
+  expect(view.floors[0]).toMatchObject({ index: 2, candidateCount: 1000, memorySummary: second.memorySummary });
+  expect(Buffer.byteLength(JSON.stringify(view.floors))).toBeLessThanOrEqual(640 * 1024);
+});
+
+it('bundles the backend alone below the Host limit without a WASM runtime', async () => {
+  const sourceDir = mkdtempSync(join(tmpdir(), 'tavern-backend-'));
+  dirs.push(sourceDir);
+  const outDir = join(sourceDir, 'out');
+  writeFileSync(join(sourceDir, 'manifest.json'), JSON.stringify({
+    manifestVersion: 2, id: 'tavern-backend', backend: { entry: 'backend.mjs' },
+  }));
+  symlinkSync(fileURLToPath(new URL('../src/codexhost/backend.ts', import.meta.url)), join(sourceDir, 'backend.ts'));
+  await buildHostExtension({ sourceDir, outDir });
+  const bundle = readFileSync(join(outDir, 'backend.mjs'));
+  expect(bundle.length).toBeLessThan(2 * 1024 * 1024);
+  expect(bundle.toString()).not.toMatch(/WebAssembly|\.wasm|quickjs-emscripten|ejs-engine\.ts|prompt-assembler\.ts/i);
+  console.info('backend.mjs', bundle.length, 'bytes');
 });

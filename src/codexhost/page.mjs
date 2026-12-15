@@ -1,7 +1,8 @@
 // Tavern Studio reader for the CodexHost page and Web right sidebar.
 // Plain ESM without imports so the Host can load it as-is. Every RPC here maps
-// one-to-one onto a handler registered in the backend. Stage-two fields are read
-// defensively, so a stage-one backend still renders the plain reader.
+// one-to-one onto a handler registered in the backend. Newer fields are read
+// defensively: a stage-two backend (no playthrough fields) keeps the stage-two
+// reader, and a stage-one backend still renders the plain reader.
 
 const HANDS = [
   { id: 'claude-code', name: 'Claude Code' },
@@ -29,6 +30,13 @@ const MAX_PERSONA_BYTES = 8 * 1024;
 const PROMPT_BUDGET = 256 * 1024; // the context size the preview gauge measures against
 const POLL_MS = 2500;
 const CUSTOM = '__custom__';
+const MAX_CHAT_BYTES = 1.4 * 1024 * 1024; // a SillyTavern .jsonl crosses the same 2 MiB Host IPC limit as a card
+const MAX_STATE_BYTES = 128 * 1024;
+const FULL_FLOORS_MIN = 1;
+const FULL_FLOORS_MAX = 50;
+const DEFAULT_RUN = '周目 1';
+const TREE_ROWS = 400; // state rows drawn before the ledger stops unfolding
+const CANDIDATE_DOTS = 8;
 
 // SillyTavern world-info positions, numeric and named; 4 / atDepth is rendered with its depth.
 const LORE_POSITIONS = new Map([
@@ -48,6 +56,29 @@ const byteLength = (text) => utf8.encode(String(text ?? '')).length;
 const kib = (bytes) => (bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(bytes < 100 * 1024 ? 1 : 0)} KiB`);
 const greetingTotal = (story) => Math.max(1, Math.floor(Number(story?.greetingCount)) || 1);
 const greetingAt = (story) => Math.min(greetingTotal(story) - 1, Math.max(0, Math.floor(Number(story?.greetingIndex)) || 0));
+const chars = (text) => [...String(text ?? '')].length;
+
+// Stage-three backends report the playthrough; without it the floor tools, memory and archive stay hidden.
+const isStage3 = (story) => typeof story?.playthroughName === 'string' || typeof story?.memoryEnabled === 'boolean';
+const runName = (item) => (typeof item?.playthroughName === 'string' && item.playthroughName.trim()) || DEFAULT_RUN;
+const hasBindings = (story) => Object.values(story?.bindings ?? {}).some(Boolean);
+const isRedraft = (pending) => pending?.mode === 'regenerate';
+const candidateTotal = (floor) => Math.max(1, Math.floor(Number(floor?.candidateCount)) || 1);
+const candidateAt = (floor) => Math.min(candidateTotal(floor) - 1, Math.max(0, Math.floor(Number(floor?.candidateIndex)) || 0));
+const candidateMeta = (floor, at) => list(floor?.candidates).find((c) => Number(c?.index) === at) ?? list(floor?.candidates)[at] ?? null;
+const fullFloors = (value) => Math.min(FULL_FLOORS_MAX, Math.max(FULL_FLOORS_MIN, Math.round(Number(value)) || 8));
+const validFullFloors = (text) => /^\d+$/.test(String(text).trim())
+  && Number(text) >= FULL_FLOORS_MIN && Number(text) <= FULL_FLOORS_MAX;
+
+// library.stories[] and the switcher entries: older backends lack cardId and playthroughName.
+function storyEntry(item) {
+  return {
+    ...item,
+    cardId: item.cardId || item.id,
+    playthroughName: runName(item),
+    count: Math.max(0, Number(item.count) || 0),
+  };
+}
 
 function errorText(error) {
   const message = error && typeof error.message === 'string' ? error.message : '';
@@ -101,21 +132,131 @@ async function readJsonFile(file, label) {
   return { text, data, base: file.name.replace(/\.json$/i, '').trim().slice(0, MAX_NAME_CHARS) };
 }
 
-function flattenState(value, prefix = '', out = []) {
-  for (const [key, item] of Object.entries(value ?? {})) {
-    if (out.length >= 200) break;
-    const path = prefix ? `${prefix}.${key}` : key;
-    if (item && typeof item === 'object' && !Array.isArray(item) && Object.keys(item).length) {
-      flattenState(item, path, out);
-    } else if (Array.isArray(item) && item.length === 2 && typeof item[1] === 'string'
-      && (item[0] === null || typeof item[0] !== 'object')) {
-      // MVU convention: [value, description]
-      out.push([path, String(item[0]), item[1]]);
-    } else {
-      out.push([path, typeof item === 'string' ? item : JSON.stringify(item)]);
+// A SillyTavern chat export: one JSON object per line, the first being chat metadata.
+async function readChatFile(file) {
+  const isJsonl = /\.jsonl$/i.test(file.name) || /jsonl|ndjson/i.test(file.type);
+  if (!isJsonl) throw new Error('只支持 SillyTavern 导出的 .jsonl 聊天记录。');
+  if (file.size > MAX_CHAT_BYTES) throw new Error('聊天记录超过 1.4 MiB，无法一次导入。');
+  const text = await file.text();
+  const lines = text.split(/\r?\n/).filter((line) => line.trim());
+  if (!lines.length) throw new Error('这个聊天记录是空的。');
+  const readable = lines.slice(0, 5).some((line) => {
+    try {
+      const row = JSON.parse(line);
+      return Boolean(row) && typeof row === 'object';
+    } catch {
+      return false;
     }
+  });
+  if (!readable) throw new Error('这个文件不像 SillyTavern 的聊天记录：开头几行都不是 JSON。');
+  const base = [...file.name.replace(/\.jsonl$/i, '').trim()].slice(0, MAX_NAME_CHARS).join('').trim();
+  return { text, base };
+}
+
+// ----- MVU state: `$` keys are hidden metadata, `_` keys are read-only,
+// and a [value, description] pair reads as a value with its note.
+
+const isPlainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const isScalar = (value) => value === null || typeof value !== 'object';
+const shownKeys = (value) => Object.keys(value).filter((key) => !key.startsWith('$'));
+
+function stateShape(item) {
+  let value = item;
+  let note = '';
+  if (Array.isArray(item) && item.length === 2 && typeof item[1] === 'string') [value, note] = item;
+  if (isPlainObject(value) && shownKeys(value).length) return { kids: value, note };
+  if (Array.isArray(value) && value.length && !value.every(isScalar)) {
+    return { kids: Object.fromEntries(value.map((entry, i) => [`第 ${i + 1} 项`, entry])), note };
   }
-  return out;
+  return { text: scalarText(value), note };
+}
+
+function scalarText(value) {
+  if (value === null || value === undefined || value === '') return '（空）';
+  if (Array.isArray(value)) return value.length ? value.map((v) => (typeof v === 'string' ? v : JSON.stringify(v))).join('、') : '（空）';
+  if (typeof value === 'object') return '（空）'; // only hidden keys inside
+  return String(value);
+}
+
+function countRows(value, budget = { left: TREE_ROWS * 4 }) {
+  let rows = 0;
+  for (const key of shownKeys(value)) {
+    if (--budget.left < 0) break;
+    const shape = stateShape(value[key]);
+    rows += shape.kids ? countRows(shape.kids, budget) : 1;
+  }
+  return rows;
+}
+
+// Engines word JSON.parse errors differently and often leave out the offset, so after a
+// failed parse this small scanner walks the grammar itself and returns where it broke (-1 if unknown).
+function jsonErrorAt(text) {
+  let i = 0;
+  const fail = () => { throw i; };
+  const space = () => { while (i < text.length && ' \t\n\r'.includes(text[i])) i += 1; };
+  const string = () => {
+    i += 1;
+    while (i < text.length) {
+      const c = text[i];
+      if (c === '"') { i += 1; return; }
+      if (c < ' ') fail();
+      i += c === '\\' ? 2 : 1;
+    }
+    fail();
+  };
+  const value = () => {
+    space();
+    const c = text[i];
+    if (c === '{' || c === '[') {
+      const close = c === '{' ? '}' : ']';
+      i += 1;
+      space();
+      if (text[i] === close) { i += 1; return; }
+      for (;;) {
+        if (c === '{') {
+          space();
+          if (text[i] !== '"') fail();
+          string();
+          space();
+          if (text[i] !== ':') fail();
+          i += 1;
+        }
+        value();
+        space();
+        if (text[i] === ',') { i += 1; continue; }
+        if (text[i] === close) { i += 1; return; }
+        fail();
+      }
+    }
+    if (c === '"') { string(); return; }
+    const token = /^(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/.exec(text.slice(i, i + 64));
+    if (!token) fail();
+    i += token[0].length;
+  };
+  try {
+    value();
+    space();
+    if (i < text.length) fail();
+    return -1;
+  } catch (at) {
+    return typeof at === 'number' ? at : -1; // a RangeError from absurd nesting has no position
+  }
+}
+
+// A line number is what a person can find in a 128 KiB textarea.
+function checkStateText(text) {
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    const at = jsonErrorAt(text);
+    const line = at >= 0 ? text.slice(0, at).split('\n').length : 0;
+    return { error: line ? `第 ${line} 行附近的 JSON 格式有误。` : 'JSON 格式有误，请检查括号、引号和逗号。' };
+  }
+  if (!isPlainObject(value)) return { error: '状态必须是一个用 { } 包起来的对象。' };
+  const bytes = byteLength(JSON.stringify(value));
+  if (bytes > MAX_STATE_BYTES) return { error: `状态有 ${kib(bytes)}，超出 128 KiB 上限。` };
+  return { value, bytes };
 }
 
 function builder(doc) {
@@ -158,7 +299,7 @@ export function mount(container, api, context) {
     libRev: 0,
     story: null,
     view: 'reader', // 'reader' | 'import'
-    hands: new Map(), // story id -> chosen writer
+    hands: new Map(), // story id -> writer the reader picked by hand; otherwise the default applies
     drafts: new Map(), // story id -> unsent action
     threadDraft: '',
     busy: false,
@@ -168,6 +309,10 @@ export function mount(container, api, context) {
     preview: null, // { prompt, bytes, detailed, truncatedFloors, matchedLore, presetName }
     ledgerOpen: false,
     thoughts: new Set(), // `${story id}:${floor index}` with the reasoning unfolded
+    summaries: new Set(), // `${story id}:${floor index}` with the memory summary unfolded
+    edit: null, // { id, index, input, text, baseInput, baseText } floor being rewritten
+    floorAsk: null, // { id, index, kind: 'rollback' | 'candidate', to, back } inline confirmation under a floor
+    stateEdit: null, // { id, text, base } MVU state as JSON
     importFile: null,
     importPlayer: '',
     importPersona: null, // persona id, CUSTOM, or null to follow the default persona
@@ -183,6 +328,8 @@ export function mount(container, api, context) {
       form: null, // { id: string | null, name, description } persona being written
       note: null, // { id: story id, base, text } author's note draft
       custom: null, // { id: story id, text } custom player name draft
+      run: null, // { id: story id, base, text } playthrough name draft
+      memory: null, // { id: story id, enabled, floors, baseEnabled, baseFloors } memory settings draft
     },
   };
 
@@ -270,21 +417,30 @@ export function mount(container, api, context) {
   const usable = (id) => !state.available || state.available.includes(id);
 
   function defaultHand(story) {
+    const preferred = story.preferredHarness;
+    if (HANDS.some((x) => x.id === preferred) && usable(preferred)) return preferred;
     const last = story.floors?.at(-1)?.harness;
     if (last && usable(last)) return last;
     const bound = HANDS.find((x) => story.bindings?.[x.id] && usable(x.id));
     return (bound ?? HANDS.find((x) => usable(x.id)) ?? HANDS[0]).id;
   }
 
+  // Only a writer picked by hand is remembered, so the story's preferred writer
+  // keeps applying until the reader chooses otherwise.
   function currentHand() {
     const story = state.story;
     if (!story) return HANDS[0].id;
     if (story.pending) return story.pending.harness;
     const chosen = state.hands.get(story.id);
     if (chosen && usable(chosen)) return chosen;
-    const fallback = defaultHand(story);
-    state.hands.set(story.id, fallback);
-    return fallback;
+    return defaultHand(story);
+  }
+
+  // After a call that may have cleared the bindings, the dock shows either the draft or the bind field.
+  const dockFocus = () => (state.story?.bindings?.[currentHand()] ? 'draft' : 'thread');
+
+  function adoptStories(stories) {
+    if (Array.isArray(stories)) state.stories = stories.filter((x) => x && typeof x.id === 'string').map(storyEntry);
   }
 
   async function call(method, params) {
@@ -310,12 +466,35 @@ export function mount(container, api, context) {
     }
     state.story = view;
     if (!view.pending) state.syncError = null;
-    const entry = { id: view.id, name: view.name, count: lastIndex(view), presetId: view.presetId ?? null };
+    dropStaleEdits(view);
     const at = state.stories.findIndex((x) => x.id === view.id);
+    const before = at >= 0 ? state.stories[at] : null;
+    const entry = {
+      ...before,
+      id: view.id,
+      name: view.name,
+      count: lastIndex(view),
+      presetId: view.presetId ?? null,
+      cardId: view.cardId || before?.cardId || view.id,
+      playthroughName: typeof view.playthroughName === 'string' ? runName(view) : runName(before),
+      preferredHarness: view.preferredHarness ?? before?.preferredHarness ?? null,
+    };
     if (at >= 0) state.stories[at] = entry;
     else state.stories.unshift(entry);
     schedulePoll();
     return true;
+  }
+
+  // Inline editors and confirmations belong to one story and one floor; drop them once those are gone.
+  function dropStaleEdits(view) {
+    const floors = list(view.floors);
+    const has = (index) => floors.some((floor) => floor.index === index);
+    const edit = state.edit;
+    if (edit && (edit.id !== view.id || !has(edit.index))) state.edit = null;
+    const ask = state.floorAsk;
+    if (ask && (ask.id !== view.id || view.pending || !has(ask.index)
+      || (ask.kind === 'rollback' && ask.index >= lastIndex(view)))) state.floorAsk = null;
+    if (state.stateEdit && state.stateEdit.id !== view.id) state.stateEdit = null;
   }
 
   // Accepts library() and every workshop response; only the lists present are replaced.
@@ -407,9 +586,15 @@ export function mount(container, api, context) {
       if (disposed || state.story?.id !== before.id) return;
       changed = view.revision !== before.revision || view.pending?.turnId !== before.pending?.turnId
         || Boolean(view.pending) !== Boolean(before.pending);
-      if (applyView(view, seq) && !view.pending && lastIndex(view) > lastIndex(before)) {
-        pendingScroll = 'bottom';
-        announce(`第 ${lastIndex(view)} 楼写好了`);
+      if (applyView(view, seq) && !view.pending) {
+        const last = view.floors?.at(-1);
+        if (isRedraft(before.pending) && last && candidateTotal(last) > candidateTotal(before.floors?.at(-1))) {
+          pendingScroll = 'bottom';
+          announce(`第 ${last.index} 楼的新候选写好了，现在显示第 ${candidateAt(last) + 1} / ${candidateTotal(last)} 稿`);
+        } else if (lastIndex(view) > lastIndex(before)) {
+          pendingScroll = 'bottom';
+          announce(`第 ${lastIndex(view)} 楼写好了`);
+        }
       }
     } catch (error) {
       if (disposed || state.story?.id !== before.id) return;
@@ -433,7 +618,7 @@ export function mount(container, api, context) {
   async function load() {
     try {
       const library = await invoke('library');
-      state.stories = list(library?.stories);
+      adoptStories(library?.stories);
       state.setup = typeof library?.setup === 'string' ? library.setup : '';
       applyLibrary(library);
     } catch (error) {
@@ -599,14 +784,22 @@ export function mount(container, api, context) {
     }, { refresh: true });
   }
 
+  // A stopped redraw leaves the original last floor exactly as it was; say so.
+  function endedText(pending, verb) {
+    const rebind = `${handName(pending.harness)} 要重新绑定一个新会话后才能继续执笔。`;
+    if (!isRedraft(pending)) return `${verb}本轮。${rebind}`;
+    return `${verb}重抽，原来的第 ${lastIndex(state.story)} 楼没有变化。${rebind}`;
+  }
+
   function stop() {
     const pending = state.story?.pending;
     if (!pending) return;
     void act(async () => {
+      const text = endedText(pending, '已停止');
       const { view, seq } = await call('stop', { id: state.story.id, key: pending.key });
       applyView(view, seq);
-      state.notice = { tone: 'info', text: `已停止。${handName(pending.harness)} 要重新绑定一个新会话后才能继续执笔。` };
-      announce(state.notice.text);
+      state.notice = { tone: 'info', text };
+      announce(text);
     }, { refresh: true });
   }
 
@@ -614,10 +807,11 @@ export function mount(container, api, context) {
     const pending = state.story?.pending;
     if (!pending) return;
     void act(async () => {
+      const text = endedText(pending, '已放弃');
       const { view, seq } = await call('discard', { id: state.story.id, key: pending.key });
       applyView(view, seq);
-      state.notice = { tone: 'info', text: `已放弃本轮。${handName(pending.harness)} 要重新绑定一个新会话后才能继续执笔。` };
-      announce(state.notice.text);
+      state.notice = { tone: 'info', text };
+      announce(text);
     }, { refresh: true });
   }
 
@@ -635,6 +829,189 @@ export function mount(container, api, context) {
       focusNext = 'draft';
       state.notice = { tone: 'info', text: '已撤回最后一楼。各后端都要重新绑定新会话。' };
       announce(state.notice.text);
+    }, { refresh: true });
+  }
+
+  // ---------- floors: redraw, candidates, edit, branch, rollback
+
+  function info(text) {
+    state.notice = { tone: 'info', text };
+    announce(text);
+  }
+
+  function regenerate() {
+    const story = state.story;
+    const hand = currentHand();
+    const last = story?.floors?.at(-1);
+    if (!story || story.pending || state.busy || !last || !story.bindings?.[hand]) return;
+    void act(async () => {
+      const { id, revision, harness, thread } = selection();
+      const { view, seq } = await call('regenerate', { id, revision, harness, thread });
+      applyView(view, seq);
+      pendingScroll = 'bottom';
+      announce(`已交给 ${handName(hand)}，正在重抽第 ${last.index} 楼`);
+    }, { refresh: true });
+  }
+
+  function pickCandidate(floor, to, back) {
+    const story = state.story;
+    if (!story || story.pending || state.busy || to < 0 || to >= candidateTotal(floor)) return;
+    if (hasBindings(story)) {
+      // Switching drafts recomputes the state, so every bound session has to start over: ask once.
+      state.floorAsk = { id: story.id, index: floor.index, kind: 'candidate', to, back };
+      focusNext = 'floor-ask-cancel';
+      revealFocus = true;
+      render();
+      return;
+    }
+    selectCandidate(floor.index, to, back);
+  }
+
+  function selectCandidate(index, to, back) {
+    const story = state.story;
+    if (!story || story.pending) return;
+    const wasBound = hasBindings(story);
+    void act(async () => {
+      const { view, seq } = await call('floor.selectCandidate', {
+        id: story.id, revision: story.revision, floorIndex: index, candidateIndex: to,
+      });
+      state.floorAsk = null;
+      applyView(view, seq);
+      const floor = list(view.floors).find((f) => f.index === index);
+      const total = candidateTotal(floor);
+      info(`第 ${index} 楼换成了第 ${to + 1} 稿（${handName(floor?.harness)} 执笔）。`
+        + (wasBound ? '各后端的专用会话已解除绑定，接着写之前要换一个新会话。' : ''));
+      focusNext = to <= 0 ? `cand-next-${index}` : to >= total - 1 ? `cand-prev-${index}` : back;
+    }, { refresh: true });
+  }
+
+  function askRollback(floor) {
+    const story = state.story;
+    if (!story || story.pending || state.busy) return;
+    state.floorAsk = { id: story.id, index: floor.index, kind: 'rollback', back: `floor-rollback-${floor.index}` };
+    focusNext = 'floor-ask-cancel';
+    revealFocus = true;
+    render();
+  }
+
+  function cancelAsk() {
+    const ask = state.floorAsk;
+    if (!ask) return;
+    state.floorAsk = null;
+    focusNext = ask.back;
+    render();
+  }
+
+  function rollbackTo(keep) {
+    const story = state.story;
+    if (!story || story.pending) return;
+    const removed = lastIndex(story) - keep;
+    void act(async () => {
+      const { view, seq } = await call('story.rollback', { id: story.id, revision: story.revision, keepFloors: keep });
+      state.floorAsk = null;
+      applyView(view, seq);
+      pendingScroll = 'bottom';
+      info(`已回滚到第 ${keep} 楼，移除了后面的 ${removed} 楼。各后端都要重新绑定新会话。`);
+      focusNext = dockFocus();
+    }, { refresh: true });
+  }
+
+  function openEdit(floor) {
+    const story = state.story;
+    if (!story || story.pending || state.busy) return;
+    const input = typeof floor.input === 'string' ? floor.input : '';
+    const text = typeof floor.text === 'string' ? floor.text : '';
+    state.floorAsk = null;
+    state.edit = { id: story.id, index: floor.index, input, text, baseInput: input, baseText: text };
+    focusNext = `floor-text-${floor.index}`;
+    revealFocus = true;
+    render();
+  }
+
+  const editDirty = (edit) => Boolean(edit) && (edit.input !== edit.baseInput || edit.text !== edit.baseText);
+
+  function cancelEdit() {
+    const edit = state.edit;
+    if (!edit) return;
+    state.edit = null;
+    focusNext = `floor-edit-${edit.index}`;
+    render();
+  }
+
+  function saveEdit() {
+    const story = state.story;
+    const edit = state.edit;
+    if (!story || !edit || edit.id !== story.id || story.pending || state.busy || !editDirty(edit)) return;
+    if (!edit.text.trim()) {
+      state.notice = { tone: 'error', text: '正文不能为空。想删掉这一楼，可以用「回滚至此」或「撤回上一楼」。' };
+      announce(state.notice.text);
+      focusNext = `floor-text-${edit.index}`;
+      render();
+      return;
+    }
+    const wasBound = hasBindings(story);
+    void act(async () => {
+      const { view, seq } = await call('floor.edit', {
+        id: story.id, revision: story.revision, floorIndex: edit.index, input: edit.input.trim(), text: edit.text.trim(),
+      });
+      state.edit = null;
+      applyView(view, seq);
+      info(`第 ${edit.index} 楼已修改。${wasBound ? '各后端的专用会话已解除绑定，接着写之前要换一个新会话。' : ''}`);
+      focusNext = `floor-edit-${edit.index}`;
+    }, { refresh: true });
+  }
+
+  function branchFrom(floor) {
+    const story = state.story;
+    if (!story || story.pending || state.busy) return;
+    void act(async () => {
+      const { view: result, seq } = await call('story.branch', { id: story.id, revision: story.revision, fromFloor: floor.index });
+      if (!result?.story) throw new Error('没有收到新周目，请刷新后再试。');
+      adoptStories(result.stories);
+      applyView(result.story, seq);
+      state.view = 'reader';
+      info(`已从第 ${floor.index} 楼分出新周目「${runName(result.story)}」。原来的周目保持不变，可以点标题切换回去。`);
+      focusNext = dockFocus();
+    }, { refresh: true });
+  }
+
+  // ---------- MVU state editing
+
+  function openStateEdit() {
+    const story = state.story;
+    if (!story || story.pending || state.busy) return;
+    const text = JSON.stringify(isPlainObject(story.state) ? story.state : {}, null, 2);
+    state.stateEdit = { id: story.id, text, base: text };
+    state.ledgerOpen = true;
+    focusNext = 'state-text';
+    revealFocus = true;
+    render();
+  }
+
+  function cancelStateEdit() {
+    state.stateEdit = null;
+    focusNext = 'state-edit';
+    render();
+  }
+
+  function saveState() {
+    const story = state.story;
+    const edit = state.stateEdit;
+    if (!story || !edit || edit.id !== story.id || story.pending || state.busy || edit.text === edit.base) return;
+    const checked = checkStateText(edit.text);
+    if (checked.error) {
+      state.notice = { tone: 'error', text: checked.error };
+      announce(checked.error);
+      focusNext = 'state-text';
+      render();
+      return;
+    }
+    void act(async () => {
+      const { view, seq } = await call('state.patch', { id: story.id, revision: story.revision, state: checked.value });
+      state.stateEdit = null;
+      applyView(view, seq);
+      info('状态已保存，下一楼会从这里接着算。');
+      focusNext = 'state-edit';
     }, { refresh: true });
   }
 
@@ -835,6 +1212,156 @@ export function mount(container, api, context) {
     configure({ authorsNote: note.text }, '作者注释已保存。');
   }
 
+  // ----- playthroughs and the archive
+
+  function syncRun(story) {
+    const saved = runName(story);
+    let run = state.desk.run;
+    if (!run || run.id !== story.id) {
+      run = state.desk.run = { id: story.id, base: saved, text: saved };
+    } else if (run.base !== saved) {
+      if (run.text === run.base || run.text === saved) run.text = saved;
+      run.base = saved;
+    }
+    return run;
+  }
+
+  function saveRunName() {
+    const run = state.desk.run;
+    if (!run || state.busy) return;
+    const name = run.text.trim();
+    const problem = !name ? '周目名称不能为空。' : chars(name) > MAX_NAME_CHARS ? `周目名称最多 ${MAX_NAME_CHARS} 个字。` : '';
+    if (problem) {
+      deskError(problem);
+      focusNext = 'run-name';
+      render();
+      return;
+    }
+    if (name === run.base) return;
+    configure({ playthroughName: name }, `这个周目已改名为「${name}」。`);
+  }
+
+  function syncMemory(story) {
+    const enabled = Boolean(story.memoryEnabled);
+    const floors = fullFloors(story.recentFullFloors);
+    let draft = state.desk.memory;
+    if (!draft || draft.id !== story.id) {
+      draft = state.desk.memory = { id: story.id, enabled, floors: String(floors), baseEnabled: enabled, baseFloors: floors };
+    } else if (draft.baseEnabled !== enabled || draft.baseFloors !== floors) {
+      if (draft.enabled === draft.baseEnabled) draft.enabled = enabled;
+      if (Number(draft.floors) === draft.baseFloors) draft.floors = String(floors);
+      draft.baseEnabled = enabled;
+      draft.baseFloors = floors;
+    }
+    return draft;
+  }
+
+  const memoryChanged = (draft) => draft.enabled !== draft.baseEnabled
+    || (validFullFloors(draft.floors) && Number(draft.floors) !== draft.baseFloors);
+
+  function saveMemory() {
+    const draft = state.desk.memory;
+    if (!draft || state.busy || !memoryChanged(draft)) return;
+    if (draft.enabled && !validFullFloors(draft.floors)) {
+      deskError(`保留全文的楼数要在 ${FULL_FLOORS_MIN} 到 ${FULL_FLOORS_MAX} 之间。`);
+      focusNext = 'memory-floors';
+      render();
+      return;
+    }
+    const patch = { memoryEnabled: draft.enabled };
+    if (validFullFloors(draft.floors)) patch.recentFullFloors = Number(draft.floors);
+    configure(patch, draft.enabled
+      ? `记忆摘要已开启，最近 ${patch.recentFullFloors ?? draft.baseFloors} 楼保留全文。`
+      : '记忆摘要已关闭，上下文按原样放入历史楼层。');
+  }
+
+  function newBlankRun() {
+    const story = state.story;
+    if (!story || story.pending || state.busy) return;
+    void act(async () => {
+      const { view: result, seq } = await call('story.branch', { id: story.id, revision: story.revision, fromFloor: 0 });
+      if (!result?.story) throw new Error('没有收到新周目，请刷新后再试。');
+      adoptStories(result.stories);
+      applyView(result.story, seq);
+      state.view = 'reader';
+      say(`已新建空白周目「${runName(result.story)}」，从开场白重新开始。原来的周目保持不变。`);
+      focusNext = 'run-new';
+    }, { refresh: true, scope: 'desk' });
+  }
+
+  function importChat(file) {
+    const story = state.story;
+    if (!file || !story || story.pending || state.busy) return;
+    void act(async () => {
+      const picked = await readChatFile(file);
+      const params = { id: story.id, revision: story.revision, jsonl: picked.text };
+      if (picked.base) params.playthroughName = picked.base;
+      const { view: result, seq } = await call('story.importChat', params);
+      if (!result?.story) throw new Error('没有收到导入结果，请刷新后再试。');
+      adoptStories(result.stories);
+      applyView(result.story, seq);
+      state.view = 'reader';
+      const floors = Math.max(0, Number(result.importedFloors) || 0);
+      const skipped = Math.max(0, Number(result.skippedLines) || 0);
+      say(`已导入 ${floors} 楼，现在打开的是新周目「${runName(result.story)}」。${skipped ? `有 ${skipped} 行无法识别，已跳过。` : ''}`);
+      focusNext = 'chat-import';
+    }, { scope: 'desk' });
+  }
+
+  function exportStory() {
+    const story = state.story;
+    if (!story || state.busy) return;
+    void act(async () => {
+      const result = await invoke('story.export', { id: story.id });
+      const json = typeof result?.json === 'string' ? result.json : JSON.stringify(result?.json ?? null, null, 2);
+      if (!json || json === 'null') throw new Error('没有收到存档内容，请重试。');
+      const filename = typeof result?.filename === 'string' && result.filename.trim() ? result.filename.trim() : `${story.name}.json`;
+      const url = win.URL.createObjectURL(new win.Blob([json], { type: 'application/json' }));
+      const link = h('a', { href: url, download: filename, class: 'ts-sr' });
+      root.append(link);
+      link.click();
+      link.remove();
+      win.setTimeout(() => win.URL.revokeObjectURL(url), 4000);
+      const bytes = Number.isFinite(result?.bytes) ? result.bytes : byteLength(json);
+      say(`已导出 ${filename}（${kib(bytes)}）。`);
+      focusNext = 'story-export';
+    }, { scope: 'desk' });
+  }
+
+  function deleteStory() {
+    const story = state.story;
+    if (!story || story.pending || state.busy) return;
+    const gone = `已删除《${story.name}》的「${runName(story)}」。`;
+    void act(async () => {
+      const result = await invoke('story.delete', { id: story.id });
+      const deletedId = typeof result?.deletedId === 'string' ? result.deletedId : story.id;
+      state.desk.confirm = null;
+      state.drafts.delete(deletedId);
+      state.hands.delete(deletedId);
+      state.edit = null;
+      state.floorAsk = null;
+      state.stateEdit = null;
+      adoptStories(result?.stories);
+      state.stories = state.stories.filter((x) => x.id !== deletedId);
+      state.story = null;
+      state.view = 'import';
+      draftBox.value = '';
+      const next = state.stories[0];
+      if (!next) {
+        state.desk.open = false;
+        state.desk.notice = null;
+        info(`${gone}书房里没有其他存档了，可以从一张角色卡重新开始。`);
+        focusNext = 'file';
+        return;
+      }
+      const { view, seq } = await call('get', { id: next.id });
+      applyView(view, seq);
+      state.view = 'reader';
+      say(`${gone}现在打开的是《${view.name}》的「${runName(view)}」。`);
+      focusNext = 'tab-story';
+    }, { scope: 'desk' });
+  }
+
   function importJson(kind, file) {
     if (!file || state.busy) return;
     const label = KINDS[kind].name;
@@ -1003,11 +1530,21 @@ export function mount(container, api, context) {
       const confirm = state.desk.confirm;
       if (confirm) cancelDelete(confirm.kind, confirm.id);
       else closeDesk();
-    } else if (state.confirmUndo) {
+    } else if (state.confirmUndo && (dock.contains(event.target) || !state.floorAsk)) {
       event.stopPropagation();
       state.confirmUndo = false;
       focusNext = 'undo';
       render();
+    } else if (state.floorAsk) {
+      event.stopPropagation();
+      cancelAsk();
+    } else if (state.edit && !editDirty(state.edit)) {
+      // An edited draft is never thrown away by a stray Escape; 取消 does that on purpose.
+      event.stopPropagation();
+      cancelEdit();
+    } else if (state.stateEdit && state.stateEdit.text === state.stateEdit.base) {
+      event.stopPropagation();
+      cancelStateEdit();
     }
   });
 
@@ -1028,21 +1565,35 @@ export function mount(container, api, context) {
     return h('div', { class: className }, lines.map((line) => h('p', { text: line })));
   }
 
+  // Playthroughs of one card sit together under the card's name; a lone one names its card inline.
+  function switchOptions() {
+    const groups = new Map();
+    for (const item of state.stories) {
+      const key = item.cardId || item.id;
+      if (!groups.has(key)) groups.set(key, { name: item.name || '未命名', items: [] });
+      groups.get(key).items.push(item);
+    }
+    return [...groups.values()].map(({ name, items }) => (items.length > 1
+      ? h('optgroup', { label: name }, items.map((x) => h('option', { value: x.id, text: `${runName(x)}（${x.count} 楼）` })))
+      : h('option', { value: items[0].id, text: `${name} · ${runName(items[0])}（${items[0].count} 楼）` })));
+  }
+
   function renderHeader() {
     const story = state.view === 'reader' ? state.story : null;
     const total = lastIndex(story);
     const switching = state.stories.length > 0;
+    const floors = total ? `${total} 楼` : '尚未开篇';
     const title = h('div', { class: `ts-title${switching ? ' is-switch' : ''}` },
       h('h1', { text: story ? story.name : '酒馆书房' }),
-      story ? h('span', { class: 'ts-count', text: total ? `${total} 楼` : '尚未开篇' }) : null);
+      story ? h('span', { class: 'ts-count', text: isStage3(story) ? `${runName(story)}，${floors}` : floors }) : null);
     if (switching) {
       // The title is the archive switcher: a transparent native select sits over it.
       const select = h('select', {
-        class: 'ts-switch', disabled: state.busy, 'data-focus': 'story', 'aria-label': '切换存档',
+        class: 'ts-switch', disabled: state.busy, 'data-focus': 'story', 'aria-label': '切换存档或周目',
         onchange: (event) => openStory(event.target.value),
       },
       !story ? h('option', { value: '', text: '选择存档', disabled: true }) : null,
-      state.stories.map((x) => h('option', { value: x.id, text: `${x.name}（${x.count} 楼）` })));
+      switchOptions());
       select.value = story ? story.id : '';
       title.append(h('span', { class: 'ts-caret', 'aria-hidden': 'true' }), select);
     }
@@ -1140,32 +1691,167 @@ export function mount(container, api, context) {
         })));
   }
 
+  function foldable(set, key, className, label, text) {
+    return h('details', {
+      class: className, open: set.has(key),
+      ontoggle: (event) => {
+        if (event.currentTarget.open) set.add(key);
+        else set.delete(key);
+      },
+    },
+    h('summary', { text: label }),
+    prose(text, `${className}-body`));
+  }
+
   function floorBlock(story, floor) {
     const body = floor.displayText ?? floor.text;
     const thinking = typeof floor.thinking === 'string' ? floor.thinking.trim() : '';
+    const summary = typeof floor.memorySummary === 'string' ? floor.memorySummary.trim() : '';
     const key = `${story.id}:${floor.index}`;
+    const editing = state.edit?.id === story.id && state.edit.index === floor.index;
+    const ask = state.floorAsk?.id === story.id && state.floorAsk.index === floor.index ? state.floorAsk : null;
     const notes = [];
     if (Number(floor.matchedLoreCount) > 0) notes.push(`世界书 ${floor.matchedLoreCount} 条`);
     if (Number(floor.durationMs) > 0) notes.push(formatDuration(Number(floor.durationMs)));
     return h('article', {
-      class: 'ts-floor', 'data-hand': floor.harness,
+      class: `ts-floor${editing ? ' is-editing' : ''}`, 'data-hand': floor.harness,
       'aria-label': `第 ${floor.index} 楼，${handName(floor.harness)} 执笔`,
     },
-    floor.input ? h('p', { class: 'ts-action' }, h('span', { class: 'ts-who', text: `${story.player}：` }), floor.input) : null,
-    thinking ? h('details', {
-      class: 'ts-thought', open: state.thoughts.has(key),
-      ontoggle: (event) => {
-        if (event.currentTarget.open) state.thoughts.add(key);
-        else state.thoughts.delete(key);
-      },
-    },
-    h('summary', { text: '思考过程' }),
-    prose(thinking, 'ts-thought-body')) : null,
-    prose(body),
-    h('p', { class: 'ts-colophon' },
+    editing ? floorEditor(story, floor) : [
+      floor.input ? h('p', { class: 'ts-action' }, h('span', { class: 'ts-who', text: `${story.player}：` }), floor.input) : null,
+      thinking ? foldable(state.thoughts, key, 'ts-thought', '思考过程', thinking) : null,
+      prose(body),
+      summary ? foldable(state.summaries, key, 'ts-summary', '剧情摘要', summary) : null,
+    ],
+    h('div', { class: 'ts-colophon' },
       h('span', { class: 'ts-floor-no', text: `第 ${floor.index} 楼` }),
       h('span', { class: 'ts-hand-tag', text: handName(floor.harness) }),
-      notes.map((note) => h('span', { class: 'ts-floor-note', text: note }))));
+      notes.map((note) => h('span', { class: 'ts-floor-note', text: note })),
+      floorTools(story, floor, editing)),
+    ask ? floorConfirm(story, floor, ask) : null);
+  }
+
+  // The floor's own commands, set after its colophon like marginalia: drafts stay readable,
+  // edit / branch / rollback only come up to full ink when the reader reaches for this floor.
+  function floorTools(story, floor, editing) {
+    if (!isStage3(story)) return null;
+    const n = floor.index;
+    const locked = state.busy || Boolean(story.pending) || Boolean(state.edit);
+    const kids = [];
+    if (candidateTotal(floor) > 1) kids.push(candidateSwitch(floor, locked));
+    if (!story.pending && !editing) {
+      kids.push(h('span', { class: 'ts-tools' },
+        h('button', {
+          class: 'ts-mini', type: 'button', 'data-focus': `floor-edit-${n}`, disabled: locked,
+          'aria-label': `编辑第 ${n} 楼`, onclick: () => openEdit(floor), text: '编辑',
+        }),
+        h('button', {
+          class: 'ts-mini', type: 'button', 'data-focus': `floor-branch-${n}`, disabled: locked,
+          'aria-label': `从第 ${n} 楼分叉出新周目`, title: '以这一楼为结尾另开一个周目，原来的周目不变',
+          onclick: () => branchFrom(floor), text: '分叉',
+        }),
+        n < lastIndex(story) ? h('button', {
+          class: 'ts-mini', type: 'button', 'data-focus': `floor-rollback-${n}`, disabled: locked,
+          'aria-label': `回滚至此（第 ${n} 楼）`, 'aria-expanded': String(state.floorAsk?.kind === 'rollback' && state.floorAsk.index === n),
+          onclick: () => askRollback(floor), text: '回滚至此',
+        }) : null));
+    }
+    return kids.length ? h('span', { class: 'ts-floor-tools' }, kids) : null;
+  }
+
+  // Alternate drafts of one floor: a small square seal per draft in its writer's pigment.
+  function candidateSwitch(floor, locked) {
+    const n = floor.index;
+    const total = candidateTotal(floor);
+    const at = candidateAt(floor);
+    const metas = Array.from({ length: total }, (_, i) => candidateMeta(floor, i));
+    const describe = (meta, i) => `第 ${i + 1} 稿：${handName(meta?.harness ?? (i === at ? floor.harness : null))}`
+      + (Number(meta?.durationMs) > 0 ? `，${formatDuration(Number(meta.durationMs))}` : '');
+    return h('span', {
+      class: 'ts-cand', role: 'group', 'aria-label': `第 ${n} 楼的候选稿`,
+      title: metas.map(describe).join('\n'),
+    },
+    h('button', {
+      class: 'ts-mini ts-turn is-prev', type: 'button', 'data-focus': `cand-prev-${n}`, disabled: locked || at <= 0,
+      'aria-label': '上一稿', onclick: () => pickCandidate(floor, at - 1, `cand-prev-${n}`),
+    }),
+    total <= CANDIDATE_DOTS ? h('span', { class: 'ts-cand-dots', 'aria-hidden': 'true' },
+      metas.map((meta, i) => h('span', {
+        class: `ts-cand-dot${i === at ? ' is-on' : ''}`, 'data-hand': meta?.harness ?? floor.harness,
+      }))) : null,
+    h('span', { class: 'ts-cand-at', text: `${at + 1} / ${total}` }),
+    h('button', {
+      class: 'ts-mini ts-turn is-next', type: 'button', 'data-focus': `cand-next-${n}`, disabled: locked || at >= total - 1,
+      'aria-label': '下一稿', onclick: () => pickCandidate(floor, at + 1, `cand-next-${n}`),
+    }));
+  }
+
+  function floorConfirm(story, floor, ask) {
+    const n = floor.index;
+    const locked = state.busy || Boolean(story.pending);
+    const keep = h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'floor-ask-cancel', onclick: cancelAsk, text: '保留' });
+    if (ask.kind === 'rollback') {
+      const total = lastIndex(story);
+      const span = total - n > 1 ? `第 ${n + 1} 至 ${total} 楼` : `第 ${total} 楼`;
+      return h('div', { class: 'ts-confirm', role: 'group', 'aria-label': `确认回滚到第 ${n} 楼` },
+        h('p', { text: `回滚到第 ${n} 楼？${span}会被移除，各后端的专用会话都会解除绑定。想留下原来的走向，可以先在这一楼「分叉」。` }),
+        h('div', { class: 'ts-row ts-row-end' }, keep,
+          h('button', {
+            class: 'ts-danger', type: 'button', 'data-focus': 'floor-ask-confirm', disabled: locked,
+            onclick: () => rollbackTo(n), text: `回滚至第 ${n} 楼`,
+          })));
+    }
+    const meta = candidateMeta(floor, ask.to);
+    return h('div', { class: 'ts-confirm is-calm', role: 'group', 'aria-label': `确认换到第 ${ask.to + 1} 稿` },
+      h('p', { text: `换到第 ${ask.to + 1} 稿${meta?.harness ? `（${handName(meta.harness)}）` : ''}？切换后各后端的专用会话都会解除绑定，状态也会按这一稿重新计算。` }),
+      h('div', { class: 'ts-row ts-row-end' }, keep,
+        h('button', {
+          class: 'ts-ghost', type: 'button', 'data-focus': 'floor-ask-confirm', disabled: locked,
+          onclick: () => selectCandidate(n, ask.to, ask.back), text: `换到第 ${ask.to + 1} 稿`,
+        })));
+  }
+
+  function floorEditor(story, floor) {
+    const edit = state.edit;
+    const n = floor.index;
+    const inputId = `ts-fin-${uid}-${n}`;
+    const textId = `ts-ftx-${uid}-${n}`;
+    const save = h('button', {
+      class: 'ts-ghost', type: 'button', 'data-focus': `floor-save-${n}`, onclick: saveEdit,
+      text: state.busy ? '正在保存…' : '保存修改',
+    });
+    const sync = () => {
+      save.disabled = state.busy || Boolean(story.pending) || !edit.text.trim() || !editDirty(edit);
+    };
+    const onkeydown = (event) => {
+      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        saveEdit();
+      }
+    };
+    const lines = edit.text.split('\n').length + Math.ceil(edit.text.length / 36);
+    const hint = story.pending ? '等这一轮写完，才能保存修改。'
+      : hasBindings(story) ? '保存后，各后端的专用会话都会解除绑定，接着写之前要换一个新会话。'
+        : '保存后，下一楼会按修改后的内容接着写。';
+    const node = h('div', { class: 'ts-redact', role: 'group', 'aria-label': `修改第 ${n} 楼` },
+      h('label', { class: 'ts-label', for: inputId, text: `${story.player}的行动` }),
+      h('textarea', {
+        id: inputId, class: 'ts-field ts-redact-input', rows: '2', value: edit.input, 'data-focus': `floor-input-${n}`,
+        placeholder: '这一楼没有记录行动', disabled: state.busy,
+        oninput: (event) => { edit.input = event.target.value; sync(); }, onkeydown,
+      }),
+      h('label', { class: 'ts-label', for: textId, text: '正文' }),
+      h('textarea', {
+        id: textId, class: 'ts-field ts-redact-text', rows: String(Math.min(18, Math.max(6, lines))), value: edit.text,
+        'data-focus': `floor-text-${n}`, disabled: state.busy,
+        oninput: (event) => { edit.text = event.target.value; sync(); }, onkeydown,
+      }),
+      h('p', { class: 'ts-hint', text: hint }),
+      h('div', { class: 'ts-row ts-row-end' },
+        h('button', { class: 'ts-btn', type: 'button', 'data-focus': `floor-cancel-${n}`, disabled: state.busy, onclick: cancelEdit, text: '取消' }),
+        save));
+    sync();
+    return node;
   }
 
   function openingBlock(story) {
@@ -1190,37 +1876,114 @@ export function mount(container, api, context) {
 
   function pendingBlock(story) {
     const pending = story.pending;
+    const redraft = isRedraft(pending);
+    const name = handName(pending.harness);
+    const n = redraft ? lastIndex(story) : lastIndex(story) + 1;
     const stalled = Boolean(state.syncError) || !pending.turnId || Boolean(pending.stopping);
+    const subject = redraft ? `第 ${n} 楼的重抽` : '这一楼';
     const label = !pending.turnId
-      ? '这一楼没有收到发送回执。'
+      ? `${subject}没有收到发送回执。`
       : pending.stopping
-        ? '这一楼正在停止或等待确认。'
+        ? `${subject}正在停止或等待确认。`
         : state.syncError
-          ? '这一楼暂时读不到结果。'
-          : `${handName(pending.harness)} 正在执笔…`;
+          ? `${subject}暂时读不到结果。`
+          : redraft ? `正在用 ${name} 重抽第 ${n} 楼的新候选…` : `${name} 正在执笔…`;
+    const next = candidateTotal(story.floors.at(-1)) + 1;
     return h('article', {
-      class: `ts-floor is-pending${stalled ? ' is-stalled' : ''}`, 'data-hand': pending.harness,
-      'aria-label': `第 ${lastIndex(story) + 1} 楼，${handName(pending.harness)} 执笔中`,
+      class: `ts-floor is-pending${redraft ? ' is-redraft' : ''}${stalled ? ' is-stalled' : ''}`, 'data-hand': pending.harness,
+      'aria-label': redraft ? `第 ${n} 楼的新候选，${name} 重抽中` : `第 ${n} 楼，${name} 执笔中`,
     },
-    pending.input ? h('p', { class: 'ts-action' }, h('span', { class: 'ts-who', text: `${story.player}：` }), pending.input) : null,
+    !redraft && pending.input ? h('p', { class: 'ts-action' }, h('span', { class: 'ts-who', text: `${story.player}：` }), pending.input) : null,
     h('p', { class: 'ts-penning', text: label }),
+    redraft ? h('p', { class: 'ts-hint ts-keep', text: `原来的第 ${n} 楼保留在上方，不会被覆盖。新稿写好后会作为第 ${next} 稿并列保存。` }) : null,
     h('p', { class: 'ts-colophon' },
-      h('span', { class: 'ts-floor-no', text: `第 ${lastIndex(story) + 1} 楼` }),
-      h('span', { class: 'ts-hand-tag', text: handName(pending.harness) })));
+      h('span', { class: 'ts-floor-no', text: redraft ? `第 ${n} 楼，第 ${next} 稿` : `第 ${n} 楼` }),
+      h('span', { class: 'ts-hand-tag', text: name })));
   }
 
-  function ledger(stat) {
-    const rows = flattenState(stat);
-    if (!rows.length) return null;
+  // MVU state as a tree: consecutive leaves share one aligned list, objects open an indented group.
+  function stateTree(value, budget) {
+    const out = [];
+    let leaves = [];
+    const flush = () => {
+      if (leaves.length) out.push(h('dl', { class: 'ts-leaves' }, leaves));
+      leaves = [];
+    };
+    for (const key of shownKeys(value)) {
+      if (budget.left <= 0) break;
+      const shape = stateShape(value[key]);
+      const lock = key.startsWith('_') ? h('span', { class: 'ts-tag', text: '只读' }) : null;
+      const note = shape.note ? h('span', { class: 'ts-note', text: shape.note }) : null;
+      if (shape.kids) {
+        flush();
+        out.push(h('div', { class: 'ts-branch' },
+          h('p', { class: 'ts-branch-key' }, h('span', { text: key }), lock, note),
+          h('div', { class: 'ts-branch-body' }, stateTree(shape.kids, budget))));
+      } else {
+        budget.left -= 1;
+        leaves.push(h('dt', {}, key, lock), h('dd', {}, shape.text, note));
+      }
+    }
+    flush();
+    return out;
+  }
+
+  function stateEditor(story) {
+    const edit = state.stateEdit;
+    const statusId = `ts-state-status-${uid}`;
+    const status = h('span', { class: 'ts-size', id: statusId });
+    const save = h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'state-save', onclick: saveState, text: '保存状态' });
+    const sync = () => {
+      const checked = checkStateText(edit.text);
+      status.textContent = checked.error ?? `格式正确，${kib(checked.bytes)} / 128 KiB`;
+      status.classList.toggle('is-over', Boolean(checked.error));
+      save.disabled = state.busy || Boolean(story.pending) || Boolean(checked.error) || edit.text === edit.base;
+    };
+    const node = h('div', { class: 'ts-json-edit', role: 'group', 'aria-label': '编辑状态' },
+      h('p', { class: 'ts-hint', text: '直接修改下面的 JSON。以 $ 开头的是隐藏的元数据，以 _ 开头的是只读变量，通常不需要改动。' }),
+      h('textarea', {
+        class: 'ts-field ts-json', rows: '14', spellcheck: 'false', autocomplete: 'off', value: edit.text,
+        'aria-label': '状态 JSON', 'aria-describedby': statusId, 'data-focus': 'state-text', disabled: state.busy,
+        oninput: (event) => { edit.text = event.target.value; sync(); },
+        onkeydown: (event) => {
+          if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
+            saveState();
+          }
+        },
+      }),
+      h('div', { class: 'ts-row' },
+        status,
+        h('div', { class: 'ts-row-tools' },
+          h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'state-cancel', disabled: state.busy, onclick: cancelStateEdit, text: '取消' }),
+          save)));
+    sync();
+    return node;
+  }
+
+  function ledger(story) {
+    const stat = isPlainObject(story.state) ? story.state : {};
+    const editing = state.stateEdit?.id === story.id;
+    const rows = countRows(stat);
+    if (!rows && !editing) return null;
+    const budget = { left: TREE_ROWS };
+    const tree = editing ? null : stateTree(stat, budget);
+    const hidden = editing ? 0 : rows - (TREE_ROWS - budget.left);
+    const canEdit = isStage3(story) && !story.pending && !editing;
     return h('details', {
-      class: 'ts-ledger', open: state.ledgerOpen,
+      class: 'ts-ledger', open: state.ledgerOpen || editing,
       ontoggle: (event) => { state.ledgerOpen = event.currentTarget.open; },
     },
-    h('summary', { text: `当前状态（${rows.length} 项）` }),
-    h('dl', {}, rows.map(([key, value, note]) => [
-      h('dt', { text: key }),
-      h('dd', {}, value, note ? h('span', { class: 'ts-note', text: note }) : null),
-    ])));
+    h('summary', { text: `当前状态（${rows} 项）` }),
+    canEdit ? h('div', { class: 'ts-ledger-tools' },
+      h('button', {
+        class: 'ts-mini', type: 'button', 'data-focus': 'state-edit', disabled: state.busy || Boolean(state.edit),
+        onclick: openStateEdit, text: '编辑状态',
+      })) : null,
+    editing ? stateEditor(story) : h('div', { class: 'ts-tree' }, tree),
+    hidden > 0 ? h('p', {
+      class: 'ts-hint', text: `另有 ${hidden} 项没有展开。${isStage3(story) ? '可以在「编辑状态」里查看全部。' : ''}`,
+    }) : null);
   }
 
   function readerView(story) {
@@ -1236,10 +1999,12 @@ export function mount(container, api, context) {
     else if (!story.floors.length) {
       items.push(h('p', { class: 'ts-empty', text: `写下${story.player}的第一个行动，再选一位执笔者，故事就从第 1 楼开始。` }));
     }
-    items.push(ledger(story.state));
+    items.push(ledger(story));
     return h('div', { class: 'ts-manuscript ts-measure' }, items);
   }
 
+  // The manuscript is rebuilt only when this changes. Floor tools and inline editors
+  // depend on busy; a stage-two story only needs it for the greeting switcher.
   function bodySignature() {
     if (state.loading) return 'loading';
     if (state.view === 'import' || !state.story) {
@@ -1247,9 +2012,13 @@ export function mount(container, api, context) {
         Boolean(state.story), state.importPersona, state.libRev]);
     }
     const s = state.story;
+    const ask = state.floorAsk;
     return JSON.stringify([s.id, s.revision, lastIndex(s), s.floors.length, s.pending?.key, s.pending?.turnId,
-      Boolean(s.pending?.stopping), Boolean(state.syncError), greetingAt(s), greetingTotal(s),
-      s.floors.length ? false : state.busy]);
+      s.pending?.mode ?? null, Boolean(s.pending?.stopping), Boolean(state.syncError), greetingAt(s), greetingTotal(s),
+      isStage3(s) || !s.floors.length ? state.busy : false, hasBindings(s),
+      state.edit ? [state.edit.id, state.edit.index] : null,
+      ask ? [ask.id, ask.kind, ask.index, ask.to ?? null] : null,
+      state.stateEdit?.id ?? null]);
   }
 
   // Returns true when the manuscript was rebuilt.
@@ -1280,7 +2049,7 @@ export function mount(container, api, context) {
   function handPicker(story, hand, locked) {
     const name = `ts-hand-${uid}`;
     return h('fieldset', { class: 'ts-hands', disabled: locked || state.busy },
-      h('legend', { text: locked ? '这一楼的执笔者' : '下一楼由谁执笔' }),
+      h('legend', { text: !locked ? '下一楼由谁执笔' : isRedraft(story.pending) ? '这次重抽的执笔者' : '这一楼的执笔者' }),
       h('div', { class: 'ts-hand-row' }, HANDS.map((x) => {
         const off = !usable(x.id);
         const status = off ? '不可用' : story.bindings?.[x.id] ? '已绑定' : '待绑定';
@@ -1367,13 +2136,13 @@ export function mount(container, api, context) {
             onclick: () => { state.confirmUndo = false; focusNext = 'undo'; render(); }, text: '保留',
           }),
           h('button', { class: 'ts-danger', type: 'button', 'data-focus': 'undo-confirm', disabled: state.busy, onclick: undo, text: `撤回第 ${total} 楼` })))
-      : h('div', { class: 'ts-row' },
-        h('div', { class: 'ts-aux' },
-          h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'preview', disabled: state.busy, onclick: preview, text: '预览上下文' }),
-          total ? h('button', {
-            class: 'ts-btn', type: 'button', 'data-focus': 'undo', disabled: state.busy,
-            onclick: () => { state.confirmUndo = true; focusNext = 'undo-cancel'; render(); }, text: '撤回上一楼',
-          }) : null),
+      : h('div', { class: 'ts-row ts-actions' },
+        h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'preview', disabled: state.busy, onclick: preview, text: '预览上下文' }),
+        total ? h('button', {
+          class: 'ts-btn', type: 'button', 'data-focus': 'undo', disabled: state.busy,
+          onclick: () => { state.confirmUndo = true; focusNext = 'undo-cancel'; render(); }, text: '撤回上一楼',
+        }) : null,
+        redraftButton(story, hand),
         sendBtn);
     return h('div', { class: 'ts-write' },
       h('p', { class: 'ts-thread' },
@@ -1382,45 +2151,68 @@ export function mount(container, api, context) {
       draftBox, noticeLine(), actions);
   }
 
+  // Redraws the last floor with the selected, bound writer; the result joins it as another draft.
+  function redraftButton(story, hand) {
+    const last = story.floors.at(-1);
+    if (!isStage3(story) || !last) return null;
+    const same = last.harness === hand;
+    return h('button', {
+      class: 'ts-btn', type: 'button', 'data-focus': 'redraft', disabled: state.busy, onclick: regenerate,
+      title: `让 ${handName(hand)} 重写第 ${last.index} 楼，新稿和原稿并列保留`,
+      text: same ? '重抽最后一楼' : `换 ${handName(hand)} 重抽`,
+    });
+  }
+
   function pendingPanel(story) {
     const pending = story.pending;
     const name = handName(pending.harness);
+    const redraft = isRedraft(pending);
+    const n = lastIndex(story);
+    // A redraw never touches the floor it redraws; every way out of it says so.
+    const round = redraft ? '重抽' : '本轮';
+    const safe = redraft ? `放弃重抽不会影响原来的第 ${n} 楼。` : '';
+    const discardBtn = h('button', {
+      class: 'ts-danger', type: 'button', 'data-focus': 'discard', disabled: state.busy, onclick: discard, text: `放弃${round}`,
+    });
     if (!pending.turnId) {
       return h('div', { class: 'ts-stalled' },
-        h('p', { class: 'ts-hint', text: `没有收到 ${name} 的发送回执。请先打开写作会话确认是否已发出；放弃本轮后，要为 ${name} 重新绑定一个新会话。` }),
+        h('p', { class: 'ts-hint', text: `没有收到 ${name} 的发送回执。请先打开写作会话确认是否已发出；放弃${round}后，要为 ${name} 重新绑定一个新会话。${safe}` }),
         noticeLine(),
-        h('div', { class: 'ts-row ts-row-end' },
-          threadButton(pending.thread),
-          h('button', { class: 'ts-danger', type: 'button', 'data-focus': 'discard', disabled: state.busy, onclick: discard, text: '放弃本轮' })));
+        h('div', { class: 'ts-row ts-row-end' }, threadButton(pending.thread), discardBtn));
     }
     if (pending.stopping) {
       return h('div', { class: 'ts-stalled' },
-        h('p', { class: 'ts-hint', text: `${name} 这一轮的停止结果尚未确认。可以重试停止，或直接放弃本轮并更换新会话。` }),
+        h('p', { class: 'ts-hint', text: `${name} 这次${redraft ? '重抽' : '执笔'}的停止结果尚未确认。可以重试停止，或直接放弃${round}并更换新会话。${safe}` }),
         noticeLine(),
         h('div', { class: 'ts-row ts-row-end' },
           threadButton(pending.thread),
           h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'stop', disabled: state.busy, onclick: stop, text: state.busy ? '正在停止…' : '重试停止' }),
-          h('button', { class: 'ts-danger', type: 'button', 'data-focus': 'discard', disabled: state.busy, onclick: discard, text: '放弃本轮' })));
+          discardBtn));
     }
     if (state.syncError) {
       return h('div', { class: 'ts-stalled' },
         h('p', { class: 'ts-notice is-error', text: state.syncError }),
-        h('p', { class: 'ts-hint', text: `如果 ${name} 的会话还在写，可以稍后重新读取。放弃本轮后，要为 ${name} 重新绑定一个新会话。` }),
+        h('p', { class: 'ts-hint', text: `如果 ${name} 的会话还在写，可以稍后重新读取。放弃${round}后，要为 ${name} 重新绑定一个新会话。${safe}` }),
         noticeLine(),
         h('div', { class: 'ts-row ts-row-end' },
           threadButton(pending.thread),
           h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'retry', disabled: state.busy, onclick: retrySync, text: '重新读取' }),
-          h('button', { class: 'ts-danger', type: 'button', 'data-focus': 'discard', disabled: state.busy, onclick: discard, text: '放弃本轮' })));
+          discardBtn));
     }
     return h('div', { class: 'ts-waiting' },
       h('p', {
         class: 'ts-hint',
-        text: `${name} 正在写第 ${lastIndex(story) + 1} 楼。写完后会自动出现在上方。`,
+        text: redraft
+          ? `${name} 正在重抽第 ${n} 楼，写好后会作为新候选出现在上方。${safe}`
+          : `${name} 正在写第 ${n + 1} 楼。写完后会自动出现在上方。`,
       }),
       noticeLine(),
       h('div', { class: 'ts-row ts-row-end' },
         threadButton(pending.thread),
-        h('button', { class: 'ts-danger', type: 'button', 'data-focus': 'stop', disabled: state.busy, onclick: stop, text: state.busy ? '正在停止…' : '停止并放弃本轮' })));
+        h('button', {
+          class: 'ts-danger', type: 'button', 'data-focus': 'stop', disabled: state.busy, onclick: stop,
+          text: state.busy ? '正在停止…' : `停止并放弃${round}`,
+        })));
   }
 
   function renderDock() {
@@ -1645,18 +2437,111 @@ export function mount(container, api, context) {
       count > 1 && !story.floors.length ? h('p', { class: 'ts-hint', text: '尚未开篇时，可以在开场白下方切换版本。' }) : null);
   }
 
+  function memoryPart(story) {
+    const draft = syncMemory(story);
+    const numberId = `ts-full-${uid}`;
+    const status = h('span', { class: 'ts-size is-over' });
+    const save = h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'memory-save', onclick: saveMemory, text: '保存记忆设置' });
+    const number = h('input', {
+      id: numberId, class: 'ts-field ts-number', type: 'number', min: String(FULL_FLOORS_MIN), max: String(FULL_FLOORS_MAX),
+      step: '1', inputmode: 'numeric', value: draft.floors, 'data-focus': 'memory-floors',
+      oninput: (event) => { draft.floors = event.target.value; sync(); },
+      onkeydown: (event) => { if (event.key === 'Enter') saveMemory(); },
+    });
+    const sync = () => {
+      const bad = draft.enabled && !validFullFloors(draft.floors);
+      number.disabled = state.busy || !draft.enabled;
+      status.textContent = bad ? `填 ${FULL_FLOORS_MIN} 到 ${FULL_FLOORS_MAX} 之间的整数` : '';
+      save.disabled = state.busy || bad || !memoryChanged(draft);
+    };
+    const summarized = list(story.floors).filter((f) => typeof f.memorySummary === 'string' && f.memorySummary.trim()).length;
+    const node = part('长期记忆',
+      toggleRow({
+        focus: 'memory-enabled', checked: draft.enabled, title: '启用记忆摘要',
+        meta: '较早的楼层改用剧情摘要写进上下文，只有最近几楼保留全文，长故事也不容易超出篇幅。',
+        onchange: (on) => { draft.enabled = on; sync(); },
+      }),
+      h('div', { class: 'ts-memory-row' },
+        h('label', { class: 'ts-label', for: numberId, text: '保留全文的最近楼数' }),
+        number,
+        status),
+      summarized ? h('p', { class: 'ts-hint', text: `已有 ${summarized} 楼写好了摘要，可以在正文里展开查看。` }) : null,
+      h('div', { class: 'ts-row ts-row-end' }, save));
+    sync();
+    return node;
+  }
+
+  function archivePart(story) {
+    const run = syncRun(story);
+    const nameId = `ts-run-${uid}`;
+    const fileId = `ts-chat-file-${uid}`;
+    const siblings = state.stories.filter((x) => x.cardId === (story.cardId || story.id)).length;
+    const save = h('button', {
+      class: 'ts-ghost', type: 'button', 'data-focus': 'run-save', onclick: saveRunName, text: '保存名称',
+      disabled: state.busy || !run.text.trim() || run.text.trim() === run.base,
+    });
+    return part('周目与存档',
+      h('label', { class: 'ts-label', for: nameId, text: '这个周目的名称' }),
+      h('div', { class: 'ts-inline' },
+        h('input', {
+          id: nameId, class: 'ts-field', value: run.text, maxlength: String(MAX_NAME_CHARS), autocomplete: 'off',
+          'data-focus': 'run-name',
+          oninput: (event) => {
+            run.text = event.target.value;
+            save.disabled = state.busy || !run.text.trim() || run.text.trim() === run.base;
+          },
+          onkeydown: (event) => { if (event.key === 'Enter') saveRunName(); },
+        }),
+        save),
+      h('p', {
+        class: 'ts-hint',
+        text: `${siblings > 1 ? `《${story.name}》共有 ${siblings} 个周目，点标题可以切换。` : ''}想从某一楼另开分支，点正文里那一楼落款旁的「分叉」。`,
+      }),
+      h('div', { class: 'ts-archive' },
+        h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'run-new', onclick: newBlankRun, text: '新建空白周目' }),
+        h('span', { class: 'ts-pick' },
+          h('input', {
+            type: 'file', id: fileId, class: 'ts-file', accept: '.jsonl,application/jsonl,application/x-ndjson',
+            'data-focus': 'chat-import',
+            onchange: (event) => {
+              const file = event.target.files?.[0];
+              event.target.value = '';
+              importChat(file);
+            },
+          }),
+          h('label', { class: 'ts-ghost', for: fileId, text: '导入 ST 记录 (.jsonl)' })),
+        h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'story-export', onclick: exportStory, text: '导出存档' })),
+      h('p', { class: 'ts-hint', text: 'SillyTavern 的聊天记录（1.4 MiB 以内）会导入成这张卡的一个新周目。导出的存档是一个 JSON 文件。' }),
+      h('div', { class: 'ts-farewell' },
+        isConfirming('story', story.id)
+          ? h('div', { class: 'ts-confirm', role: 'group', 'aria-label': '确认删除存档' },
+            h('p', { text: `删除《${story.name}》的「${runName(story)}」（${lastIndex(story)} 楼）？删除后无法恢复，这张卡的其他周目不受影响。` }),
+            h('div', { class: 'ts-row ts-row-end' },
+              h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'delete-cancel', onclick: () => cancelDelete('story', story.id), text: '保留' }),
+              h('button', { class: 'ts-danger', type: 'button', 'data-focus': 'delete-confirm', onclick: deleteStory, text: '删除存档' })))
+          : h('button', {
+            class: 'ts-btn is-danger', type: 'button', 'data-focus': `story-delete-${story.id}`,
+            onclick: () => askDelete('story', story.id), text: '删除本存档',
+          })));
+  }
+
   function storyPanel(story) {
     const locked = Boolean(story.pending);
+    const stage3 = isStage3(story);
+    const lockedText = isRedraft(story.pending)
+      ? `${handName(story.pending?.harness)} 正在重抽第 ${lastIndex(story)} 楼。等重抽结束，才能调整设定。`
+      : `${handName(story.pending?.harness)} 正在执笔。等这一轮写完，才能调整设定。`;
     return h('div', { class: 'ts-panel' },
       h('p', {
         class: locked ? 'ts-notice' : 'ts-hint',
-        text: locked
-          ? `${handName(story.pending.harness)} 正在执笔。等这一轮写完，才能调整设定。`
-          : '选项改动会立即保存，从下一楼起生效。',
+        text: locked ? lockedText : '选项改动会立即保存，从下一楼起生效。',
       }),
       h('fieldset', { class: 'ts-fields', disabled: locked || state.busy },
         h('legend', { class: 'ts-sr', text: `《${story.name}》的设定` }),
-        presetPart(story), lorePart(story), playerPart(story), notePart(story), cardPart(story)));
+        presetPart(story), lorePart(story), playerPart(story), notePart(story),
+        stage3 ? memoryPart(story) : null,
+        cardPart(story),
+        stage3 ? archivePart(story) : null));
   }
 
   function importBar(kind, label, hint) {
@@ -1996,7 +2881,8 @@ export function mount(container, api, context) {
         findFocus(state.preview ? 'sheet-close' : 'desk-close')?.focus({ preventScroll: true });
       }
     }
-    context?.setTitle?.(state.story?.pending ? '酒馆书房（执笔中）' : null);
+    const pending = state.story?.pending;
+    context?.setTitle?.(!pending ? null : isRedraft(pending) ? '酒馆书房（重抽中）' : '酒馆书房（执笔中）');
   }
 
   // ---------- lifecycle

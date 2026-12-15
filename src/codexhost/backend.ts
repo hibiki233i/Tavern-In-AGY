@@ -4,13 +4,16 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
 import { parseLorebookJson } from '../core/lorebook-engine.js';
+import { extractMemorySummary, stripMemorySummaryTags } from '../core/memory-engine.js';
+import { parseSillyTavernChatJsonl } from '../core/st-chat-importer.js';
 import { applyMvuUpdates } from '../core/mvu-engine.js';
 import { parsePresetJson } from '../core/preset-parser.js';
 import { parseRegexImportJson } from '../core/regex-parser.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
 import { composePrompt, macroContext, renderDisplayText, renderOpening, resolveInitState,
   VIEW_LIMIT, viewError } from './composer.js';
-import { byId, checkSize, harnesses, readLibrary, readStories, resources, storeCard, storyDefaults, writeJson,
+import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrary, readStories,
+  resources, storeCard, storyDefaults, writeJson,
   type Floor, type Harness, type Library, type Pending, type Persona, type Story } from './store.js';
 
 export const SETUP = '酒馆专用会话，请仅回复「就绪」，不要调用工具。';
@@ -67,12 +70,59 @@ export function cli(executable = process.env.CODEXHOST_CLI_PATH || (existsSync(m
   });
 }
 
-type Selection = {id:string; revision:number; harness:string; thread:string; input:string};
-type Configuration = Pick<Story, 'id' | 'revision'> & Partial<Pick<Story,
+type Revision = Pick<Story, 'id' | 'revision'>;
+type Dispatch = Revision & { harness: string; thread: string; input?: string };
+type Selection = Dispatch & { input: string };
+type Configuration = Revision & Partial<Pick<Story,
+  'memoryEnabled' | 'recentFullFloors' | 'playthroughName' | 'preferredHarness' |
   'presetId' | 'lorebookIds' | 'embeddedLorebookEnabled' | 'personaId' | 'player' |
   'authorsNote' | 'authorsNoteEnabled' | 'greetingIndex'>>;
 type Import = { json: string; name?: string };
 type Ref = { id: string };
+
+const IPC_LIMIT = 2 * 1024 * 1024;
+const TRANSFER_LIMIT = 1.5 * 1024 * 1024;
+const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+
+function checkedResponse<T>(value: T): T {
+  if (jsonBytes(value) >= IPC_LIMIT) throw Error('响应过大，超过 2 MiB 通信限制，请精简内容。');
+  return value;
+}
+
+function inRange(value: number, min: number, max: number, label: string) {
+  if (!Number.isInteger(value) || value < min || value > max) throw Error(label + '无效。');
+  return value;
+}
+
+function playthroughName(value: string) {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (!name || [...name].length > 64) throw Error('周目名不能为空或超过 64 字。');
+  return name;
+}
+
+function editedText(value: string, kib: number, label: string) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (!text || Buffer.byteLength(text) > kib * 1024) throw Error(`${label}不能为空或超过 ${kib} KiB。`);
+  return text;
+}
+
+function checkedState(state: Story['initState']) {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) throw Error('状态必须是普通对象。');
+  function validate(value: unknown) {
+    if (typeof value === 'function') throw Error('状态必须是 JSON 数据。');
+    if (!value || typeof value !== 'object') return;
+    const proto = Object.getPrototypeOf(value);
+    if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) throw Error('状态必须是普通对象。');
+    for (const [key, child] of Object.entries(value)) {
+      if (['__proto__', 'constructor', 'prototype'].includes(key)) throw Error('状态含有不安全的键。');
+      validate(child);
+    }
+  }
+  validate(state);
+  const json = JSON.stringify(state);
+  if (Buffer.byteLength(json) > 128 * 1024) throw Error('状态超过 128 KiB。');
+  return JSON.parse(json) as Story['initState'];
+}
 
 function flag(value: boolean) {
   if (typeof value !== 'boolean') throw Error('开关值无效。');
@@ -122,7 +172,15 @@ function localThreadId(raw: string): string {
 function check(reply:Reply, harness:Harness, thread:string) {
   if (reply.harnessId !== harness || reply.threadId !== thread) throw Error('线程或后端不匹配。');
 }
-function parseFloor(story:Story, pending:Pending, text:string): Floor {
+function narrative(raw: string) {
+  const { summary, strippedText, matchedTag } = extractMemorySummary(raw);
+  const text = (matchedTag !== 'memory_summary' && /<memory_summary\b/i.test(raw)
+    ? stripMemorySummaryTags(raw) : strippedText).trim();
+  if (!text) throw Error('正文为空，未写入。');
+  return { text, memorySummary: summary || undefined };
+}
+
+function parseFloor(baseState: Story['initState'], pending: Pending, text: string): Floor {
   const invalid = () => Error('状态更新格式有误，未写入。可在原线程检查结果或放弃本轮。');
   const blocks = [...text.matchAll(/<update>([\s\S]*?)<\/update>/gi)];
   if ((text.match(/<\/?update(?:variable)?\b/gi)?.length ?? 0) !== blocks.length*2 || blocks.length>1) throw invalid();
@@ -135,11 +193,11 @@ function parseFloor(story:Story, pending:Pending, text:string): Floor {
       (op.op !== 'remove' && !Object.hasOwn(op,'value')))) throw invalid();
     count=ops.length;
   }
-  const update = applyMvuUpdates(story.floors.at(-1)?.state ?? story.initState,text);
+  const update = applyMvuUpdates(baseState, text);
   if (update.appliedCount!==count || update.rejectedPaths.length) throw invalid();
-  if (!update.cleanedText.trim()) throw Error('正文为空，未写入。');
   if (Buffer.byteLength(JSON.stringify(update.statData))+Buffer.byteLength(text)>256*1024) throw Error('结果过大，未写入。');
-  return {...pending,text:update.cleanedText.trim(),state:update.statData,
+  const { mode, stopping, ...turn } = pending;
+  return {...turn,...narrative(update.cleanedText),state:update.statData,
     ...(pending.startedAt !== undefined ? {durationMs:Math.max(0, Date.now() - pending.startedAt)} : {})};
 }
 
@@ -186,8 +244,9 @@ export class Studio {
     this.stories = next;
     return story;
   }
-  list() {
-    return this.stories.map(s => ({ id: s.id, name: s.card.name, count: s.floors.length, presetId: s.presetId }));
+  list(stories = this.stories) {
+    return stories.map(s => ({ id: s.id, cardId: s.cardId, name: s.card.name, playthroughName: s.playthroughName,
+      count: s.floors.length, presetId: s.presetId, preferredHarness: s.preferredHarness }));
   }
   presetList() { return { presets: this.data.presets.map(presetSummary) }; }
   lorebookList() { return { lorebooks: this.data.lorebooks.map(lorebookSummary) }; }
@@ -358,8 +417,9 @@ export class Studio {
     const persona = this.data.personas.find(p => p.id === personaId);
     const name = persona?.name || [...(player?.trim() ?? '')].slice(0, 64).join('') ||
       byId(this.data.personas, this.data.activePersonaId, '默认人设').name;
+    const id = randomUUID();
     return this.save(this.prepare({
-      ...storyDefaults(), id: randomUUID(), revision: 0, card, player: name,
+      ...storyDefaults(), id, cardId: id, revision: 0, card, player: name,
       personaId: persona?.id ?? null, floors: [], bindings: {},
     }));
   }
@@ -367,6 +427,12 @@ export class Studio {
   configure(p: Configuration) {
     const s = this.idle(p);
     const next = { ...s, revision: s.revision + 1 };
+    if (p.memoryEnabled !== undefined) next.memoryEnabled = flag(p.memoryEnabled);
+    if (p.recentFullFloors !== undefined)
+      next.recentFullFloors = inRange(p.recentFullFloors, 1, 50, '保留全文楼层数（1–50）');
+    if (p.playthroughName !== undefined) next.playthroughName = playthroughName(p.playthroughName);
+    if (p.preferredHarness !== undefined)
+      next.preferredHarness = p.preferredHarness === null ? null : target(p.preferredHarness);
     if (p.presetId !== undefined) next.presetId = p.presetId;
     if (p.lorebookIds !== undefined) {
       if (!Array.isArray(p.lorebookIds)) throw Error('世界书列表无效。');
@@ -390,6 +456,12 @@ export class Studio {
           p.greetingIndex > (s.card.alternateGreetings?.length ?? 0)) throw Error('开场白序号无效。');
       next.greetingIndex = p.greetingIndex;
     }
+    if (!s.floors.length && next.greetingIndex === s.greetingIndex && next.player === s.player &&
+        next.embeddedLorebookEnabled === s.embeddedLorebookEnabled &&
+        JSON.stringify(next.lorebookIds) === JSON.stringify(s.lorebookIds)) {
+      this.checkInitialView(next, this.data);
+      return this.save(next);
+    }
     return this.save(this.prepare(next));
   }
   get(p:{id:string}) {
@@ -397,10 +469,83 @@ export class Studio {
     if (!s) throw Error('存档不存在。');
     return s;
   }
-  private idle(p:Pick<Story, 'id' | 'revision'>) {
+  private idle(p: Revision) {
     const s=this.get(p);
     if (s.pending || s.revision!==p.revision) throw Error('存档正在生成或已更新，请刷新。');
     return s;
+  }
+  private newPlaythrough(s: Story, count: number, name?: string, greetingIndex = s.greetingIndex) {
+    const used = new Set(this.stories.filter(x => x.cardId === s.cardId).map(x => x.playthroughName));
+    let label = count ? '第 ' + count + ' 楼分支' : '周目 1';
+    for (let n = 2; used.has(label); n++) label = '周目 ' + n;
+    const copy = structuredClone({ ...s, floors: s.floors.slice(0, count), bindings: {}, pending: undefined });
+    return this.prepare({ ...copy, id: randomUUID(), revision: 0, greetingIndex,
+      playthroughName: name === undefined ? label : playthroughName(name) });
+  }
+  private addPlaythrough<T extends object>(story: Story, details: T) {
+    const response = checkedResponse({ ...details, story: this.view(story), stories: this.list([story, ...this.stories]) });
+    this.save(story);
+    return response;
+  }
+  branch(p: Revision & { fromFloor?: number; playthroughName?: string }) {
+    const s = this.idle(p);
+    const count = p.fromFloor === undefined ? 0 : inRange(p.fromFloor, 0, s.floors.length, '分支楼层');
+    return this.addPlaythrough(this.newPlaythrough(s, count, p.playthroughName), {});
+  }
+  deleteStory(p: Ref) {
+    const s = this.get(p);
+    if (s.pending) throw Error('请先停止或放弃当前生成，再删除周目。');
+    const next = this.stories.filter(x => x !== s);
+    const response = checkedResponse({ deletedId: s.id, stories: this.list(next) });
+    writeJson(this.file, next);
+    this.stories = next;
+    return response;
+  }
+  importChat(p: Revision & { jsonl: string; playthroughName?: string }) {
+    const s = this.idle(p);
+    if (typeof p.jsonl !== 'string' || Buffer.byteLength(p.jsonl) > TRANSFER_LIMIT)
+      throw Error('请提供不超过 1.5 MiB 的 JSONL 聊天记录。');
+    let chat;
+    try {
+      chat = parseSillyTavernChatJsonl(p.jsonl, {
+        greetings: [s.card.firstMessage, ...(s.card.alternateGreetings ?? [])],
+        fallbackUserName: s.player, maxBytes: TRANSFER_LIMIT,
+      });
+    } catch {
+      throw Error('无法解析聊天记录，请检查 SillyTavern JSONL 文件是否含有效消息。');
+    }
+    if (!chat.turns.length) throw Error('去除开场白后没有可导入的楼层。');
+    const story = this.newPlaythrough(s, 0, p.playthroughName, chat.greetingIndex);
+    let state = story.initState;
+    let bytes = jsonBytes(story);
+    for (const turn of chat.turns) {
+      state = turn.statData ?? state;
+      const floor: Floor = {
+        key: randomUUID(), harness: s.preferredHarness ?? 'claude-code', thread: '',
+        input: turn.userMessage ?? '', text: turn.narrative, state, memorySummary: turn.memorySummary,
+        turnId: turn.turnId, startedAt: Date.parse(turn.createdAt),
+      };
+      // Account for repeated MVU snapshots before building a potentially huge archive.
+      bytes += jsonBytes(floor) + (story.floors.length ? 1 : 0);
+      if (bytes > IPC_LIMIT) throw Error('导入楼层或整本存档超过 2 MiB。');
+      story.floors.push(floor);
+    }
+    return this.addPlaythrough(story, { importedFloors: story.floors.length,
+      skippedLines: chat.skippedInvalidLines + chat.skippedSystemCount });
+  }
+  exportStory(p: Ref) {
+    const s = this.get(p);
+    const { persona } = resources(s, this.data);
+    const json = JSON.stringify({
+      version: 1, exportedAt: new Date().toISOString(), cardName: s.card.name,
+      playthroughName: s.playthroughName, player: s.player, opening: renderOpening(s, persona),
+      state: s.floors.at(-1)?.state ?? s.initState,
+      floors: s.floors.map(f => ({ ...f, candidates: candidatesOf(f), activeCandidate: f.activeCandidate ?? 0 })),
+    });
+    const bytes = Buffer.byteLength(json);
+    if (bytes > TRANSFER_LIMIT) throw Error('导出存档超过 1.5 MiB，请缩短剧情后再导出。');
+    const filename = (s.card.name + '-' + s.playthroughName).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_') + '.json';
+    return checkedResponse({ filename, json, bytes });
   }
   preview(p:Selection) { return this.previewDetail(p).prompt; }
   previewDetail(p:Selection) { return composePrompt(this.idle(p), p.input, this.data); }
@@ -417,25 +562,33 @@ export class Studio {
       throw Error('存档已变更或此线程已绑定其他存档。');
     return this.save({...s,bindings:{...s.bindings,[h]:{thread,cursor:reply.turn.turnId}}});
   }
-  async start(p:Selection) {
+  start(p: Selection) { return this.dispatch(p, 'append'); }
+  regenerate(p: Dispatch) { return this.dispatch(p, 'regenerate'); }
+  private async dispatch(p: Dispatch, mode: 'append' | 'regenerate') {
     const run = rpcRunner(this.run);
     const s=this.idle(p), h=target(p.harness), binding=s.bindings[h];
+    const retry = mode === 'regenerate';
+    if (retry && !s.floors.length) throw Error('暂无可重抽的楼层。');
     if (!binding || binding.thread!==localThreadId(p.thread)) throw Error('请先绑定专用会话。');
-    const {prompt,matchedLore}=composePrompt(s,p.input,this.data);
+    const input = retry ? s.floors.at(-1)!.input : p.input ?? '';
+    const historyFloors = retry ? s.floors.slice(0, -1) : s.floors;
+    const { prompt, matchedLore } = composePrompt(s, input, this.data, {
+      historyFloors, baseState: historyFloors.at(-1)?.state ?? s.initState,
+    });
     const current=await run(['thread','read',binding.thread]);
     check(current,h,binding.thread);
     if (this.get(p)!==s || current.status!=='completed' || current.turn?.turnId!==binding.cursor)
       throw Error('存档或线程已变更，请刷新或更换专用会话。');
-    const pending:Pending={key:randomUUID(),harness:h,thread:binding.thread,input:p.input,
+    const pending:Pending={key:randomUUID(),harness:h,thread:binding.thread,input,mode,
       startedAt:Date.now(),matchedLoreCount:matchedLore.length};
     // Persist before dispatch. If the CLI times out, never replay an ambiguous send.
-    this.save({...s,pending});
+    this.save({...s,pending,preferredHarness:retry ? h : s.preferredHarness});
     const ack=await run(['thread','send',binding.thread,'--message-file','-','--watch','false'],prompt);
     check(ack,h,binding.thread);
     const reserved = this.get(p);
     if (reserved.pending!==pending || !ack.turnId || ack.turnId===binding.cursor || ack.status!=='running')
       throw Error('发送状态不明，请检查写作线程。');
-    return this.save({...reserved,pending:{...pending,turnId:ack.turnId}});
+    return this.save({...reserved,preferredHarness:h,pending:{...pending,turnId:ack.turnId}});
   }
   private async readPending(req: Pending, run: Runner) {
     const reply=await run(['thread','read',req.thread]);
@@ -460,8 +613,16 @@ export class Studio {
     if (reply.status==='running') return current;
     if (reply.status!=='completed' || reply.turn?.status!=='completed' ||
         reply.result?.availability!=='available' || !reply.result.text?.trim()) throw Error('未取得成功的最终正文，未写入。');
-    const floor=parseFloor(current,req,reply.result.text);
-    return this.save({...current,pending:undefined,revision:current.revision+1,floors:[...current.floors,floor],
+    const floors = current.floors.slice();
+    const previous = req.mode === 'regenerate' ? floors.pop() : undefined;
+    const floor = parseFloor(floors.at(-1)?.state ?? current.initState, req, reply.result.text);
+    if (previous) {
+      const candidates = [...candidatesOf(previous), ...candidatesOf(floor)];
+      floors.push(activateCandidate(previous, candidates, candidates.length - 1));
+    } else {
+      floors.push(floor);
+    }
+    return this.save({...current,pending:undefined,revision:current.revision+1,floors,
       bindings:{...current.bindings,[req.harness]:{thread:req.thread,cursor:req.turnId}}});
   }
   async stop(p:{id:string;key?:string}) {
@@ -499,7 +660,50 @@ export class Studio {
   undo(p:Selection) {
     const s=this.idle(p);
     if (!s.floors.length) throw Error('无可回滚的楼层。');
-    return this.save({...s,revision:s.revision+1,floors:s.floors.slice(0,-1),bindings:{}});
+    return this.rollback({ ...p, keepFloors: s.floors.length - 1 });
+  }
+  rollback(p: Revision & { keepFloors: number }) {
+    const s = this.idle(p);
+    const count = inRange(p.keepFloors, 0, s.floors.length - 1, '回滚楼层');
+    return this.save({ ...s, revision: s.revision + 1, floors: s.floors.slice(0, count), bindings: {} });
+  }
+  private replaceFloor(s: Story, index: number, floor: Floor, bindings: Story['bindings'] = {}) {
+    const floors = s.floors.slice();
+    floors[index] = floor;
+    return this.save({ ...s, revision: s.revision + 1, floors, bindings });
+  }
+  editFloor(p: Revision & { floorIndex: number; input: string; text: string }) {
+    const s = this.idle(p);
+    const i = inRange(p.floorIndex, 1, s.floors.length, '楼层') - 1;
+    const floor = s.floors[i];
+    const input = editedText(p.input, 64, '行动');
+    const body = narrative(editedText(p.text, 200, '正文'));
+    const index = floor.activeCandidate ?? 0;
+    const candidates = candidatesOf(floor).slice();
+    candidates[index] = { ...candidates[index], ...body };
+    return this.replaceFloor(s, i, activateCandidate({ ...floor, input }, candidates, index));
+  }
+  selectCandidate(p: Revision & { floorIndex: number; candidateIndex: number }) {
+    const s = this.idle(p);
+    const i = inRange(p.floorIndex, 1, s.floors.length, '楼层') - 1;
+    const floor = s.floors[i];
+    const candidates = candidatesOf(floor);
+    const index = inRange(p.candidateIndex, 0, candidates.length - 1, '候选序号');
+    return this.replaceFloor(s, i, activateCandidate(floor, candidates, index));
+  }
+  patchState(p: Revision & { state: Story['initState'] }) {
+    const s = this.idle(p);
+    const state = checkedState(p.state);
+    const floor = s.floors.at(-1);
+    if (!floor) {
+      const next = { ...s, revision: s.revision + 1, initState: state };
+      this.checkInitialView(next, this.data);
+      return this.save(next);
+    }
+    const index = floor.activeCandidate ?? 0;
+    const candidates = candidatesOf(floor).slice();
+    candidates[index] = { ...candidates[index], state };
+    return this.replaceFloor(s, s.floors.length - 1, activateCandidate(floor, candidates, index), s.bindings);
   }
 }
 
@@ -514,20 +718,30 @@ function view(s: Story, data: Library) {
   const scripts = resolveRegexScripts(globalRegex, preset, s.card);
   const opening = renderOpening(s, persona);
   const floors = [];
-  let budget = 640 * 1024;
+  let budget = 640 * 1024 - 2;
   for (let i = s.floors.length - 1; i >= 0; i--) {
-    const { text, input, harness, matchedLoreCount, durationMs } = s.floors[i];
+    const floor = s.floors[i];
+    const { text, input, harness, matchedLoreCount, durationMs, memorySummary } = floor;
     const display = renderDisplayText(text, scripts, macroContext(s, persona, undefined, i + 1));
-    budget -= Buffer.byteLength(JSON.stringify({ text, ...display, input }));
-    if (budget < 0 && floors.length) break;
-    floors.unshift({ text, input, harness, index: i + 1, ...display,
+    const candidates = candidatesOf(floor).map((c, index) => ({ index, harness: c.harness,
+      ...(c.durationMs === undefined ? {} : { durationMs: c.durationMs }),
+      ...(c.matchedLoreCount === undefined ? {} : { matchedLoreCount: c.matchedLoreCount }),
+    }));
+    const item = { text, input, harness, index: i + 1, ...display,
+      candidateIndex: floor.activeCandidate ?? 0, candidateCount: candidates.length, candidates,
+      ...(memorySummary === undefined ? {} : { memorySummary }),
       ...(matchedLoreCount === undefined ? {} : { matchedLoreCount }),
-      ...(durationMs === undefined ? {} : { durationMs }) });
+      ...(durationMs === undefined ? {} : { durationMs }) };
+    budget -= jsonBytes(item) + (floors.length ? 1 : 0);
+    if (budget < 0 && floors.length) break;
+    floors.unshift(item);
   }
   const { card } = s;
   const embedded = card.embeddedLorebook;
   return {
     id: s.id, name: card.name, opening, player: s.player, revision: s.revision,
+    cardId: s.cardId, playthroughName: s.playthroughName, preferredHarness: s.preferredHarness,
+    memoryEnabled: s.memoryEnabled, recentFullFloors: s.recentFullFloors,
     bindings: s.bindings, pending: s.pending ?? null, floors, state: s.floors.at(-1)?.state ?? s.initState,
     totalFloors: s.floors.length, personaId: s.personaId, personaDescription: persona,
     greetingIndex: s.greetingIndex, greetingCount: 1 + (card.alternateGreetings?.length ?? 0),
@@ -548,7 +762,8 @@ export function activate(ctx: Context) {
   function register<T, R>(method: string, fn: (p: T) => R, project?: (value: R) => unknown) {
     ctx.handle(method, p => {
       const value = fn.call(studio, p as T);
-      return project ? project(value) : value;
+      const result = project ? project(value) : value;
+      return result instanceof Promise ? result.then(checkedResponse) : checkedResponse(result);
     });
   }
   register('library', studio.library);
@@ -572,11 +787,19 @@ export function activate(ctx: Context) {
   register('regex.delete', studio.deleteRegex, () => studio.regexList());
   register('create', studio.create, s => studio.view(s));
   register('story.configure', studio.configure, s => studio.view(s));
-  for (const action of ['get','bind','start','sync','stop','discard','undo'] as const) {
+  register('story.branch', studio.branch);
+  register('story.delete', studio.deleteStory);
+  register('story.rollback', studio.rollback, s => studio.view(s));
+  register('floor.edit', studio.editFloor, s => studio.view(s));
+  register('floor.selectCandidate', studio.selectCandidate, s => studio.view(s));
+  register('state.patch', studio.patchState, s => studio.view(s));
+  register('story.importChat', studio.importChat);
+  register('story.export', studio.exportStory);
+  for (const action of ['get','bind','start','regenerate','sync','stop','discard','undo'] as const) {
     ctx.handle(action, async p=>{
       const params=p as Selection & {key:string};
       if (action==='stop' && !params.key) throw Error('缺少回合标识。');
-      return studio.view(await studio[action](params));
+      return checkedResponse(studio.view(await studio[action](params)));
     });
   }
 }
