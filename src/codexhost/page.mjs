@@ -1028,15 +1028,16 @@ const richOn = (story) => story?.richDisplayEnabled === true;
 const richSegments = (value) => (Array.isArray(value) && value.length ? value : null);
 
 // v0.9, opt-in and off by default: a restricted bridge for widget plates whose story turned on both
-// switches. Three hops, each dropping anything outside four actions: the card asks its shell, the
+// switches. The shell and reader each enforce the action list: the card asks its shell, the
 // shell relays with the reader's token (which the card never sees), and the reader acts only after
 // its own checks. Nothing on this path can send, generate or touch a lorebook.
+const HELPER_RUNTIME = /* HOST_HELPER_RUNTIME */ '';
 const SANDBOX_BRIDGE = 'ts-sandbox-bridge'; // shell -> reader: one whitelisted action, with the token
 const SANDBOX_READY = 'ts-sandbox-ready'; // shell -> reader: the shell is up and wants the latest snapshot
 const BRIDGE_SYNC = 'ts:bridge-sync'; // reader -> shell: the read-only snapshot, with the token
 const BRIDGE_ACT = 'ts:bridge-act'; // card -> shell: an action request
 const CARD_SYNC = 'tavern:statSync'; // shell -> card: the snapshot, never the token
-const BRIDGE_ACTIONS = new Set(['setInput', 'selectGreeting', 'updateStat', 'setVar']);
+const BRIDGE_ACTIONS = new Set(['setInput', 'selectGreeting', 'updateStat', 'setVar', 'review']);
 const BRIDGE_INPUT_CHARS = 4000;
 const BRIDGE_VALUE_CHARS = 64 * 1024; // one action's JSON, checked in the shell and again in the reader
 const BRIDGE_PATCH_OPS = 200;
@@ -1152,19 +1153,20 @@ function sandboxRelay(token, bridge = false) {
 // The shell's half of the bridge, inside the relay's closure (t is the token, f the card frame).
 // Down: a snapshot from the reader (source must be the parent, token must match) goes to the card
 // without the token, and again once the card has loaded so the first one is never lost to a race.
-// Up: only four actions from the card's own window, and only within a few seconds of the reader
-// touching this panel (user activation reaches the shell from its child frame, never from the page).
+// Direct writes require activation in this panel. Review requests only populate a reader-owned
+// proposal. The assistant cannot click the confirmation button outside its opaque frame.
 // Each payload is rebuilt from known fields; tavern:send, generate, slash commands and lorebook
 // writes match nothing here and are dropped. The legacy names are the ones older card scripts post.
 function sandboxBridgeRelay() {
   const j = JSON.stringify;
-  return 'var snap=null,acts={setInput:1,selectGreeting:1,updateStat:1,setVar:1},'
+  return `var snap=null,acts=Object.fromEntries(${j([...BRIDGE_ACTIONS])}.map(k=>[k,1])),`
     + 'legacy={"tavern:setInput":"setInput","tavern:selectGreeting":"selectGreeting","tavern:updateStat":"updateStat","tavern:setVar":"setVar"};'
     + 'function own(o,k){return Object.prototype.hasOwnProperty.call(o,k);}'
     + 'function touched(){var u=navigator.userActivation;return !u||u.isActive===true;}'
     + `function clean(v){try{var s=JSON.stringify(v);if(typeof s!=="string"||s.length>${BRIDGE_VALUE_CHARS})return;return JSON.parse(s);}catch(e){}}`
     + 'function text(v,n){return String(v==null?"":v).slice(0,n);}'
     + 'function pack(a,d){var v;'
+    + 'if(a==="review")return clean({kind:d.kind,value:d.value,request:d.request,revision:d.revision});'
     + `if(a==="setInput")return{text:text(d.text,${BRIDGE_INPUT_CHARS * 2})};`
     + 'if(a==="selectGreeting"){v=Number(d.index);return v>=0&&v<1000&&Math.floor(v)===v?{index:v}:null;}'
     + `if(a==="setVar"){v=text(d.key,256);return v?{key:v,value:text(d.value,${BRIDGE_VALUE_CHARS})}:null;}`
@@ -1174,10 +1176,13 @@ function sandboxBridgeRelay() {
     + 'return null;}'
     + `function down(){if(snap&&f&&f.contentWindow)f.contentWindow.postMessage({type:${j(CARD_SYNC)},payload:snap},"*");}`
     + 'addEventListener("message",function(e){var d=e.data,a,p;if(!d||typeof d!=="object")return;'
-    + `if(e.source===parent){if(d.type===${j(BRIDGE_SYNC)}&&d.token===t&&d.payload&&typeof d.payload==="object"){snap=d.payload;down();}return;}`
+    + 'if(e.source===parent){if(d.token!==t||!f)return;'
+    + 'if(d.type==="ts:compose")f.contentWindow.postMessage({type:d.type,payload:d.payload},"*");'
+    + 'if(d.type==="ts:review-result")f.contentWindow.postMessage({type:d.type,request:d.request,error:d.error},"*");'
+    + `if(d.type===${j(BRIDGE_SYNC)}&&d.payload&&typeof d.payload==="object"){snap=d.payload;down();}return;}`
     + 'if(!f||e.source!==f.contentWindow)return;'
     + `if(d.type===${j(BRIDGE_ACT)}){a=d.action;d=d.payload;}else a=typeof d.type==="string"&&own(legacy,d.type)?legacy[d.type]:"";`
-    + 'if(typeof a!=="string"||!own(acts,a)||!d||typeof d!=="object"||!touched())return;'
+    + 'if(typeof a!=="string"||!own(acts,a)||!d||typeof d!=="object"||(a!=="review"&&!touched()))return;'
     + `p=pack(a,d);if(p)parent.postMessage({type:${j(SANDBOX_BRIDGE)},token:t,action:a,payload:p},"*");});`
     + 'if(f)f.addEventListener("load",down);'
     + `parent.postMessage({type:${j(SANDBOX_READY)},token:t},"*");`;
@@ -1189,7 +1194,7 @@ function sandboxBridgeRelay() {
 // Nothing here is a boundary — the card shares this realm — the shell and the reader are.
 function sandboxBridgeShim(snapshot) {
   const j = JSON.stringify;
-  return '(function(){'
+  return '(function(parent){'
     + `var R=${j(BRIDGE_BLOCKED)},S=null,last="",hooks=[],api;`
     + 'function obj(v){return v&&typeof v==="object"&&!Array.isArray(v)?v:{};}'
     + 'function num(v,d){v=Number(v);return isFinite(v)?Math.floor(v):d;}'
@@ -1198,7 +1203,7 @@ function sandboxBridgeShim(snapshot) {
     + 'charName:String(p.charName||""),userName:String(p.userName||""),greetingIndex:num(p.greetingIndex,0),'
     + 'greetingCount:num(p.greetingCount,1),floorIndex:num(p.floorIndex,0)};}'
     + 'function adopt(p){var n=norm(p),s=JSON.stringify(n);if(s===last)return false;last=s;S=n;return true;}'
-    + `adopt(${scriptJson(snapshot)});`
+    + `adopt(${scriptJson({ ...snapshot, messages: [] })});`
     + `function post(a,p){try{parent.postMessage({type:${j(BRIDGE_ACT)},action:a,payload:p},"*");return{ok:true,requested:true};}`
     + 'catch(e){return{ok:false,reason:String(e&&e.message||e)};}}'
     + 'function refuse(what){try{console.warn("[TavernBridge] "+what+"："+R);}catch(e){}return{ok:false,blocked:true,reason:R};}'
@@ -1233,18 +1238,34 @@ function sandboxBridgeShim(snapshot) {
     + 'if(typeof window.triggerSlash!=="function")window.triggerSlash=slash;'
     + 'addEventListener("message",function(e){if(e.source!==parent)return;var d=e.data;'
     + `if(!d||typeof d!=="object"||d.type!==${j(CARD_SYNC)}||!d.payload||typeof d.payload!=="object")return;if(adopt(d.payload))emit();});`
-    + '})();';
+    + '})(window.parent);';
 }
 
 // One helper script, in its own element so a syntax error costs only itself, and inside try/catch
 // plus an async wrapper so a thrown error or a rejected top-level await never stops the card.
 // "</script" and "<!--" are the only sequences that can end or derail a script element; inside
 // strings, templates, regexes and comments the escaped forms mean the same characters.
-function helperScriptTag(script, nonceAttr) {
+function helperScriptTag(script, nonceAttr, index) {
   const code = String(script?.content ?? '').replace(/<\/(script)/gi, '<\\/$1').replace(/<!--/g, '<\\!--');
   const label = scriptJson(str(script?.name) || str(script?.id) || '助手脚本');
-  return `<script${nonceAttr}>(function(){var n=${label};function r(e){try{console.error("[助手脚本] "+n,e);}catch(_){}}`
-    + `try{var p=(async function(){\n${code}\n}).call(window);if(p&&typeof p.catch==="function")p.catch(r);}catch(e){r(e);}})();</script>`;
+  // A lexical scope keeps each script's identity across awaits and later callbacks.
+  const scope = HELPER_RUNTIME ? `const {TavernHelper,getScriptId,getScriptName,getScriptInfo,replaceScriptInfo,getButtonEvent,
+    eventOnButton,getScriptButtons,replaceScriptButtons,appendInexistentScriptButtons,updateScriptButtonsWith,getIframeName,
+    getVariables,getAllVariables,getVariable,replaceVariables,insertVariables,insertOrAssignVariables,updateVariablesWith,deleteVariable}
+    =window.__tsScope(${index});` : '';
+  return `<script${nonceAttr}>(function(){var n=${label};function r(e){console.error("[助手脚本] "+n,e);
+    var o=document.getElementById("ts-log");if(o)o.textContent=n+" · "+String(e).slice(0,300);}
+    ${scope}
+    (async function(){\n${code}\n}).call(window).catch(r);})();</script>`;
+}
+
+function helperRuntimeTag(bridge) {
+  if (!HELPER_RUNTIME) return '';
+  const meta = list(bridge.scripts).map(({ content, ...item }) => item);
+  const source = HELPER_RUNTIME.replace(/<\/(script)/gi, '<\\/$1').replace(/<!--/g, '<\\!--');
+  // JSON.parse also makes "__proto__" an ordinary data key.
+  const args = scriptJson(JSON.stringify([bridge.snapshot, bridge.resources ?? {}, meta]));
+  return `<script>${source}\nwindow.__tsStart(...JSON.parse(${args}));</script>`;
 }
 
 // Builds the shell's srcdoc for one segment; the card document rides inside it as an escaped srcdoc.
@@ -1252,7 +1273,7 @@ function helperScriptTag(script, nonceAttr) {
 // <!doctype>/<html>/<head> into the prologue, and a fragment lands in <body>.
 // Both frames share one policy (a srcdoc frame also inherits its parent's). 'html' segments get a
 // nonce-only script-src, which blocks the card's own scripts, inline handlers and javascript: URLs.
-// `bridge` ({ snapshot, scripts }) is only ever passed for a widget plate: there script-src is
+// Widgets and the resident assistant receive a bridge. Their script-src is
 // 'unsafe-inline' and must stay so (CSP ignores 'unsafe-inline' once any nonce is listed), so the
 // shim and helper scripts share the probe's nonce slot — a nonce on a static plate, none on a widget.
 function buildSandboxDoc(rawHtml, { token, allowCardScripts, ink, bridge = null }) {
@@ -1263,10 +1284,12 @@ function buildSandboxDoc(rawHtml, { token, allowCardScripts, ink, bridge = null 
   const nonceAttr = nonce ? ` nonce="${nonce}"` : '';
   const helpers = bridge
     ? `<script${nonceAttr}>${sandboxBridgeShim(bridge.snapshot)}</script>`
-      + list(bridge.scripts).map((script) => helperScriptTag(script, nonceAttr)).join('')
+      + helperRuntimeTag(bridge)
+      + list(bridge.scripts).map((script, i) => helperScriptTag(script, nonceAttr, i)).join('')
     : '';
   const card = sandboxHead(policy, tone, sandboxBase(tone))
     + `<script${nonceAttr}>${sandboxProbe()}</script>`
+    + (bridge?.resident ? '</head><body><div id="ts-buttons"></div><output id="ts-log"></output>' : '')
     + helpers
     + markup;
   return sandboxHead(policy, tone, sandboxShellStyle(tone)) + '</head><body>'
@@ -1433,7 +1456,7 @@ export function mount(container, api, context) {
   let cardBookSeq = 0;
   const sandboxFrames = new Map(); // token -> iframe in the current manuscript
   const sandboxHeights = new Map(); // plate key -> last reported height, so rebuilds keep their layout
-  // v0.9 bridge. Only widget plates of a story with both switches on are listed here.
+  // v0.9 bridge. Only widgets and the resident assistant with both switches on are listed here.
   const bridgeFrames = new Map(); // token -> { storyId, floorIndex }
   const snapshots = new WeakMap(); // view -> { base, key }: the read-only snapshot every bridged plate shares
   const helperKeys = new WeakMap(); // view -> signature of its activeHelperScripts
@@ -1460,7 +1483,14 @@ export function mount(container, api, context) {
   const live = h('div', { class: 'ts-sr', 'aria-live': 'polite' });
   sheet.hidden = true;
   deskLayer.hidden = true;
-  root.append(header, scroller, dock, sheet, deskLayer, live);
+  const helperPanel = h('details', { class: 'ts-helper-panel', hidden: true });
+  const helperTitle = h('summary', {});
+  const helperActions = h('div', {});
+  const helperReview = h('div', {});
+  const helperStage = h('div', {});
+  helperPanel.append(helperTitle, helperActions, helperReview, helperStage);
+  let resident = null, proposal = null;
+  root.append(header, scroller, helperPanel, dock, sheet, deskLayer, live);
   container.replaceChildren(root);
   let reading = { ...READING_DEFAULT };
   try { reading = readingOf(JSON.parse(win.localStorage?.getItem(READING_KEY) ?? 'null')); } catch { /* storage may be blocked */ }
@@ -2198,11 +2228,179 @@ export function mount(container, api, context) {
 
   // ---------- v0.9: the restricted bridge, on the reader's side
 
+  // The assistant lives outside the replaceable manuscript. A late chunk can never
+  // attach to a different story, script set or grant.
+  function stopAssistant() {
+    proposal?.finish('助手已关闭。');
+    if (resident) {
+      sandboxFrames.delete(resident.token);
+      bridgeFrames.delete(resident.token);
+    }
+    resident = null;
+    helperStage.replaceChildren();
+    helperActions.replaceChildren();
+    helperPanel.hidden = true;
+  }
+
+  function assistantKey(story) {
+    return JSON.stringify([story.id, story.helperKey, story.cardId, story.presetId, story.personaId,
+      story.player, story.name, story.lorebookIds, story.embeddedLorebook?.enabled]);
+  }
+
+  function syncAssistant() {
+    const story = state.story;
+    if (proposal && !proposal.saving && (proposal.revision !== story?.revision ||
+        !sandboxFrames.has(proposal.token))) proposal.finish('周目已更新。');
+    if (!story || state.loading || state.view !== 'reader' || !bridgeOn(story) ||
+        !story.helperKey || !story.helperScriptSummary?.enabledCount) {
+      if (resident) stopAssistant();
+      return;
+    }
+    if (resident?.key !== assistantKey(story)) {
+      helperPanel.open = false;
+      startAssistant(false);
+    } else if (!resident.frame && resident.revision !== story.revision) startAssistant(resident.expanded);
+  }
+
+  function startAssistant(expanded) {
+    stopAssistant();
+    const story = state.story;
+    const slot = resident = { token: randomToken(), key: assistantKey(story), expanded, revision: story.revision };
+    helperPanel.hidden = false;
+    helperTitle.textContent = '酒馆助手 · 正在加载…';
+    helperActions.append(
+      h('button', { type: 'button', class: 'ts-mini', text: expanded ? '撤销资源授权并重载' : '允许读取当前资源并重载',
+        onclick: () => startAssistant(!expanded) }),
+      h('button', { type: 'button', class: 'ts-mini', text: '重新加载', onclick: () => startAssistant(expanded) }),
+      h('button', { type: 'button', class: 'ts-mini', text: '用助手预览当前输入', onclick: () => {
+        if (!slot.frame || proposal || resident !== slot || held(state.story) || state.busy) return;
+        if (!draftBox.isConnected) return bridgeRefused('请先在书房启用输入框，再预览草稿。');
+        slot.input = draftBox.value;
+        slot.frame.contentWindow?.postMessage({ type: 'ts:compose', token: slot.token, payload: slot.input }, '*');
+      } }),
+      h('p', { class: 'ts-hint', text: '预览会把输入框内容交给脚本，不会发送。仅本次打开的周目。授权后，启用的脚本可读取当前预设、角色、人设、正则和世界书。重载会清空脚本临时数据。' }));
+    void loadAssistant(slot, story).catch(error => {
+      if (resident === slot) helperTitle.textContent = '酒馆助手 · 加载失败 · ' + errorText(error);
+    });
+  }
+
+  async function loadAssistant(slot, story) {
+    let bytes, digest, offset = 0;
+    do {
+      const part = await invoke('helper.chunk', { id: story.id, revision: story.revision, key: story.helperKey,
+        expanded: slot.expanded, offset, ...(digest ? { digest } : {}) });
+      if (disposed || resident !== slot || !bridgeOn(state.story) || assistantKey(state.story) !== slot.key) return;
+      if (part?.offset !== offset || !Number.isSafeInteger(part.total) || part.total < 1 || part.total > 16 * 1024 * 1024 ||
+          !part.digest || (bytes && (part.total !== bytes.length || part.digest !== digest))) throw Error('助手资源过大或分片不一致。');
+      digest = part.digest;
+      bytes ??= new Uint8Array(part.total);
+      const chunk = atob(part.data);
+      if (!chunk.length || chunk.length > 192 * 1024 || offset + chunk.length > bytes.length) throw Error('助手分片损坏。');
+      for (let i = 0; i < chunk.length; i++) bytes[offset++] = chunk.charCodeAt(i);
+    } while (offset < bytes.length);
+    const { scripts, ...resources } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    if (scripts.length !== story.helperScriptSummary.enabledCount) throw Error('助手清单已更新。');
+    const { token } = slot, floorIndex = lastIndex(state.story);
+    const snapshot = { ...bridgeBase(state.story).base, floorIndex };
+    const frame = h('iframe', { class: 'ts-sandbox-frame', title: '酒馆助手脚本', sandbox: 'allow-scripts',
+      referrerpolicy: 'no-referrer', srcdoc: buildSandboxDoc('', { token, allowCardScripts: true, ink: root.dataset.ink,
+        bridge: { snapshot, scripts, resources, resident: true } }) });
+    slot.sent = bridgeBase(state.story).key;
+    slot.frame = frame;
+    sandboxFrames.set(token, frame);
+    bridgeFrames.set(token, { storyId: story.id, floorIndex, resident: true });
+    helperStage.replaceChildren(frame);
+    helperTitle.textContent = '酒馆助手 · 已载入 ' + scripts.length + ' 条脚本' + (slot.expanded ? ' · 已授权' : '');
+  }
+
+  // A review is a proposal, never a call-through. The reader owns the exact method,
+  // the affected floor, the revision and both confirmation buttons.
+  function reviewRequest({ token, payload }, frame, story) {
+    const { kind, value, request, revision } = payload;
+    const reply = error => frame.contentWindow?.postMessage({ type: 'ts:review-result', token, request, error }, '*');
+    if (!Number.isSafeInteger(request) || resident?.token !== token) return reply('请从常驻助手面板提交修改。');
+    if (proposal || held(story) || state.busy || bridgeBusy || revision !== story.revision) return reply('周目忙碌或已更新。');
+    if (byteLength(JSON.stringify(payload)) > BRIDGE_VALUE_CHARS) return reply('修改超过 64 KiB。');
+    let title, method, extra, preview;
+    if (kind === 'input' && typeof value === 'string' && value.trim() && value.length <= BRIDGE_INPUT_CHARS &&
+        resident.input !== undefined && resident.input === draftBox.value) {
+      title = '替换输入框内容（不会发送）';
+      preview = value;
+      delete resident.input;
+    } else if (kind === 'message' && typeof value === 'string' && value.trim() && story.floors.length) {
+      const floor = story.floors.at(-1);
+      title = '替换最后一楼正文';
+      method = 'floor.edit';
+      extra = { floorIndex: floor.index, input: floor.input ?? '', text: value };
+      preview = value;
+    } else if (kind === 'chat' && isPlainObject(value)) {
+      const entries = Object.entries(value).filter(([key]) => !guardedKey(key));
+      if (entries.some(([key]) => varKeyProblem(key) || key !== key.trim())) return reply('变量名无效。');
+      const variables = Object.fromEntries(entries.map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]));
+      title = '替换聊天变量（未列出的普通变量将被删除）';
+      method = 'helper.vars';
+      extra = { variables };
+      preview = JSON.stringify(variables, null, 2);
+    } else if (kind === 'state' && isPlainObject(value)) {
+      const ops = statDiff(objOf(story.state), value, [], []);
+      if (ops.length > BRIDGE_PATCH_OPS || state.stateEdit) return reply('请先结束编辑或减少修改项。');
+      const result = applyStatPatch(story.state, ops);
+      if (result.error) return reply(result.error);
+      if (!ops.length) return reply();
+      title = '合并最新状态';
+      method = 'state.patch';
+      extra = { state: result.state };
+      preview = JSON.stringify(ops, null, 2);
+    } else return reply('不支持此修改。');
+    const originalInput = draftBox.value;
+    const item = proposal = { revision, token, saving: false, finish(error) {
+      if (proposal !== item) return;
+      win.clearTimeout(item.timer);
+      proposal = null;
+      helperReview.replaceChildren();
+      helperTitle.textContent = item.previous;
+      reply(error);
+    }, previous: helperTitle.textContent };
+    item.timer = win.setTimeout(() => item.finish('修改已过期。'), 110000);
+    helperTitle.textContent = '酒馆助手 · 待确认 · ' + title;
+    helperReview.replaceChildren(h('strong', { text: title }), h('pre', { text: preview }),
+      h('button', { type: 'button', class: 'ts-mini', text: '拒绝修改', onclick: () => {
+        if (!item.saving) item.finish('已拒绝修改。');
+      } }),
+      h('button', { type: 'button', class: 'ts-mini', text: kind === 'input' ? '采用建议' : '确认写入', onclick: async () => {
+        if (proposal !== item || item.saving) return;
+        const now = state.story;
+        if (!bridgeOn(now) || now.id !== story.id || now.revision !== revision || held(now) ||
+            state.busy || bridgeBusy || state.stateEdit || resident?.token !== token) return item.finish('周目已更新或正在编辑。');
+        if (kind === 'input') {
+          if (originalInput !== draftBox.value || state.autoSend) return item.finish('输入已改变。');
+          bridgeInput(now, { text: preview });
+          return item.finish();
+        }
+        item.saving = true;
+        win.clearTimeout(item.timer);
+        const saved = await bridgeWrite(now, method, extra, '已保存助手修改。');
+        item.finish(saved ? undefined : '修改未保存。');
+      } }));
+  }
+
   // The snapshot every bridged plate of a view shares; each plate adds its own floor index.
   function bridgeBase(story) {
     let hit = snapshots.get(story);
     if (!hit) {
+      const floors = list(story.floors);
+      const count = floors.reduce((n, floor) => n + (floor.input ? 2 : 1), 0);
+      let id = (story.helperMessageCount ?? count + 1) - count;
+      const messages = [{ message_id: 0, role: 'assistant', name: story.name, message: story.opening,
+        floor: 0, swipe: greetingAt(story) }];
+      for (const f of floors) {
+        if (f.input) messages.push({ message_id: id++, role: 'user', name: floorPlayer(story, f), message: f.input, floor: f.index });
+        messages.push({ message_id: id++, role: 'assistant', name: story.name,
+          message: f.displayText ?? f.text, floor: f.index, swipe: candidateAt(f) });
+      }
       const base = {
+        messages, storyId: story.id, cardId: story.cardId, personaId: story.personaId, revision: story.revision,
+        generating: Boolean(story.pending), generationMode: isRedraft(story.pending) ? 'swipe' : 'normal', version: READER_VERSION, presetName: story.helperPresetName ?? '',
         statData: isPlainObject(story.state) ? story.state : {},
         chatVariables: objOf(story.chatVariables),
         charName: str(story.name),
@@ -2246,6 +2444,10 @@ export function mount(container, api, context) {
       return;
     }
     const key = bridgeBase(story).key;
+    if (resident?.frame && key !== resident.sent) {
+      resident.sent = key;
+      postSnapshot(resident.frame, resident.token, story, { floorIndex: lastIndex(story) });
+    }
     if (rebuilt || key === bridgeSent) {
       bridgeSent = key;
       return;
@@ -2253,22 +2455,24 @@ export function mount(container, api, context) {
     bridgeSent = key;
     for (const [token, slot] of bridgeFrames) {
       const frame = sandboxFrames.get(token);
-      if (frame && slot.storyId === story.id) postSnapshot(frame, token, story, slot);
+      if (!slot.resident && frame && slot.storyId === story.id) postSnapshot(frame, token, story, slot);
     }
   }
 
-  // The shell already kept the action to four names and rebuilt its payload; the reader checks
+  // The shell already checked the action list and rebuilt its payload; the reader checks
   // again, against the story as it is now, and acts only through paths a reader could take by hand.
   function onBridgeMessage(data, frame) {
     const slot = bridgeFrames.get(data.token);
     const story = state.story;
     if (disposed || !slot || !story || slot.storyId !== story.id || state.view !== 'reader' || !bridgeOn(story)) return;
+    if (slot.resident) slot.floorIndex = lastIndex(story);
     if (data.type === SANDBOX_READY) {
       postSnapshot(frame, data.token, story, slot);
       return;
     }
     if (!BRIDGE_ACTIONS.has(data.action) || !isPlainObject(data.payload)) return;
-    if (data.action === 'setInput') bridgeInput(story, data.payload);
+    if (data.action === 'review') reviewRequest(data, frame, story);
+    else if (data.action === 'setInput') bridgeInput(story, data.payload);
     else if (data.action === 'selectGreeting') bridgeGreeting(story, data.payload);
     else if (data.action === 'updateStat') bridgeStat(story, data.payload);
     else bridgeVar(story, data.payload);
@@ -2393,8 +2597,10 @@ export function mount(container, api, context) {
       const view = viewIn(result);
       if (!view) return;
       const quiet = displayKey(view) === before;
-      if (applyView(view, seq) && quiet) quietRevision = { id: view.id, from: base, to: view.revision };
+      if (!applyView(view, seq)) return false;
+      if (quiet) quietRevision = { id: view.id, from: base, to: view.revision };
       bridgeNote(message);
+      return true;
     } catch (error) {
       if (disposed || state.story?.id !== story.id) return;
       bridgeNote(`卡片的改动没有保存：${errorText(error)}`, 'error');
@@ -5594,7 +5800,7 @@ export function mount(container, api, context) {
 
   // sandbox="allow-scripts" and nothing else: no same-origin, forms, popups, modals, downloads
   // or top navigation. The shell inside holds no card markup, so this frame never navigates.
-  // `bridge` ({ story, place }) bakes in the current snapshot and the story's helper scripts; the
+  // `bridge` bakes in the current snapshot and a fallback for older backends. The
   // opening is floor 0, like SillyTavern's first message.
   function sandboxFrame(token, html, widget, label, sizeKey, bridge = null) {
     const floorIndex = bridge ? (bridge.place === 'open' ? 0 : Math.max(0, intOf(bridge.place, 0))) : 0;
@@ -5605,7 +5811,7 @@ export function mount(container, api, context) {
         token, allowCardScripts: widget, ink: root.dataset.ink,
         bridge: bridge ? {
           snapshot: { ...bridgeBase(bridge.story).base, floorIndex },
-          scripts: activeHelpers(bridge.story),
+          scripts: bridge.story.helperKey ? [] : activeHelpers(bridge.story),
         } : null,
       }),
     });
@@ -6699,8 +6905,11 @@ export function mount(container, api, context) {
       return false;
     }
     bodyKey = key;
-    sandboxFrames.clear(); // the old frames are about to leave the document
-    bridgeFrames.clear();
+    for (const token of sandboxFrames.keys()) {
+      if (token === resident?.token) continue;
+      sandboxFrames.delete(token);
+      bridgeFrames.delete(token);
+    }
     ledgerSlot = null;
     let content;
     if (state.loading) content = h('p', { class: 'ts-loading ts-measure', text: '正在打开书房…' });
@@ -8110,9 +8319,9 @@ export function mount(container, api, context) {
         })),
       h('dl', { class: 'ts-bridge-terms' },
         h('dt', { text: '可以' }),
-        h('dd', { text: '读取状态与作用域变量；把建议行动填进输入框；更新状态与变量；在还没有楼层时切换开场白。' }),
+        h('dd', { text: '读取当前已载入的对话、状态与变量。助手脚本在独立面板运行，可申请修改最新正文。点击面板可填写输入框、更新状态与变量或切换开场白。' }),
         h('dt', { text: '不能' }),
-        h('dd', { text: '联网，读取书房的其他数据，替你发送或续写，改动以 _ 或 $ 开头的字段。每一次操作都要你先点按面板。' })),
+        h('dd', { text: '联网、读取其他周目、自动发送或续写。读取当前预设、人设、角色资料、正则和世界书需要另行授权。' })),
       scripts.length ? [
         h('p', { class: 'ts-sub', text: '角色卡内置助手脚本' }),
         h('div', { class: 'ts-entries' }, scripts.map((script) => toggleRow({
@@ -10388,12 +10597,13 @@ export function mount(container, api, context) {
     const previousTop = scroller.scrollTop;
     renderHeader();
     const rebuilt = renderBody();
+    syncAssistant();
     syncBridges(rebuilt);
     renderDock();
     renderSheet();
     renderDesk();
     const overlay = Boolean(state.preview) || state.desk.open;
-    for (const region of [header, scroller, dock]) region.inert = overlay;
+    for (const region of [header, scroller, helperPanel, dock]) region.inert = overlay;
     placeScroll(rebuilt, wasAtBottom, previousTop);
     if (keep) {
       const target = findFocus(keep);
@@ -10440,6 +10650,7 @@ export function mount(container, api, context) {
     sandboxFrames.clear();
     bridgeFrames.clear();
     context?.setTitle?.(null);
+    stopAssistant();
     root.remove();
   }
   for (const signal of [api.signal, context?.signal]) {

@@ -134,6 +134,9 @@ export function createContextEventSource() {
     makeLast: (event: string, listener: Listener) => add(event, listener, false, 'last'),
     off,
     removeListener: off,
+    clearEvent: (event: string) => { events.delete(event); },
+    clearListener: (fn: Listener) => { for (const name of events.keys()) off(name, fn); },
+    clearAll: () => events.clear(),
     emit,
     emitAndWait: emit,
   };

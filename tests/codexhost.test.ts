@@ -618,10 +618,10 @@ function ordered(text: string, parts: string[]) {
   }
 }
 
-it('exposes all 105 Host RPCs and initializes private JSON files', async () => {
+it('exposes all 107 Host RPCs and initializes private JSON files', async () => {
   const { dir } = fixture();
   const { names, call } = api(dir);
-  expect(names).toHaveLength(105);
+  expect(names).toHaveLength(107);
   expect(names.sort()).toEqual([
     'card.page', 'card.cover', 'card.favorite', 'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
     'catalog', 'previewDetail', 'story.configure', 'preset.import', 'preset.get', 'preset.togglePrompt',
@@ -638,7 +638,7 @@ it('exposes all 105 Host RPCs and initializes private JSON files', async () => {
     'analyzer.toggleEntry', 'analyzer.deleteEntry', 'analyzer.rollback', 'analyzer.runStart',
     'bg.sync', 'bg.stop', 'bg.discard',
     'externalApi.get', 'externalApi.save', 'externalApi.testModels',
-    'helper.list', 'helper.save', 'helper.toggle', 'helper.delete', 'story.toggleCardHelper',
+    'helper.chunk', 'helper.vars', 'helper.list', 'helper.save', 'helper.toggle', 'helper.delete', 'story.toggleCardHelper',
     'filter.preview', 'vars.set', 'vars.delete', 'vars.clear',
     'lorebook.create', 'lorebook.saveEntry', 'lorebook.deleteEntry', 'card.get', 'card.update',
     'card.lorebook.get', 'card.lorebook.saveEntry', 'card.lorebook.toggleEntry', 'card.lorebook.deleteEntry',
@@ -3904,4 +3904,54 @@ it.each(['thread', 'subagent'] as const)('runs %s background jobs on the model a
   else expect(sent[0]).toContain('tier=flash_lite');
   const cleared = studio.saveDefaults({ background: { antigravity: null }, backgroundTier: null });
   expect(cleared.defaults).toMatchObject({ background: {}, backgroundTier: 'flash' });
+});
+
+it('reassembles active helper scripts across UTF-8 boundaries and rejects mixed or stale chunks', async () => {
+  const { dir, cc } = fixture(), { call } = api(dir);
+  const scripts = ['雪', '🍀', '灯'].map(ch => ({ id: 'id', enabled: true, name: ch,
+    content: ch.repeat(26000), data: { hits: 3 }, button: { enabled: true, buttons: [{ name: '开始' }] } }));
+  const { preset } = await call('preset.import', { json: JSON.stringify({ name: 'test', main_prompt: 'only after grant',
+    extensions: { tavern_helper: { scripts }, private_key: 'never expose' } }) });
+  const story = await call('story.configure', { ...cc, presetId: preset.id, richDisplayEnabled: true, richBridgeEnabled: true });
+  const ref = { id: story.id, revision: story.revision, key: story.helperKey, offset: 0 };
+  const chunk = (extra = {}) => call('helper.chunk', { ...ref, ...extra });
+  const first = await chunk();
+  expect(first.total).toBeGreaterThan(192 * 1024);
+  expect(first.data.length).toBeLessThanOrEqual(256 * 1024);
+  await expect(chunk({ key: '' })).rejects.toThrow(/更新/);
+  await expect(chunk({ offset: -1 })).rejects.toThrow(/分片/);
+  await expect(chunk({ offset: 1, digest: 'other' })).rejects.toThrow(/分片/);
+  await expect(chunk({ offset: 1, expanded: true, digest: first.digest })).rejects.toThrow(/分片/);
+  for (const expanded of [true, false]) {
+    let part = await chunk({ expanded }), bytes = Buffer.from(part.data, 'base64');
+    while (bytes.length < part.total) {
+      part = await chunk({ expanded, offset: bytes.length, digest: part.digest });
+      bytes = Buffer.concat([bytes, Buffer.from(part.data, 'base64')]);
+    }
+    const result = JSON.parse(bytes.toString());
+    expect(result.scripts.map((item: any) => item.content)).toEqual(scripts.map(s => s.content));
+    expect(result.scripts.map((item: any) => item.id)).toEqual(['id', 'id#2', 'id#3']);
+    expect(result.scripts[0]).toMatchObject({ button: { buttons: [{ name: '开始', visible: true }] }, data: { hits: 3 } });
+    expect(Boolean(result.preset)).toBe(expanded);
+    expect(bytes.includes('only after grant')).toBe(expanded);
+    expect(bytes.includes('never expose')).toBe(false);
+    expect(result).not.toHaveProperty('bindings');
+  }
+  const off = await call('story.configure', { ...ref, richBridgeEnabled: false });
+  await expect(chunk()).rejects.toThrow(/关闭/);
+  await expect(chunk({ revision: off.revision })).rejects.toThrow(/关闭/);
+});
+
+it('validates and commits reviewed chat variables atomically, preserving protected fields', async () => {
+  const { dir, cc } = fixture(), { call } = api(dir);
+  const old = await call('vars.set', { ...cc, key: '_keep', value: 'original' });
+  await expect(call('helper.vars', { ...old, variables: {} })).rejects.toThrow();
+  const on = await call('story.configure', { ...old, richDisplayEnabled: true, richBridgeEnabled: true });
+  const replace = (variables: unknown) => call('helper.vars', { id: on.id, revision: on.revision, variables });
+  await expect(replace({ ok: '1', constructor: 'bad' })).rejects.toThrow();
+  await expect(replace({ ok: '1', tooLong: 'x'.repeat(17000) })).rejects.toThrow();
+  expect((await call('get', on)).chatVariables).toEqual({ _keep: 'original' });
+  await replace({ a: '1', _keep: 'forged', $meta: 'no' });
+  await expect(replace({})).rejects.toThrow(/刷新/);
+  expect((await api(dir).call('get', on)).chatVariables).toEqual({ _keep: 'original', a: '1' });
 });

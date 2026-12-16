@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync,
   readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -436,30 +436,52 @@ function helperSummary({ id, name, enabled, info, content }: TavernHelperScript)
   return { id: id!, name, enabled, info: info ?? '', bytes: Buffer.byteLength(content) };
 }
 
+// Only the reader may request this projection. No library, binding, provider or task objects.
+function helperPackage(s: Story, data: Library, preset: Preset | null, expanded: boolean) {
+  const { card } = s;
+  const scripts = withHelperScriptIds((['global', 'preset', 'card'] as const).flatMap(source => {
+    const items = source === 'global' ? data.helperScripts : source === 'preset'
+      ? preset?.tavernHelperScripts : card.tavernHelperScripts;
+    return (items ?? []).filter(item => item.enabled === true).map(({ id, name, content, info, button, data }) =>
+      ({ source, id, name, content, info, button, data }));
+  }));
+  if (!expanded) return { scripts };
+  const { books, persona, globalRegex } = resources(s, data);
+  const embedded = s.embeddedLorebookEnabled && card.embeddedLorebook;
+  const { description, personality, scenario, firstMessage, alternateGreetings, messageExample, tags } = card;
+  return { scripts, persona, character: { description, personality, scenario, firstMessage, alternateGreetings, messageExample, tags },
+    preset: preset && { name: preset.name, prompts: preset.prompts, settings: preset.samplingMeta,
+      variables: (preset.extensions?.tavern_helper as { variables?: unknown })?.variables },
+    regex: { global: globalRegex, preset: preset?.regexScripts ?? [], character: card.regexScripts ?? [] },
+    primary: embedded ? embedded.name : null,
+    books: [...(embedded ? [embedded] : []), ...books].map(({ name, entries }) => ({
+      name, entries: entries.map(({ nativeFields, ...entry }) => entry),
+    })) };
+}
+
+const helperDigest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
 function helperView(s: Story, data: Library, preset: Preset | null) {
   const global = data.helperScripts, presetScripts = preset?.tavernHelperScripts ?? [], card = s.card.tavernHelperScripts ?? [];
-  const active = [];
-  const send = s.richDisplayEnabled && s.richBridgeEnabled;
-  for (const [source, scripts] of [['global', global], ['preset', presetScripts], ['card', card]] as const) {
-    for (const { id, name, enabled, content } of scripts) {
-      if (enabled === true) active.push({ id, name, source, content });
-    }
-  }
+  const active = helperPackage(s, data, preset, false).scripts;
   const summary = {
     helperScriptSummary: { globalCount: global.length, presetCount: presetScripts.length, cardCount: card.length, enabledCount: active.length },
     cardHelperScripts: card.map(helperSummary),
   };
-  if (!send) return summary;
+  if (!s.richDisplayEnabled || !s.richBridgeEnabled) return summary;
   // Count escaped JSON after resolving ID collisions. Never send a partially cut script.
   const activeHelperScripts = [];
   let budget = 256 * 1024 - 2;
-  for (const item of withHelperScriptIds(active)) {
+  for (const { id, name, source, content } of active) {
+    const item = { id, name, source, content };
     const bytes = jsonBytes(item) + (activeHelperScripts.length ? 1 : 0);
     if (bytes > budget) continue;
     activeHelperScripts.push(item);
     budget -= bytes;
   }
-  return { ...summary, activeHelperScripts };
+  return { ...summary, activeHelperScripts, helperKey: helperDigest(active),
+    helperMessageCount: s.floors.reduce((n, f) => n + floorMessages(f), 1),
+    helperPresetName: preset?.name ?? '' };
 }
 
 export class Studio {
@@ -774,6 +796,20 @@ export class Studio {
   testExternalModels(p: ModelOverrides = {}) {
     return testExternalModels(this.data.externalApi, readApiKey(this.dir), p, this.proxy);
   }
+  helperChunk(p: Revision & { key: string; offset: number; expanded?: boolean; digest?: string }) {
+    const s = this.get(p);
+    if (!s.richDisplayEnabled || !s.richBridgeEnabled || s.revision !== p.revision) throw Error('助手已关闭或周目已更新，请刷新。');
+    const bundle = helperPackage(s, this.data, resources(s, this.data).preset, p.expanded === true);
+    if (helperDigest(bundle.scripts) !== p.key) throw Error('脚本已更新，请刷新。');
+    const bytes = Buffer.from(JSON.stringify(bundle));
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const { offset } = p;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= bytes.length || (offset && digest !== p.digest))
+      throw Error('助手分片无效或资源已更新，请刷新。');
+    const chunk = bytes.subarray(offset, offset + 192 * 1024);
+    return { digest, total: bytes.length, offset, data: chunk.toString('base64') };
+  }
+
   helperList() { return { helperScripts: this.data.helperScripts }; }
   saveHelper(raw: unknown) {
     const parsed = helperInput.safeParse(raw);
@@ -1193,6 +1229,24 @@ export class Studio {
   editVars(p: Revision & { key?: string; value?: string }, op: 'set' | 'delete' | 'clear') {
     const s = this.idle(p);
     const next = { ...s, revision: s.revision + 1, chatVariables: editors.variables(s, op, p.key, p.value) };
+    this.checkInitialView(next, this.data);
+    const result = checkedResponse(this.view(next));
+    this.save(next);
+    return result;
+  }
+  helperVars(p: Revision & { variables: Record<string, string> }) {
+    const s = this.idle(p);
+    if (!s.richDisplayEnabled || !s.richBridgeEnabled || !p.variables || typeof p.variables !== 'object' ||
+        Array.isArray(p.variables) || jsonBytes(p.variables) > 64 * 1024) throw Error('助手变量无效或超过 64 KiB。');
+    const next = { ...s, revision: s.revision + 1, chatVariables: {} as Story['chatVariables'] };
+    for (const [key, value] of Object.entries(s.chatVariables)) {
+      if (/^[_$]/.test(key)) next.chatVariables[key] = value;
+    }
+    for (const [key, value] of Object.entries(p.variables)) {
+      if (/^[_$]/.test(key)) continue;
+      if (key !== key.trim() || /[{}\n]|::/.test(key)) throw Error('变量名无效。');
+      next.chatVariables = editors.variables(next, 'set', key, value);
+    }
     this.checkInitialView(next, this.data);
     const result = checkedResponse(this.view(next));
     this.save(next);
@@ -2392,6 +2446,8 @@ export function activate(ctx: Context) {
   register('externalApi.get', studio.getExternalApi);
   register('externalApi.save', studio.saveExternalApi);
   register('externalApi.testModels', studio.testExternalModels);
+  register('helper.chunk', studio.helperChunk);
+  registerStory('helper.vars', studio.helperVars);
   register('helper.list', studio.helperList);
   register('helper.save', studio.saveHelper);
   register('helper.toggle', studio.toggleHelper);

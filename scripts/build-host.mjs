@@ -156,7 +156,15 @@ export async function buildHostExtension({
     for (const name of assets) {
       const dest = path.join(staging, name);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.copyFileSync(requireFile(sourceDir, name), dest, fs.constants.COPYFILE_EXCL);
+      const file = requireFile(sourceDir, name);
+      const marker = "/* HOST_HELPER_RUNTIME */ ''";
+      if (name === 'page.mjs' && fs.readFileSync(file, 'utf8').includes(marker)) {
+        // Keep all third-party globals in the opaque frame and the Host package at six files.
+        const runtime = await build({ entryPoints: [requireFile(sourceDir, 'helper-runtime.mjs')],
+          bundle: true, platform: 'browser', target: 'es2022', format: 'iife', minify: true, write: false });
+        const source = JSON.stringify(runtime.outputFiles[0].text);
+        fs.writeFileSync(dest, fs.readFileSync(file, 'utf8').replace(marker, () => source), { flag: 'wx' });
+      } else fs.copyFileSync(file, dest, fs.constants.COPYFILE_EXCL);
     }
     const files = validateHostPackage(staging);
 

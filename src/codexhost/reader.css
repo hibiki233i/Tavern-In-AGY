@@ -37,7 +37,7 @@
   display: grid;
   /* minmax(0, 1fr): a nowrap title must ellipsize, not widen the implicit auto column past the panel. */
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
   height: 100%;
   min-height: 0;
   overflow: hidden;
@@ -4186,3 +4186,25 @@ textarea.ts-helper-code {
 .ts-card-here { margin-left: 6px; font-size: 11px; color: var(--ts-malachite); }
 .ts-btn.ts-card-star { font-size: 19px; padding: 4px 6px; }
 .ts-card-star[aria-pressed="true"] { color: var(--ts-gamboge); }
+
+.ts-root .ts-helper-panel {
+  border-top: 1px solid var(--ts-rule);
+  padding: 5px 16px;
+  max-height: 40vh;
+  overflow: auto;
+  background: var(--ts-sheet);
+}
+.ts-helper-panel summary { cursor: pointer; color: var(--ts-gamboge); }
+.ts-helper-panel .ts-mini { margin: 6px 10px 4px 0; }
+.ts-helper-panel pre { max-height: 10rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ts-helper-panel .ts-sandbox-frame { min-height: 4rem; max-height: 28vh; }
+
+/* Leave room for the manuscript when the compact sidebar also shows the writer controls. */
+.ts-root:has(.ts-helper-panel[open]:not([hidden])) {
+  grid-template-rows: auto minmax(0, 1fr) fit-content(36%) fit-content(40%);
+}
+.ts-root:has(.ts-helper-panel[open]:not([hidden])) .ts-dock {
+  min-height: 0;
+  overflow-y: auto;
+}
+.ts-root .ts-helper-panel[open] { position: relative; z-index: 1; min-height: 0; }
