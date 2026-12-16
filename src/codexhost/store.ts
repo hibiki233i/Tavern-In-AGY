@@ -9,7 +9,7 @@ import { DEFAULT_TABLE_DATABASE_CONFIG, DEFAULT_PLOT_PLANNER_CONFIG, resolveTabl
   type MemoryLongTermMode, type TableDatabaseConfig, type PlotPlannerConfig, type PendingPlotPlan } from '../core/table-db-types.js';
 import { withHelperScriptIds } from '../core/helper-scripts.js';
 import { DEFAULT_EXTERNAL_API, normalizeExternalApi, type BackgroundExecutor, type ExternalApiSettings } from './external-api.js';
-import type { SubagentTier } from './roles.js';
+import { ROLE_SLUG, type SubagentTier } from './roles.js';
 import { IMAGE_ID } from './images.js';
 
 export const harnesses = ['claude-code', 'antigravity', 'codex'] as const;
@@ -199,7 +199,72 @@ export type Library = {
   personas: Persona[];
   activePersonaId: string;
   regexScripts: (RegexScript & { id: string })[];
+  // v0.9.2: what a new story starts with, and the models used where a story has chosen none.
+  newStoryDefaults: NewStoryDefaults;
+  writerDefaults: Partial<Record<Harness, WriterConfig>>;
+  directorDefault?: WriterConfig & { harness: Harness };
 };
+
+// The per-story settings that can also be set once for every new story.
+export const STORY_DEFAULT_KEYS = [
+  'dispatchMode', 'writerRole', 'memoryEnabled', 'recentFullFloors', 'historyFloors', 'summaryFloors',
+  'summaryLength', 'summaryPrompt', 'loreRecursion', 'loreWholeWords', 'unknownTagMode', 'richDisplayEnabled',
+  'ejsEnabled', 'authorsNoteDepth', 'authorsNoteRole', 'authorsNoteInterval',
+] as const;
+export type StoryDefaultKey = typeof STORY_DEFAULT_KEYS[number];
+export type NewStoryDefaults = Partial<Pick<Story, StoryDefaultKey>>;
+
+const intIn = (v: unknown, min: number, max: number) => Number.isInteger(v) && (v as number) >= min && (v as number) <= max;
+const isBool = (v: unknown) => typeof v === 'boolean';
+const STORY_DEFAULT_CHECKS: Record<StoryDefaultKey, (v: unknown) => boolean> = {
+  dispatchMode: v => v === 'director' || v === 'direct',
+  writerRole: v => typeof v === 'string' && ROLE_SLUG.test(v),
+  memoryEnabled: isBool,
+  recentFullFloors: v => intIn(v, 1, 50),
+  historyFloors: v => intIn(v, ...CONTEXT_LIMITS.historyFloors),
+  summaryFloors: v => intIn(v, ...CONTEXT_LIMITS.summaryFloors),
+  summaryLength: v => intIn(v, ...CONTEXT_LIMITS.summaryLength),
+  summaryPrompt: v => typeof v === 'string' && Buffer.byteLength(v) <= SUMMARY_PROMPT_BYTES,
+  loreRecursion: isBool,
+  loreWholeWords: isBool,
+  unknownTagMode: v => UNKNOWN_TAG_MODES.includes(v as UnknownTagMode),
+  richDisplayEnabled: isBool,
+  ejsEnabled: isBool,
+  authorsNoteDepth: v => v === null || intIn(v, 0, 99),
+  authorsNoteRole: v => v === 'system' || v === 'user' || v === 'assistant',
+  authorsNoteInterval: v => intIn(v, 0, 99),
+};
+
+// Keeps only known keys with valid values, so a hand-edited archive can't slip anything else into a new story.
+export function normalizeStoryDefaults(raw: unknown): NewStoryDefaults {
+  const v = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+  const out: Record<string, unknown> = {};
+  for (const key of STORY_DEFAULT_KEYS) if (key in v && STORY_DEFAULT_CHECKS[key](v[key])) out[key] = v[key];
+  return out as NewStoryDefaults;
+}
+
+const modelConfig = (raw: unknown): WriterConfig | undefined => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const { model, thinking } = raw as Record<string, unknown>;
+  const ok = (x: unknown) => typeof x === 'string' && MODEL_OPTION.test(x);
+  return { ...(ok(model) && { model: model as string }), ...(ok(thinking) && { thinking: thinking as string }) };
+};
+
+export function normalizeWriterDefaults(raw: unknown): Partial<Record<Harness, WriterConfig>> {
+  const v = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+  const out: Partial<Record<Harness, WriterConfig>> = {};
+  for (const h of harnesses) {
+    const config = modelConfig(v[h]);
+    if (config && (config.model || config.thinking)) out[h] = config;
+  }
+  return out;
+}
+
+export function normalizeDirectorDefault(raw: unknown): Library['directorDefault'] {
+  const config = modelConfig(raw);
+  const harness = (raw as Record<string, unknown> | undefined)?.harness;
+  return config && harnesses.includes(harness as Harness) ? { harness: harness as Harness, ...config } : undefined;
+}
 
 export function writeJson(file: string, data: unknown) {
   const tmp = file + '.' + randomUUID() + '.tmp';
@@ -239,6 +304,7 @@ export function readJson<T extends object>(file: string, warnings: string[], fal
 export function readLibrary(file: string, warnings: string[] = []): Library {
   const library = readJson<Library>(file, warnings, {
     externalApi: { ...DEFAULT_EXTERNAL_API }, helperScripts: [], imageGen: normalizeImageSettings(undefined),
+    newStoryDefaults: {}, writerDefaults: {},
     presets: [], lorebooks: [], regexScripts: [],
     personas: [{ id: 'default', name: '旅人', description: '' }], activePersonaId: 'default',
   }, data => !!data && Array.isArray(data.personas) && data.personas.length > 0 &&
@@ -251,6 +317,10 @@ export function readLibrary(file: string, warnings: string[] = []): Library {
     ? [...new Set(library.favoriteCardIds.filter(id => typeof id === 'string'))] : [];
   library.helperScripts = withHelperScriptIds(Array.isArray(library.helperScripts) ? library.helperScripts : []);
   library.imageGen = normalizeImageSettings(library.imageGen);
+  library.newStoryDefaults = normalizeStoryDefaults(library.newStoryDefaults);
+  library.writerDefaults = normalizeWriterDefaults(library.writerDefaults);
+  library.directorDefault = normalizeDirectorDefault(library.directorDefault);
+  if (!library.directorDefault) delete library.directorDefault;
   for (const persona of library.personas) if (persona.avatar !== undefined && !IMAGE_ID.test(persona.avatar)) delete persona.avatar;
   try { library.externalApi = normalizeExternalApi(DEFAULT_EXTERNAL_API, library.externalApi ?? {}); }
   catch {

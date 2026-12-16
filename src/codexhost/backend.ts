@@ -33,7 +33,7 @@ import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrar
   MODEL_OPTION, resources, storeCard, storyDefaults, THREAD_ID, writeJson, writerMetadata,
   IMAGE_DEFAULTS, IMAGE_HARNESSES, normalizeImageSettings, type ImageTarget,
   type Card, type Candidate, type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig,
-  CONTEXT_LIMITS, SUMMARY_PROMPT_BYTES, UNKNOWN_TAG_MODES } from './store.js';
+  CONTEXT_LIMITS, SUMMARY_PROMPT_BYTES, UNKNOWN_TAG_MODES, STORY_DEFAULT_KEYS, type NewStoryDefaults } from './store.js';
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
   readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
@@ -600,7 +600,67 @@ export class Studio {
   }
   directorStatus() {
     return { director: this.data.director ?? null, rolesInstalled: areManagedRolesInstalled(this.codexhostDir),
-      defaultConfig: DEFAULT_DIRECTOR, writerRoles: listWriterRoles(this.codexhostDir) };
+      defaultConfig: this.directorDefault(), writerRoles: listWriterRoles(this.codexhostDir) };
+  }
+  // The config a new director starts from: the one set in 设定 → 新故事与模型, else the built-in one.
+  private directorDefault(): { harness: Harness; model: string; thinking: string } {
+    const d = this.data.directorDefault;
+    if (!d) return { ...DEFAULT_DIRECTOR };
+    const builtIn = d.harness === DEFAULT_DIRECTOR.harness;
+    return { harness: d.harness, model: d.model ?? (builtIn ? DEFAULT_DIRECTOR.model : ''),
+      thinking: d.thinking ?? (builtIn ? DEFAULT_DIRECTOR.thinking : '') };
+  }
+  // Defaults for new stories and for models a story has not chosen, all editable with no story open.
+  saveDefaults(p: unknown) {
+    const v = record(p);
+    const changes: Partial<Library> = {};
+    if (v.story !== undefined) {
+      if (v.story === null) changes.newStoryDefaults = {};
+      else {
+        const patch = record(v.story);
+        const unknown = Object.keys(patch).find(key => !(STORY_DEFAULT_KEYS as readonly string[]).includes(key));
+        if (unknown) throw Error('这一项不能设为新故事默认值。');
+        // The same checks as 本故事, run on a stand-in story that holds only the defaults.
+        const base = { ...storyDefaults(), ...this.data.newStoryDefaults, revision: 0 } as unknown as Story;
+        const next = this.configuredStory(base, patch as Configuration);
+        const saved: Record<string, unknown> = { ...this.data.newStoryDefaults };
+        for (const key of Object.keys(patch)) saved[key] = next[key as keyof Story];
+        changes.newStoryDefaults = saved as NewStoryDefaults;
+      }
+    }
+    // An empty string means "use the default", the same as leaving the field out.
+    const picked = (raw: unknown) => {
+      const r = record(raw);
+      return writerConfig({ model: r.model === '' ? undefined : r.model, thinking: r.thinking === '' ? undefined : r.thinking } as WriterConfig);
+    };
+    if (v.writers !== undefined) {
+      const writers = { ...this.data.writerDefaults };
+      for (const [h, config] of Object.entries(record(v.writers))) {
+        const key = target(h);
+        const next = config === null ? {} : picked(config);
+        if (next.model || next.thinking) writers[key] = next;
+        else delete writers[key];
+      }
+      changes.writerDefaults = writers;
+    }
+    if (v.director !== undefined) {
+      if (v.director === null) changes.directorDefault = undefined;
+      else {
+        const d = record(v.director);
+        if (typeof d.harness !== 'string') throw Error('导演后端无效。');
+        changes.directorDefault = { harness: target(d.harness), ...picked(d) };
+      }
+    }
+    this.updateLibrary(changes);
+    return this.defaultsView();
+  }
+  private defaultsView() {
+    const builtIn = storyDefaults();
+    return { defaults: {
+      story: Object.fromEntries(STORY_DEFAULT_KEYS.map(key => [key, this.data.newStoryDefaults[key] ?? builtIn[key]])),
+      builtIn: Object.fromEntries(STORY_DEFAULT_KEYS.map(key => [key, builtIn[key]])),
+      writers: this.data.writerDefaults, director: this.directorDefault(), builtInDirector: DEFAULT_DIRECTOR,
+    } };
   }
   async setupDirector(p: DirectorSetup) {
     const run = rpcRunner(this.run);
@@ -614,7 +674,12 @@ export class Studio {
     const config = writerConfig(p);
     if (p.mode === 'create') {
       privateDir(this.workspaceDir);
-      const harness = target(p.harness ?? DEFAULT_DIRECTOR.harness);
+      const fallback = this.directorDefault();
+      const harness = target(p.harness ?? fallback.harness);
+      if (harness === fallback.harness) {
+        if (fallback.model) config.model ??= fallback.model;
+        if (fallback.thinking) config.thinking ??= fallback.thinking;
+      }
       if (harness === 'antigravity') {
         config.model ??= DEFAULT_DIRECTOR.model;
         config.thinking ??= DEFAULT_DIRECTOR.thinking;
@@ -695,7 +760,7 @@ export class Studio {
   library() {
     const { defaultConfig, ...status } = this.directorStatus();
     return {
-      ...status, versions: hostVersions(), defaultDirector: defaultConfig, ...this.imageSettingsView(),
+      ...status, versions: hostVersions(), defaultDirector: defaultConfig, ...this.imageSettingsView(), ...this.defaultsView(),
       externalApi: this.getExternalApi(), helperScripts: this.data.helperScripts.map(helperSummary),
       paddingCorpus: BUILTIN_PADDING_CORPUS.map(({ id, title }) => ({ id, title })),
       builtinSensitiveWordCount: BUILTIN_SENSITIVE_WORDS.length,
@@ -901,7 +966,7 @@ export class Studio {
       byId(this.data.personas, this.data.activePersonaId, '默认人设').name;
     const id = randomUUID();
     return {
-      ...storyDefaults(), id, cardId: id, revision: 0, card, player: name,
+      ...storyDefaults(), ...this.data.newStoryDefaults, id, cardId: id, revision: 0, card, player: name,
       personaId: persona?.id ?? null, floors: [], bindings: {},
     };
   }
@@ -1337,9 +1402,12 @@ export class Studio {
     if (tier && h !== 'antigravity' && tier !== 'inherit') throw Error('此后端的原生子代理仅支持 inherit 档位。');
     this.prepareHandoff(!!tier);
     const writerRole = writerSlug(p.writerRole ?? s.writerRole ?? 'story-writer');
+    // A story's own choice wins; otherwise the model set for every story in 设定.
+    const saved = s.writerModels[h], shared = this.data.writerDefaults[h];
+    const fallback = saved?.model || saved?.thinking ? saved : shared;
     const config: WriterConfig = tier ? { model: 'subagent:' + tier } : writerConfig({
-      model: p.model ?? s.writerModels[h]?.model ?? (h === 'antigravity' ? DEFAULT_DIRECTOR.model : undefined),
-      thinking: p.thinking ?? s.writerModels[h]?.thinking,
+      model: p.model ?? fallback?.model ?? (h === 'antigravity' ? DEFAULT_DIRECTOR.model : undefined),
+      thinking: p.thinking ?? fallback?.thinking,
     });
     const { prompt, matchedLore, takeover } = await this.composeTurn(s, input, mode === 'regenerate',
       this.writerBudget(s, p));
@@ -2280,6 +2348,7 @@ export function activate(ctx: Context) {
   registerStory('story.toggleCardHelper', studio.toggleCardHelper);
   register('director.status', studio.directorStatus);
   register('director.setup', studio.setupDirector);
+  register('defaults.save', studio.saveDefaults);
   register('available', studio.available);
   register('catalog', studio.catalog);
   register('tabledb.get', studio.getTableDb);

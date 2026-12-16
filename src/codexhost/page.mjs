@@ -22,6 +22,8 @@ const TABS = [
   { id: 'story', name: '本故事' },
   { id: 'memory', name: '记忆库', focus: 'desk-tab-memory' },
   { id: 'intel', name: '规划与分析', focus: 'desk-tab-intel' },
+  // v0.9.2: settings that need no open story, so they sit first once no story is open.
+  { id: 'general', name: '通用设定', focus: 'desk-tab-general' },
   { id: 'cards', name: '角色卡库' },
   { id: 'presets', name: '预设' },
   { id: 'lorebooks', name: '世界书' },
@@ -1592,11 +1594,14 @@ export function mount(container, api, context) {
 
   const tierLabel = (tier) => SUBAGENT_TIERS.find((t) => t.id === tier)?.label ?? tier;
 
-  // A choice made in the dock wins, then the story's saved choice, then the catalog default.
+  // A choice made in the dock wins, then the story's saved choice, then 通用设定, then the catalog default.
   function writerPick(story, hand) {
     const local = state.writerPicks.get(story?.id)?.hands?.[hand];
     const saved = story?.writerModels?.[hand];
-    const source = local ?? (isPlainObject(saved) ? saved : null);
+    // v0.9.2: a story that never chose a model for this engine uses the one set in 通用设定.
+    const shared = state.lib.defaults?.writers?.[hand];
+    const chosen = isPlainObject(saved) && (str(saved.model) || str(saved.thinking));
+    const source = local ?? (chosen ? saved : isPlainObject(shared) ? shared : isPlainObject(saved) ? saved : null);
     let model = typeof source?.model === 'string' ? source.model.trim() : null;
     if (model === null || (hand === 'antigravity' && !model)) model = defaultModel(hand);
     const meta = findModel(hand, model);
@@ -1770,6 +1775,10 @@ export function mount(container, api, context) {
     // v0.9: also only from library(); externalApi.* and helper.* answers are adopted where they are made.
     if (isPlainObject(result.externalApi)) lib.externalApi = externalApiOf(result.externalApi);
     if (isPlainObject(result.imageGen)) lib.imageGen = result.imageGen;
+    if (isPlainObject(result.defaults)) {
+      lib.defaults = result.defaults;
+      if (isPlainObject(result.defaults.director)) applyDirector({ defaultDirector: result.defaults.director });
+    }
     if (Array.isArray(result.helperScripts)) lib.helperScripts = helperRows(result.helperScripts).map((row) => ({ ...row, content: null }));
     // Older backends send no warnings; workshop responses leave the last library() reading alone.
     if (Array.isArray(result.warnings)) {
@@ -1790,10 +1799,13 @@ export function mount(container, api, context) {
     if (typeof result.rolesInstalled === 'boolean') state.rolesInstalled = result.rolesInstalled;
     const config = result.defaultDirector ?? result.defaultConfig;
     if (isPlainObject(config)) {
+      // The built-in model only fits the built-in engine; another engine may start on its own default.
+      const harness = str(config.harness) || DEFAULT_DIRECTOR.harness;
+      const builtIn = harness === DEFAULT_DIRECTOR.harness;
       state.defaultDirector = {
-        harness: str(config.harness) || DEFAULT_DIRECTOR.harness,
-        model: str(config.model) || DEFAULT_DIRECTOR.model,
-        thinking: str(config.thinking) || DEFAULT_DIRECTOR.thinking,
+        harness,
+        model: str(config.model) || (builtIn ? DEFAULT_DIRECTOR.model : ''),
+        thinking: str(config.thinking) || (builtIn ? DEFAULT_DIRECTOR.thinking : ''),
       };
     }
     if (Array.isArray(result.writerRoles)) {
@@ -4174,9 +4186,12 @@ export function mount(container, api, context) {
     }, { scope: 'desk' });
   }
 
+  // Asks about shared settings need no open story; they are keyed '*' instead of a story id.
+  const GLOBAL_ASKS = new Set(['extapi-clear-key']);
+  const askKey = (kind) => (GLOBAL_ASKS.has(kind) ? '*' : state.story?.id);
   function askDesk(ask, focus = 'desk-ask-cancel') {
-    if (!state.story || state.busy) return;
-    state.desk.ask = { id: state.story.id, ...ask };
+    if (state.busy || (!state.story && !GLOBAL_ASKS.has(ask.kind))) return;
+    state.desk.ask = { id: askKey(ask.kind), ...ask };
     focusNext = focus;
     revealFocus = true;
     render();
@@ -4191,7 +4206,7 @@ export function mount(container, api, context) {
 
   function confirmDeskAsk() {
     const ask = state.desk.ask;
-    if (!ask || ask.id !== state.story?.id) return;
+    if (!ask || ask.id !== askKey(ask.kind)) return;
     const done = () => { state.desk.ask = null; };
     if (ask.kind === 'tdb-import') {
       const story = state.story;
@@ -7589,7 +7604,7 @@ export function mount(container, api, context) {
         }) : null,
         h('button', {
           class: 'ts-ghost', type: 'button', 'data-focus': 'desk-director-create',
-          title: `用默认配置（${handName(state.defaultDirector.harness)}，${state.defaultDirector.model}）新建一个导演会话`,
+          title: `用默认配置（${handName(state.defaultDirector.harness)}，${state.defaultDirector.model || '后端默认模型'}）新建一个导演会话`,
           onclick: () => createDirector('desk'),
           text: working('create') ? '正在启动导演…' : director ? '重建默认导演' : '启动默认导演',
         }),
@@ -8243,6 +8258,228 @@ export function mount(container, api, context) {
   // and stays usable while a turn runs.
   function readingPanel() {
     return h('div', { class: 'ts-panel' }, readingPart());
+  }
+
+  // ----- 通用设定: everything that needs no open story.
+
+  function saveDefaults(patch, message, focus) {
+    if (state.busy) return;
+    void act(async () => {
+      applyLibrary(await invoke('defaults.save', patch));
+      say(message);
+      if (focus) focusNext = focus;
+    }, { scope: 'desk' });
+  }
+
+  function generalPanel() {
+    const d = state.lib.defaults;
+    const hasExternal = Boolean(state.lib.externalApi);
+    return h('div', { class: 'ts-panel' },
+      h('p', { class: 'ts-hint', text: d
+        ? '这里的设定不用打开故事就能改。写手模型对还没在底栏选过模型的故事生效；「新故事的初始设定」只影响之后新建的故事，已有的故事在「本故事」里改。'
+        : '当前后端还不支持在这里设定模型和新故事默认值，请更新酒馆书房后重新加载页面。' }),
+      d ? writerDefaultsPart(d) : null,
+      d ? directorDefaultsPart(d) : null,
+      d ? newStoryPart(d) : null,
+      imagePart(),
+      hasExternal ? h('section', { class: 'ts-part ts-exec' },
+        h('h3', { text: '外部 API' }),
+        h('p', { class: 'ts-hint', text: '所有故事共用。哪个故事用它跑后台任务，在那个故事的「规划与分析」里选。' }),
+        externalPanel(state.story ?? null)) : null,
+      Array.isArray(state.lib.helperScripts) ? helpersPart() : null);
+  }
+
+  // A model picker for one engine: the catalog's models, plus the saved one if the catalog lacks it.
+  function modelSelect(hand, value, focus, label, onchange) {
+    const models = modelsOf(hand);
+    if (!models.length) {
+      return h('input', {
+        class: 'ts-field', value, autocomplete: 'off', spellcheck: 'false', 'aria-label': label, 'data-focus': focus,
+        placeholder: hand === 'antigravity' ? `留空用 ${DEFAULT_DIRECTOR.model}` : '留空用后端默认模型', disabled: state.busy,
+        onchange: (event) => onchange(event.target.value.trim()),
+      });
+    }
+    const select = h('select', {
+      class: 'ts-choice', 'aria-label': label, 'data-focus': focus, disabled: state.busy,
+      onchange: (event) => onchange(event.target.value),
+    },
+    h('option', { value: '', text: hand === 'antigravity' ? `内置默认（${modelLabel(hand, DEFAULT_DIRECTOR.model)}）` : '后端默认模型' }),
+    models.map((m) => h('option', { value: m.id, text: m.label })),
+    value && !findModel(hand, value) ? h('option', { value, text: `${shortModel(value)}（不在模型目录中）` }) : null);
+    select.value = findModel(hand, value)?.id ?? value;
+    return select;
+  }
+
+  function thinkingSelect(hand, model, value, focus, onchange) {
+    const options = findModel(hand, model || (hand === 'antigravity' ? DEFAULT_DIRECTOR.model : ''))?.thinkingOptions ?? [];
+    if (!options.length) return null;
+    const select = h('select', {
+      class: 'ts-choice', 'aria-label': '思考深度', 'data-focus': focus, disabled: state.busy,
+      onchange: (event) => onchange(event.target.value),
+    },
+    h('option', { value: '', text: '思考：默认' }),
+    options.map((id) => h('option', { value: id, text: `思考：${thinkingName(id)}` })));
+    select.value = options.includes(value) ? value : '';
+    return select;
+  }
+
+  function writerDefaultsPart(d) {
+    const writers = isPlainObject(d.writers) ? d.writers : {};
+    const rows = HANDS.map(({ id: hand, name }) => {
+      const saved = isPlainObject(writers[hand]) ? writers[hand] : {};
+      const model = str(saved.model);
+      const thinking = str(saved.thinking);
+      const save = (next, message) => saveDefaults({ writers: { [hand]: next } }, message, `default-model-${hand}`);
+      return h('div', { class: 'ts-slip-field' },
+        h('span', { class: 'ts-label', text: `${name} 写手` }),
+        h('div', { class: 'ts-inline' },
+          modelSelect(hand, model, `default-model-${hand}`, `${name} 写手模型`, (value) => {
+            // A thinking level only carries over when the new model offers it too.
+            const keeps = findModel(hand, value)?.thinkingOptions?.includes(thinking);
+            save({ model: value, thinking: keeps ? thinking : '' },
+              `${name} 写手默认改用${value ? ` ${modelLabel(hand, value)}` : '后端默认模型'}。`);
+          }),
+          thinkingSelect(hand, model, thinking, `default-thinking-${hand}`, (value) => save({ model, thinking: value },
+            `${name} 写手默认思考深度改为${value ? thinkingName(value) : '默认'}。`))));
+    });
+    return part('写手模型',
+      h('p', { class: 'ts-hint', text: '每一轮由酒馆导演派出的写手用这里的模型。还没在底栏选过模型的故事（包括新故事）都用它；在底栏为某个故事换了模型、或已经用这个后端写过一轮的故事，会记住自己的选择。' }),
+      rows);
+  }
+
+  function directorDefaultsPart(d) {
+    const config = isPlainObject(d.director) ? d.director : DEFAULT_DIRECTOR;
+    const hand = str(config.harness) || DEFAULT_DIRECTOR.harness;
+    const model = str(config.model);
+    const thinking = str(config.thinking);
+    const working = (mode) => state.busy && state.directorBusy === mode;
+    const save = (next, message) => saveDefaults({ director: { harness: hand, model, thinking, ...next } }, message, 'default-director-hand');
+    const hands = choice(`ts-director-hand-${uid}`, 'default-director-hand', HANDS.map((x) => [x.id, x.name]), hand, (value) => {
+      saveDefaults({ director: { harness: value } }, `默认导演改用 ${handName(value)}。`, 'default-director-hand');
+    });
+    hands.disabled = state.busy;
+    const director = state.director;
+    return part('酒馆导演',
+      fieldRow('默认导演后端', `ts-director-hand-${uid}`, hands),
+      h('div', { class: 'ts-inline' },
+        modelSelect(hand, model, 'default-director-model', '默认导演模型', (value) => {
+          const keeps = findModel(hand, value)?.thinkingOptions?.includes(thinking);
+          save({ model: value, thinking: keeps ? thinking : '' }, `默认导演改用${value ? ` ${modelLabel(hand, value)}` : '后端默认模型'}。`);
+        }),
+        thinkingSelect(hand, model, thinking, 'default-director-thinking', (value) => save({ thinking: value },
+          `默认导演思考深度改为${value ? thinkingName(value) : '默认'}。`))),
+      h('p', { class: 'ts-hint', text: director
+        ? `现在的导演会话：${handName(director.harness)}${director.model ? `，${shortModel(director.model)}` : ''}。改了上面的配置后，点「重建默认导演」才会用上。`
+        : '还没有导演会话。点「启动默认导演」会按上面的配置新建一个，所有故事共用。' }),
+      h('div', { class: 'ts-archive' },
+        h('button', {
+          class: 'ts-ghost', type: 'button', 'data-focus': 'general-director-create', disabled: state.busy,
+          onclick: () => createDirector('desk'),
+          text: working('create') ? '正在启动导演…' : director ? '重建默认导演' : '启动默认导演',
+        }),
+        d.director && (d.director.harness !== DEFAULT_DIRECTOR.harness || str(d.director.model) !== DEFAULT_DIRECTOR.model
+          || str(d.director.thinking) !== DEFAULT_DIRECTOR.thinking) ? h('button', {
+          class: 'ts-ghost', type: 'button', 'data-focus': 'general-director-reset', disabled: state.busy,
+          onclick: () => saveDefaults({ director: null }, '默认导演配置已恢复内置值。', 'default-director-hand'),
+          text: '恢复内置导演配置',
+        }) : null));
+  }
+
+  function newStoryPart(d) {
+    const v = isPlainObject(d.story) ? d.story : {};
+    const builtIn = isPlainObject(d.builtIn) ? d.builtIn : {};
+    const set = (patch, message, focus) => saveDefaults({ story: patch }, `新故事默认：${message}`, focus);
+    const id = (key) => `ts-new-${uid}-${key}`;
+    const ask = syncDefaultAsk(str(v.summaryPrompt));
+    const saveAsk = h('button', {
+      class: 'ts-ghost', type: 'button', 'data-focus': 'new-summary-ask-save',
+      disabled: state.busy || ask.text.trim() === ask.base, text: '保存摘要要求',
+      onclick: () => set({ summaryPrompt: ask.text }, ask.text.trim() ? '摘要要求已保存。' : '已清空摘要要求。', 'new-summary-ask-save'),
+    });
+    const select = (key, options, label, focus) => {
+      const el = choice(id(key), focus, options, String(v[key] ?? builtIn[key] ?? ''), (value) => {
+        set({ [key]: value }, `${label}改为「${options.find(([k]) => k === value)?.[1] ?? value}」。`, focus);
+      });
+      el.disabled = state.busy;
+      return el;
+    };
+    const flagRow = (key, title, meta) => toggleRow({
+      focus: `new-${key}`, checked: v[key] === true, title, meta,
+      onchange: (on) => set({ [key]: on }, `${on ? '开启' : '关闭'}${title}。`, `new-${key}`),
+    });
+    const roles = writerRoles();
+    const role = str(v.writerRole) || DEFAULT_WRITER_ROLE;
+    const roleOptions = roles.map((r) => [r.slug, roleLabel(r)]);
+    if (!roles.some((r) => r.slug === role)) roleOptions.push([role, `${role}（未安装）`]);
+    const depth = v.authorsNoteDepth;
+    const changed = Object.keys(builtIn).some((key) => JSON.stringify(v[key]) !== JSON.stringify(builtIn[key]));
+    return part('新故事的初始设定',
+      h('p', { class: 'ts-hint', text: '之后导入角色卡、新开周目时，故事从这些值开始；已有的故事不变，在「本故事」里单独改。' }),
+      fieldRow('调度方式', id('dispatchMode'), select('dispatchMode', [
+        ['director', '导演派写手（每轮全新子会话）'], ['direct', '直连专用线程（每个后端手动绑定）'],
+      ], '调度方式', 'new-dispatch')),
+      fieldRow('写手子体', id('writerRole'), select('writerRole', roleOptions, '写手子体', 'new-role')),
+      h('div', { class: 'ts-entries' },
+        flagRow('memoryEnabled', '长期记忆摘要', '每楼附一段小总结，较早的楼层只带摘要，省上下文。')),
+      h('div', { class: 'ts-note-place' },
+        savedNumber('new-recent', '开记忆时保留全文的最近楼数', v.recentFullFloors ?? 10, 1, 50,
+          (n) => set({ recentFullFloors: n }, `开记忆时保留最近 ${n} 楼全文。`, 'new-recent')),
+        savedNumber('new-history', '不开记忆时带入最近几楼', v.historyFloors ?? 16, 1, 100,
+          (n) => set({ historyFloors: n }, `不开记忆时带入最近 ${n} 楼。`, 'new-history')),
+        savedNumber('new-summaries', '摘要最多几条', v.summaryFloors ?? 40, 0, 200,
+          (n) => set({ summaryFloors: n }, `摘要最多 ${n} 条。`, 'new-summaries')),
+        savedNumber('new-summary-length', '每条摘要约几字', v.summaryLength ?? 200, 50, 1000,
+          (n) => set({ summaryLength: n }, `每条摘要约 ${n} 字。`, 'new-summary-length'))),
+      h('label', { class: 'ts-label', for: id('summaryPrompt'), text: '摘要的额外要求（可留空）' }),
+      h('textarea', {
+        id: id('summaryPrompt'), class: 'ts-field ts-note-box', rows: '3', value: ask.text, 'data-focus': 'new-summary-ask',
+        placeholder: '例如：记下人物关系的变化和未解决的悬念。',
+        oninput: (event) => {
+          ask.text = event.target.value;
+          saveAsk.disabled = state.busy || ask.text.trim() === ask.base;
+        },
+      }),
+      h('div', { class: 'ts-row ts-row-end' }, saveAsk),
+      h('div', { class: 'ts-entries' },
+        flagRow('loreRecursion', '世界书递归扫描', '被触发的词条内容也参与扫描，可以再触发别的词条。'),
+        flagRow('loreWholeWords', '世界书整词匹配', '英文关键词只匹配完整单词。'),
+        flagRow('ejsEnabled', 'EJS 模板', '运行角色卡、世界书和预设里的 EJS 模板。'),
+        flagRow('richDisplayEnabled', '美化卡片沙箱视图', '在沙箱里显示角色卡自带的美化界面。')),
+      fieldRow('没被正则处理的自定义标签', id('unknownTagMode'),
+        select('unknownTagMode', UNKNOWN_TAG_MODES, '自定义标签', 'new-tags'), '开启美化卡片视图时生效。'),
+      h('div', { class: 'ts-note-place' },
+        h('label', { class: 'ts-note-num' },
+          h('span', { text: '作者注释深度' }),
+          h('input', {
+            class: 'ts-field ts-number', type: 'number', step: '1', min: '0', max: '99', value: depth == null ? '' : String(depth),
+            placeholder: '放在行动旁', 'data-focus': 'new-note-depth', disabled: state.busy,
+            onchange: (event) => {
+              const raw = event.target.value.trim();
+              const n = Number(raw);
+              if (!raw) set({ authorsNoteDepth: null }, '作者注释放在本轮行动旁。', 'new-note-depth');
+              else if (Number.isInteger(n) && n >= 0 && n <= 99) set({ authorsNoteDepth: n }, `作者注释按深度 ${n} 插入。`, 'new-note-depth');
+              else event.target.value = depth == null ? '' : String(depth);
+            },
+          })),
+        savedNumber('new-note-interval', '作者注释每几轮插入', v.authorsNoteInterval ?? 1, 0, 99,
+          (n) => set({ authorsNoteInterval: n }, n ? `作者注释每 ${n} 轮插入一次。` : '作者注释不插入。', 'new-note-interval'))),
+      fieldRow('作者注释角色', id('authorsNoteRole'), select('authorsNoteRole',
+        [['system', '系统'], ['user', '玩家'], ['assistant', '角色']], '作者注释角色', 'new-note-role'),
+      '深度留空时放在本轮行动旁；每几轮填 0 时不插入。作者注释的内容仍在每个故事里单独写。'),
+      changed ? h('div', { class: 'ts-row ts-row-end' }, h('button', {
+        class: 'ts-ghost', type: 'button', 'data-focus': 'new-reset', disabled: state.busy,
+        onclick: () => saveDefaults({ story: null }, '新故事的初始设定已恢复内置值。', 'new-reset'), text: '全部恢复内置值',
+      })) : null);
+  }
+
+  function syncDefaultAsk(saved) {
+    let ask = state.desk.defaultAsk;
+    if (!ask) ask = state.desk.defaultAsk = { base: saved, text: saved };
+    else if (ask.base !== saved) {
+      if (ask.text.trim() === ask.base || ask.text.trim() === saved) ask.text = saved;
+      ask.base = saved;
+    }
+    return ask;
   }
 
   // ----- 记忆库: memory tiers, the TableDB switch and knobs, its tables, snapshots and log
@@ -8926,7 +9163,7 @@ export function mount(container, api, context) {
       id: id(key), class: 'ts-field', autocomplete: 'off', spellcheck: 'false', 'data-focus': `extapi-${key}`,
       value: v[key], oninput: (event) => { v[key] = event.target.value; sync(); }, ...attrs,
     });
-    const asking = state.desk.ask?.kind === 'extapi-clear-key' && state.desk.ask.id === story.id;
+    const asking = state.desk.ask?.kind === 'extapi-clear-key' && state.desk.ask.id === '*';
     const models = slot.models.length ? (() => {
       const select = h('select', {
         id: id('models'), class: 'ts-choice', 'data-focus': 'extapi-models',
@@ -10004,6 +10241,7 @@ export function mount(container, api, context) {
       : desk.tab === 'memory' ? memoryPanel(state.story)
         : desk.tab === 'intel' ? intelPanel(state.story)
           : desk.tab === 'reading' ? readingPanel()
+          : desk.tab === 'general' ? generalPanel()
           : desk.tab === 'presets' ? presetsPanel()
             : desk.tab === 'lorebooks' ? lorebooksPanel()
               : desk.tab === 'personas' ? personasPanel()

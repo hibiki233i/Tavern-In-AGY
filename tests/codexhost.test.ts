@@ -618,10 +618,10 @@ function ordered(text: string, parts: string[]) {
   }
 }
 
-it('exposes all 104 Host RPCs and initializes private JSON files', async () => {
+it('exposes all 105 Host RPCs and initializes private JSON files', async () => {
   const { dir } = fixture();
   const { names, call } = api(dir);
-  expect(names).toHaveLength(104);
+  expect(names).toHaveLength(105);
   expect(names.sort()).toEqual([
     'card.page', 'card.cover', 'card.favorite', 'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
     'catalog', 'previewDetail', 'story.configure', 'preset.import', 'preset.get', 'preset.togglePrompt',
@@ -631,7 +631,7 @@ it('exposes all 104 Host RPCs and initializes private JSON files', async () => {
     'state.patch', 'story.importChat', 'story.importArchive', 'story.export',
     'export.begin', 'export.chunk', 'export.abort', 'floors.page', 'draft.commit', 'draft.discard',
     'imageGen.save', 'image.open', 'image.start', 'image.clear', 'image.attach',
-    'director.status', 'director.setup',
+    'director.status', 'director.setup', 'defaults.save',
     'tabledb.get', 'tabledb.addRow', 'tabledb.updateCell', 'tabledb.deleteRow', 'tabledb.toggleRowLock',
     'tabledb.exportTemplate', 'tabledb.importTemplate', 'tabledb.reset', 'tabledb.rollback', 'tabledb.fillStart',
     'qrf.planStart', 'qrf.clear', 'analyzer.get', 'analyzer.importConfig', 'analyzer.clearConfig',
@@ -3817,4 +3817,50 @@ it('keeps, folds or hides custom tags that no regex handled', () => {
   expect(shown('fold')).toContain('<details>');
   expect(shown('hide')).not.toContain('旁白');
   expect(shown('keep')).not.toContain('<details>');
+});
+
+it('starts new stories from the defaults set with no story open, and leaves existing stories alone', async () => {
+  const { cc, dir } = fixture();
+  const { call } = api(dir);
+  const fresh = await call('library');
+  expect(fresh.defaults.story).toMatchObject({ historyFloors: 16, memoryEnabled: false, unknownTagMode: 'fold' });
+  expect(fresh.defaults.director).toEqual({ harness: 'antigravity', model: 'gemini-4-neon', thinking: 'high' });
+  for (const bad of [{ story: { presetId: 'x' } }, { story: { historyFloors: 0 } }, { story: { unknownTagMode: 'drop' } },
+    { writers: { nope: { model: 'a' } } }, { writers: { codex: { model: 'bad model' } } }, { director: { harness: 'nope' } }])
+    await expect(call('defaults.save', bad)).rejects.toThrow();
+  const saved = await call('defaults.save', { story: { memoryEnabled: true, historyFloors: 3, summaryPrompt: '  记下伏笔 ',
+    loreWholeWords: false, unknownTagMode: 'hide', authorsNoteDepth: 2, dispatchMode: 'direct' } });
+  expect(saved.defaults.story).toMatchObject({ memoryEnabled: true, historyFloors: 3, summaryPrompt: '记下伏笔',
+    loreWholeWords: false, unknownTagMode: 'hide', authorsNoteDepth: 2, dispatchMode: 'direct', summaryFloors: 40 });
+  expect(await call('get', cc)).toMatchObject({ memoryEnabled: false, historyFloors: 16, unknownTagMode: 'fold' });
+  const created = await call('create', { json: JSON.stringify(card) });
+  const made = created.view ?? created;
+  expect(made).toMatchObject({ memoryEnabled: true, historyFloors: 3, summaryPrompt: '记下伏笔', loreWholeWords: false,
+    unknownTagMode: 'hide', dispatchMode: 'direct' });
+  // A fresh process reads the same defaults back from disk.
+  expect((await api(dir).call('library')).defaults.story.historyFloors).toBe(3);
+  const reset = await call('defaults.save', { story: null });
+  expect(reset.defaults.story.historyFloors).toBe(16);
+});
+
+it('saves the shared writer and director models', async () => {
+  const { cc, dir, studio, sent } = fixture();
+  const { call } = api(dir);
+  const saved = await call('defaults.save', { writers: { codex: { model: 'gpt-x', thinking: 'low' }, antigravity: { model: '' } },
+    director: { harness: 'codex', model: '', thinking: '' } });
+  expect(saved.defaults.writers).toEqual({ codex: { model: 'gpt-x', thinking: 'low' } });
+  expect(saved.defaults.director).toEqual({ harness: 'codex', model: '', thinking: '' });
+  expect((await call('director.status')).defaultConfig).toEqual({ harness: 'codex', model: '', thinking: '' });
+  const cleared = await call('defaults.save', { writers: { codex: null }, director: null });
+  expect(cleared.defaults.writers).toEqual({});
+  expect(cleared.defaults.director).toEqual({ harness: 'antigravity', model: 'gemini-4-neon', thinking: 'high' });
+  void cc; void studio; void sent;
+});
+
+it('dispatches a writer with the shared model when the story chose none', async () => {
+  const { studio, setup, selection, sent } = directorFixture();
+  await setup();
+  studio.saveDefaults({ writers: { 'claude-code': { model: 'shared-model', thinking: 'low' } } });
+  await studio.start({ ...selection, revision: studio.get(selection).revision });
+  expect(sent[0]).toContain('harness=claude-code model=shared-model thinking=low');
 });
