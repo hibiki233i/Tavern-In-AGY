@@ -2557,6 +2557,7 @@ export function mount(container, api, context) {
 
   async function pickFile(file) {
     if (!file || state.busy) return;
+    state.importFile = null;
     const isPng = file.type === 'image/png' || /\.png$/i.test(file.name);
     const isJson = file.type === 'application/json' || /\.json$/i.test(file.name);
     const kind = isPng ? 'card_png' : 'card_json';
@@ -2576,8 +2577,12 @@ export function mount(container, api, context) {
           state.importFile = { name: file.name, kind: 'png', bytes: new Uint8Array(await file.arrayBuffer()), size: file.size };
         } else {
           const text = await file.text();
-          JSON.parse(text);
-          state.importFile = { name: file.name, kind: 'json', text, size: byteLength(text) };
+          const data = JSON.parse(text);
+          if (Array.isArray(data?.prompts) && Array.isArray(data.prompt_order) && !data.data?.name) {
+            state.notice = { tone: 'error', text: '这是 SillyTavern 预设。请到「设定 → 预设 → 导入预设」中选择这个文件。' };
+          } else {
+            state.importFile = { name: file.name, kind: 'json', text, size: byteLength(text) };
+          }
         }
       } catch {
         state.notice = { tone: 'error', text: isPng ? '读取图片失败，请重新选择。' : '这个 JSON 文件无法解析，请检查卡片内容。' };

@@ -402,6 +402,15 @@ export function readStories(file: string, warnings: string[] = []): Story[] {
 }
 
 export function checkSize(item: Card | Preset | Lorebook, label: string) {
+  // The preset editor receives prompts only. Bound the stored record (including
+  // regex, helper scripts and extension metadata) separately from that payload.
+  if ('prompts' in item) {
+    if (Buffer.byteLength(JSON.stringify(item)) > 2 * 1024 * 1024) throw Error('预设解析后超过 2 MiB。');
+    const { id, name, prompts } = item;
+    if (Buffer.byteLength(JSON.stringify({ id, name, prompts })) > 512 * 1024)
+      throw Error('预设提示词超过 512 KiB。');
+    return;
+  }
   if (Buffer.byteLength(JSON.stringify(item)) > 512 * 1024) throw Error(label + '超过 512 KiB。');
 }
 

@@ -2840,6 +2840,31 @@ it('imports a valid >2 MiB PNG in individually encoded chunks and stores only ca
   await expect(call('upload.commit', { uploadId })).rejects.toThrow(/会话/);
 });
 
+it('imports a large preset with extensions in chunks and keeps them across prompt edits', async () => {
+  const { dir } = fixture(), { call } = api(dir);
+  const payload = 'x'.repeat(460000);
+  const json = JSON.stringify({ prompts: [{ identifier: 'main', role: 'system', content: 'hello' }],
+    extensions: { regex_scripts: [{ scriptName: 'sample', findRegex: 'a', replaceString: payload }],
+      custom: { rules: payload } } });
+  const { uploadId, chunkBytes } = await call('upload.begin', { kind: 'preset', totalBytes: json.length });
+  for (let i = 0; i * chunkBytes < json.length; i++)
+    await call('upload.chunk', { uploadId, index: i, data: json.slice(i * chunkBytes, (i + 1) * chunkBytes) });
+  const { preset } = await call('upload.commit', { uploadId });
+  const detail = await call('preset.togglePrompt', { id: preset.id, identifier: 'main', enabled: false });
+  expect(JSON.stringify(detail).length).toBeLessThan(1024);
+  const saved = new Studio(dir).getPreset(preset);
+  expect(saved.regexScripts?.[0].replaceString.length).toBe(460000);
+  expect(saved.extensions?.custom).toEqual({ rules: payload });
+  expect(saved.prompts[0].enabled).toBe(false);
+});
+
+it('rejects oversized normalized presets before changing the library', () => {
+  const { studio } = fixture();
+  const json = JSON.stringify({ main_prompt: 'ok', extensions: { extra: 'x'.repeat(2 * 1024 * 1024) } });
+  expect(() => studio.importPreset({ json })).toThrow(/2 MiB/);
+  expect(studio.presetList().presets).toHaveLength(0);
+});
+
 it('enforces upload limits, order, byte accounting, expiry and cleanup on abort or failed commit', async () => {
   vi.useFakeTimers();
   const { dir } = fixture(), { call } = api(dir);
