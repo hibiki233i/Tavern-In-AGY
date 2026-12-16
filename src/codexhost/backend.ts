@@ -27,7 +27,7 @@ import { applyMvuUpdates, findMvuBlocks } from '../core/mvu-engine.js';
 import { parsePresetJson } from '../core/preset-parser.js';
 import { parseRegexImportJson } from '../core/regex-parser.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
-import { composePrompt, ensureHostEjsLoaded, hasEjsInStory, macroContext, renderDisplayText, renderOpening, resolveInitState,
+import { composePrompt, promptFromParts, ensureHostEjsLoaded, hasEjsInStory, macroContext, renderDisplayText, renderOpening, resolveInitState,
   isHostEjsLoaded, tableTakesOver, VIEW_LIMIT, viewError } from './composer.js';
 import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrary, readStories,
   MODEL_OPTION, resources, storeCard, storyDefaults, THREAD_ID, writeJson, writerMetadata,
@@ -35,6 +35,8 @@ import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrar
   type Card, type Candidate, type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig,
   CONTEXT_LIMITS, SUMMARY_PROMPT_BYTES, UNKNOWN_TAG_MODES, STORY_DEFAULT_KEYS, type NewStoryDefaults,
   BACKGROUND_DEFAULTS, BACKGROUND_TIER_DEFAULT } from './store.js';
+import { applyMessageOp, chatParts, chatVariablesFrom, generationTask, helperAccessOf, loreEntryFrom, messageRefs,
+  plainVariables, presetPromptFrom, storeLibraryVariables, type ChatPart, type MessageOp } from './helper-host.js';
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
   readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
@@ -110,7 +112,9 @@ export function cli(executable = process.env.CODEXHOST_CLI_PATH || (existsSync(m
 
 type Revision = Pick<Story, 'id' | 'revision'>;
 type Dispatch = Revision & WriterConfig & Partial<Pick<Story,
-  'dispatchMode' | 'directorMode' | 'subagentTier' | 'writerRole'>> & { harness: string; thread?: string; input?: string };
+  'dispatchMode' | 'directorMode' | 'subagentTier' | 'writerRole'>> & { harness: string; thread?: string; input?: string;
+  /** The final request as a Tavern Helper request hook left it, role-tagged; only with that switch on. */
+  promptParts?: unknown };
 type DirectorSetup = WriterConfig & {
   mode: 'create' | 'recover' | 'bind' | 'clear' | 'installRoles';
   thread?: string; harness?: string; launchId?: string; previousThread?: string;
@@ -124,7 +128,7 @@ type Configuration = Revision & AddonConfig & Partial<Pick<Story,
   'presetId' | 'lorebookIds' | 'embeddedLorebookEnabled' | 'personaId' | 'player' |
   'authorsNote' | 'authorsNoteEnabled' | 'authorsNoteDepth' | 'authorsNoteRole' | 'authorsNoteInterval' |
   'greetingIndex' | 'ejsEnabled' | 'richDisplayEnabled' |
-  'backgroundExecutor' | 'richBridgeEnabled' |
+  'backgroundExecutor' | 'richBridgeEnabled' | 'helperAccess' |
   'historyFloors' | 'summaryFloors' | 'summaryLength' | 'summaryPrompt' |
   'loreRecursion' | 'loreWholeWords' | 'unknownTagMode'>>;
 type Create = { json?: string; png?: string; player?: string; personaId?: string };
@@ -272,7 +276,7 @@ function privateDir(path: string) {
 }
 type Directed = Pending | BackgroundJob;
 type BackgroundMeta = Pick<BackgroundJob, 'targetOrdinal' | 'sheetUids' | 'inputHash' | 'taskId' | 'presetId' |
-  'imageTarget' | 'imageBase'>;
+  'imageTarget' | 'imageBase' | 'helperRequest'>;
 // An image job skips the analyzer's role and model and is delegated to the chosen image harness.
 type Delegate = { harness: Harness; model?: string; thinking?: string };
 function listedWriter(req: Directed, list: Reply) {
@@ -436,6 +440,8 @@ function helperSummary({ id, name, enabled, info, content }: TavernHelperScript)
   return { id: id!, name, enabled, info: info ?? '', bytes: Buffer.byteLength(content) };
 }
 
+const bridged = (s: Story) => s.richDisplayEnabled && s.richBridgeEnabled;
+
 // Only the reader may request this projection. No library, binding, provider or task objects.
 function helperPackage(s: Story, data: Library, preset: Preset | null, expanded: boolean) {
   const { card } = s;
@@ -445,11 +451,20 @@ function helperPackage(s: Story, data: Library, preset: Preset | null, expanded:
     return (items ?? []).filter(item => item.enabled === true).map(({ id, name, content, info, button, data }) =>
       ({ source, id, name, content, info, button, data }));
   }));
-  if (!expanded) return { scripts };
+  // A script's own saved variables, as the scopes Tavern Helper reads them. Not a resource grant:
+  // they are what these scripts wrote, and other cards' scopes stay out.
+  const store = data.helperVariables ?? {};
+  const refs = messageRefs(s);
+  const message: Record<number, Record<string, unknown>> = {};
+  for (const ref of refs) if (s.helperMessageVars?.[ref.key]) message[ref.id] = s.helperMessageVars[ref.key];
+  const variables = { global: store.global ?? {}, character: store.character?.[s.cardId] ?? {},
+    script: Object.fromEntries(scripts.flatMap(item => store.script?.[item.id] ? [[item.id, store.script[item.id]]] : [])),
+    extension: store.extension ?? {}, message, jsonKeys: s.helperJsonKeys ?? [] };
+  if (!expanded) return { scripts, variables };
   const { books, persona, globalRegex } = resources(s, data);
   const embedded = s.embeddedLorebookEnabled && card.embeddedLorebook;
   const { description, personality, scenario, firstMessage, alternateGreetings, messageExample, tags } = card;
-  return { scripts, persona, character: { description, personality, scenario, firstMessage, alternateGreetings, messageExample, tags },
+  return { scripts, variables, persona, character: { description, personality, scenario, firstMessage, alternateGreetings, messageExample, tags },
     preset: preset && { name: preset.name, prompts: preset.prompts, settings: preset.samplingMeta,
       variables: (preset.extensions?.tavern_helper as { variables?: unknown })?.variables },
     regex: { global: globalRegex, preset: preset?.regexScripts ?? [], character: card.regexScripts ?? [] },
@@ -479,7 +494,8 @@ function helperView(s: Story, data: Library, preset: Preset | null) {
     activeHelperScripts.push(item);
     budget -= bytes;
   }
-  return { ...summary, activeHelperScripts, helperKey: helperDigest(active),
+  return { ...summary, activeHelperScripts, helperKey: helperDigest(active), helperAccess: helperAccessOf(s.helperAccess),
+    ...(s.helperJsonKeys?.length && { helperJsonKeys: s.helperJsonKeys }),
     helperMessageCount: s.floors.reduce((n, f) => n + floorMessages(f), 1),
     helperPresetName: preset?.name ?? '' };
 }
@@ -497,6 +513,8 @@ export class Studio {
   private readonly workspaceDir: string;
   private readonly handoffDir: string;
   private readonly externalRuns = new ExternalRuns();
+  /** Finished helper generations, until the reader collects them. Never written to disk. */
+  private readonly helperResults = new Map<string, { id: string; request: string; text: string }>();
   constructor(private readonly dir: string, private run: Runner = cli(), private codexhostDir?: string,
     private proxy: ProxyFn = proxyChatApi) {
     mkdirSync(dir,{recursive:true});
@@ -1097,6 +1115,7 @@ export class Studio {
     if (p.ejsEnabled !== undefined) next.ejsEnabled = flag(p.ejsEnabled);
     if (p.richDisplayEnabled !== undefined) next.richDisplayEnabled = flag(p.richDisplayEnabled);
     if (p.richBridgeEnabled !== undefined) next.richBridgeEnabled = flag(p.richBridgeEnabled);
+    if (p.helperAccess !== undefined) next.helperAccess = helperAccessOf(p.helperAccess, true);
     if (p.backgroundExecutor !== undefined) {
       if (p.backgroundExecutor !== 'director' && p.backgroundExecutor !== 'external_api') throw Error('后台执行器无效。');
       next.backgroundExecutor = p.backgroundExecutor;
@@ -1251,6 +1270,219 @@ export class Studio {
     const result = checkedResponse(this.view(next));
     this.save(next);
     return result;
+  }
+  // ---------- Tavern Helper writes. The reader checks each request against the story's switches and
+  // asks the player where a switch is off; the backend checks the same switches again.
+  private helperWrite(p: Revision & { reviewed?: unknown }, story = true) {
+    const s = story ? this.idle(p) : this.get(p);
+    if (!bridged(s)) throw Error('本故事没有启用酒馆助手。');
+    if (!story && s.revision !== p.revision) throw Error('周目已更新，请刷新。');
+    if (!helperAccessOf(s.helperAccess).directWrite && p.reviewed !== true) throw Error('这项修改需要你确认后才能保存。');
+    return s;
+  }
+  /** Variables in every scope a Tavern Helper script can write. Library scopes need no idle story. */
+  helperStore(p: Revision & { scope: string; scopeId?: unknown; messageId?: unknown; value: unknown; reviewed?: unknown }) {
+    const library = ['global', 'character', 'script', 'extension'].includes(p.scope);
+    if (library) {
+      const s = this.get(p);
+      if (!bridged(s)) throw Error('本故事没有启用酒馆助手。');
+      if (p.scope === 'character' && p.scopeId !== s.cardId) throw Error('只能写入当前角色的变量。');
+      if (p.scope === 'script' && !helperPackage(s, this.data, resources(s, this.data).preset, false).scripts
+        .some(item => item.id === p.scopeId)) throw Error('脚本不存在或未启用。');
+      this.updateLibrary({ helperVariables: storeLibraryVariables(this.data.helperVariables, p.scope, p.scopeId, p.value) });
+      return { stored: true };
+    }
+    if (p.scope === 'preset') {
+      const s = this.helperWrite(p, false);
+      const preset = resources(s, this.data).preset;
+      if (!preset) throw Error('本故事没有使用预设。');
+      const variables = plainVariables(p.value, '预设变量');
+      const helper = { ...(preset.extensions?.tavern_helper as Record<string, unknown> | undefined), variables };
+      this.savePreset(preset, { ...preset, extensions: { ...preset.extensions, tavern_helper: helper } });
+      return { stored: true };
+    }
+    const s = this.helperWrite(p);
+    const value = plainVariables(p.value, '助手变量');
+    if (p.scope === 'chat') {
+      const next = { ...s, revision: s.revision + 1, ...chatVariablesFrom(value, s.chatVariables) };
+      this.checkInitialView(next, this.data);
+      return this.save(next);
+    }
+    if (p.scope !== 'message') throw Error('变量作用域无效。');
+    const ref = messageRefs(s).find(r => r.id === p.messageId);
+    if (!ref) throw Error('消息不存在。');
+    const { stat_data, ...rest } = value;
+    const vars = { ...s.helperMessageVars };
+    for (const key of Object.keys(vars)) if (!messageRefs(s).some(r => r.key === key)) delete vars[key];
+    if (Object.keys(rest).length) vars[ref.key] = rest;
+    else delete vars[ref.key];
+    if (Buffer.byteLength(JSON.stringify(vars)) > 1024 * 1024) throw Error('消息变量合计超过 1 MiB。');
+    let next: Story = { ...s, revision: s.revision + 1, helperMessageVars: vars };
+    if (stat_data !== undefined && ref.part !== 'u') {
+      const state = checkedState(stat_data as Story['initState']);
+      if (ref.part === 'opening') {
+        if (s.floors.length) throw Error('已有楼层后不能改写开场时的状态。');
+        next = { ...next, initState: state };
+        this.checkInitialView(next, this.data);
+      } else {
+        const i = ref.floor - 1, floor = s.floors[i], index = floor.activeCandidate ?? 0;
+        const candidates = candidatesOf(floor).slice();
+        candidates[index] = { ...candidates[index], state };
+        const floors = s.floors.slice();
+        floors[i] = activateCandidate(floor, candidates, index);
+        next = { ...next, floors };
+      }
+    }
+    return this.save(next);
+  }
+  /** One message operation, as SillyTavern counts messages; see applyMessageOp. */
+  helperMessages(p: Revision & { change: unknown; reviewed?: unknown }) {
+    const s = this.helperWrite(p);
+    const greetings = 1 + (s.card.alternateGreetings?.length ?? 0);
+    const edit = applyMessageOp(s, p.change as MessageOp, greetings, raw => narrative(raw));
+    if (edit.greetingIndex !== undefined) return this.configure({ id: s.id, revision: s.revision, greetingIndex: edit.greetingIndex });
+    if (edit.floors === s.floors) return s;
+    const keys = new Set(messageRefs({ floors: edit.floors }).map(r => r.key));
+    const vars = Object.fromEntries(Object.entries(s.helperMessageVars ?? {}).filter(([key]) => keys.has(key)));
+    const next = { ...s, revision: s.revision + 1, floors: edit.floors, bindings: {}, helperMessageVars: vars };
+    if (jsonBytes(next) > 64 * 1024 * 1024) throw Error('存档过大。');
+    return this.saveFloors(next, edit.unchanged);
+  }
+  private helperBook(s: Story, name: unknown) {
+    if (typeof name !== 'string' || !name.trim()) throw Error('请指定世界书名称。');
+    const embedded = s.card.embeddedLorebook;
+    if (embedded && embedded.name === name) return { embedded: true as const, book: embedded };
+    const book = this.data.lorebooks.find(b => b.name === name);
+    if (!book) throw Error('世界书不存在：' + name.slice(0, 80));
+    return { embedded: false as const, book };
+  }
+  async helperWorldbook(p: Revision & { op: string; name?: unknown; entries?: unknown; primary?: unknown;
+    additional?: unknown; reviewed?: unknown }) {
+    const entriesOf = (raw: unknown, old: Lorebook['entries']) => {
+      if (!Array.isArray(raw) || raw.length > 5000) throw Error('世界书条目必须是不超过 5000 条的列表。');
+      const byUid = new Map(old.map(e => [String(e.uid), e]));
+      const seen = new Set<string>();
+      return raw.map(item => {
+        const uid = item && typeof item === 'object' && 'uid' in item ? String((item as { uid: unknown }).uid) : '';
+        const entry = loreEntryFrom(item, uid && !seen.has(uid) ? byUid.get(uid) : undefined);
+        if (seen.has(entry.uid)) entry.uid = randomUUID();
+        seen.add(entry.uid);
+        return entry;
+      });
+    };
+    if (p.op === 'bind') {
+      const s = this.helperWrite(p);
+      const additional = Array.isArray(p.additional) ? p.additional : [];
+      if (additional.length > 64) throw Error('最多绑定 64 本世界书。');
+      const ids = [...new Set(additional.map(name => {
+        const book = this.data.lorebooks.find(b => b.name === name);
+        if (!book) throw Error('世界书不存在：' + String(name).slice(0, 80));
+        return book.id;
+      }))];
+      const embedded = p.primary === undefined ? s.embeddedLorebookEnabled
+        : p.primary !== null && p.primary === s.card.embeddedLorebook?.name;
+      return this.configure({ id: s.id, revision: s.revision, lorebookIds: ids, embeddedLorebookEnabled: embedded });
+    }
+    if (p.op === 'replace') {
+      const s = this.helperWrite(p, false);
+      const { embedded, book } = this.helperBook(s, p.name);
+      const next = { ...book, entries: entriesOf(p.entries, book.entries) };
+      checkSize(next, '世界书');
+      if (embedded) return { stored: true, view: await this.saveCard(this.helperWrite(p), { ...s.card, embeddedLorebook: next }) };
+      this.updateLibrary({ lorebooks: this.data.lorebooks.map(b => b === book ? next : b) });
+      return { stored: true };
+    }
+    if (p.op === 'create') {
+      this.helperWrite(p, false);
+      const name = editors.bookName(String(p.name ?? ''));
+      if (this.data.lorebooks.some(b => b.name === name)) throw Error('已有同名世界书。');
+      const book = parseLorebookJson({}, name, randomUUID());
+      book.name = name;
+      const next = { ...book, entries: entriesOf(p.entries ?? [], []) };
+      checkSize(next, '世界书');
+      this.updateLibrary({ lorebooks: [...this.data.lorebooks, next] });
+      return { stored: true };
+    }
+    if (p.op === 'delete') {
+      const s = this.helperWrite(p, false);
+      const { embedded, book } = this.helperBook(s, p.name);
+      if (embedded) throw Error('角色卡内置世界书不能删除。');
+      this.deleteLorebook({ id: book.id });
+      return { stored: true };
+    }
+    throw Error('世界书操作无效。');
+  }
+  helperPreset(p: Revision & { op: string; name?: unknown; preset?: unknown; reviewed?: unknown }) {
+    const s = p.op === 'load' ? this.helperWrite(p) : this.helperWrite(p, false);
+    const named = (name: unknown) => {
+      const preset = name === 'in_use' ? resources(s, this.data).preset : this.data.presets.find(x => x.name === name);
+      if (!preset) throw Error('预设不存在：' + String(name).slice(0, 80));
+      return preset;
+    };
+    const build = (raw: unknown, old?: Preset): Preset => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw Error('预设内容无效。');
+      const v = raw as { prompts?: unknown; prompts_unused?: unknown; settings?: unknown };
+      const previous = new Map((old?.prompts ?? []).map(x => [x.identifier, x]));
+      const list = (items: unknown, unused: boolean) => {
+        if (items === undefined) return [];
+        if (!Array.isArray(items) || items.length > 2000) throw Error('预设条目必须是列表。');
+        return items.map(item => {
+          const id = item && typeof item === 'object' ? String((item as { id?: unknown; identifier?: unknown }).id
+            ?? (item as { identifier?: unknown }).identifier ?? '') : '';
+          const prompt = presetPromptFrom(item, previous.get(id));
+          return unused ? { ...prompt, unused: true } : { ...prompt, unused: undefined };
+        });
+      };
+      const prompts = v.prompts === undefined && old ? old.prompts : [...list(v.prompts, false), ...list(v.prompts_unused, true)];
+      const samplingMeta = v.settings === undefined ? old?.samplingMeta ?? {} : plainVariables(v.settings, '预设参数');
+      return { ...(old ?? { id: randomUUID(), name: '', regexScripts: [], importedAt: new Date().toISOString() }),
+        prompts: prompts.map(x => (x.unused ? x : (({ unused, ...rest }) => rest)(x)) as Preset['prompts'][number]), samplingMeta } as Preset;
+    };
+    if (p.op === 'replace') {
+      const preset = named(p.name ?? 'in_use');
+      this.savePreset(preset, build(p.preset, preset));
+      return { stored: true };
+    }
+    if (p.op === 'create') {
+      const name = typeof p.name === 'string' ? [...p.name.trim()].slice(0, 120).join('') : '';
+      if (!name || name === 'in_use' || this.data.presets.some(x => x.name === name)) throw Error('预设名无效或已存在。');
+      const preset = { ...build(p.preset ?? { prompts: [] }), name };
+      checkSize(preset, '预设');
+      this.updateLibrary({ presets: [...this.data.presets, preset] });
+      return { stored: true };
+    }
+    if (p.op === 'delete') {
+      this.deletePreset({ id: named(p.name).id });
+      return { stored: true };
+    }
+    if (p.op === 'load') return this.configure({ id: s.id, revision: s.revision, presetId: named(p.name).id });
+    throw Error('预设操作无效。');
+  }
+  /** generate() / generateRaw(): one request through the story's background executor. */
+  async helperGenerate(p: Revision & { messages: unknown; request: unknown }) {
+    const run = rpcRunner(this.run), s = this.idle(p);
+    if (!bridged(s)) throw Error('本故事没有启用酒馆助手。');
+    if (!helperAccessOf(s.helperAccess).generate) throw Error('本故事没有允许脚本发起生成，请在「本故事」的酒馆助手权限里打开。');
+    if (typeof p.request !== 'string' || !/^[\w.:-]{1,80}$/.test(p.request)) throw Error('生成请求编号无效。');
+    const messages: ChatPart[] = chatParts(p.messages);
+    const prompt = generationTask(messages);
+    if (Buffer.byteLength(prompt) > REPLY_LIMIT) throw Error('生成请求超过 256 KiB，请精简。');
+    let delegate: Delegate | undefined;
+    if (s.backgroundExecutor !== 'external_api') {
+      const director = this.data.director;
+      if (!director) throw Error('请先启动或绑定酒馆导演会话。');
+      const h = director.harness, saved = s.writerModels[h], shared = this.data.writerDefaults[h];
+      const config = saved?.model || saved?.thinking ? saved : shared;
+      delegate = { harness: h, model: config?.model, thinking: config?.thinking };
+    }
+    return this.dispatchBackground(s, 'helper_gen', '酒馆助手生成', { prompt, messages },
+      { helperRequest: p.request }, run, delegate);
+  }
+  helperGenerateResult(p: Ref & { key: unknown }) {
+    const hit = typeof p.key === 'string' ? this.helperResults.get(p.key) : undefined;
+    if (!hit || hit.id !== p.id) throw Error('生成结果已取走或已过期。');
+    this.helperResults.delete(p.key as string);
+    return { request: hit.request, text: hit.text };
   }
   getCard(p: Ref) { return editors.cardDetail(this.get(p).card); }
   getEmbedded(p: Ref) { return { ...lorebookDetail(embeddedBook(this.get(p))), id: 'embedded' }; }
@@ -1444,14 +1676,30 @@ export class Studio {
   start(p: Selection) { return this.dispatch(p, 'append'); }
   regenerate(p: Dispatch) { return this.dispatch(p, 'regenerate'); }
   private async composeTurn(s: Story, input: string, retry: boolean,
-    budget: { fillHistory?: boolean; byteLimit?: number } = {}) {
+    budget: { fillHistory?: boolean; byteLimit?: number } = {}, override?: unknown) {
     const historyFloors = retry ? s.floors.slice(0, -1) : s.floors;
     await this.ensureEjsForStory(s);
     const memory = this.memory(s, input);
     const composed = composePrompt(s, input, this.data, {
       ...memory, ...budget, historyFloors, baseState: historyFloors.at(-1)?.state ?? s.initState,
     });
+    if (override !== undefined) {
+      if (!bridged(s) || !helperAccessOf(s.helperAccess).requestHook) throw Error('本故事没有允许脚本改写请求。');
+      Object.assign(composed, promptFromParts(s, chatParts(override, 512 * 1024), budget.byteLimit));
+    }
     return { ...composed, takeover: tableTakesOver(s, memory) };
+  }
+  /** The turn's request as role-tagged parts, before it is sent: what a request hook may rewrite. */
+  async helperRequest(p: Dispatch & { regenerate?: boolean }) {
+    const s = this.idle(p);
+    const access = helperAccessOf(s.helperAccess);
+    if (!bridged(s) || !(access.requestHook || access.generate)) throw Error('本故事没有允许脚本读取请求。');
+    const retry = p.regenerate === true;
+    if (retry && !s.floors.length) throw Error('暂无可重抽的楼层。');
+    const input = retry ? s.floors.at(-1)!.input : editedText(p.input ?? '', 64, '行动');
+    const director = p.dispatchMode === 'director' || (!p.thread && s.dispatchMode === 'director');
+    const { parts, matchedLore } = await this.composeTurn(s, input, retry, director ? this.writerBudget(s, p) : {});
+    return { id: s.id, revision: s.revision, parts, matchedLore: matchedLore.length };
   }
   private async dispatch(p: Dispatch, mode: 'append' | 'regenerate') {
     const run = rpcRunner(this.run);
@@ -1463,7 +1711,7 @@ export class Studio {
     if (p.dispatchMode === 'director' || (!p.thread && s.dispatchMode === 'director'))
       return this.dispatchDirector(s, p, h, mode, input, run);
     if (!binding || binding.thread!==localThreadId(p.thread)) throw Error('请先绑定专用会话。');
-    const { prompt, matchedLore } = await this.composeTurn(s, input, retry);
+    const { prompt, matchedLore } = await this.composeTurn(s, input, retry, {}, p.promptParts);
     const current=await run(['thread','read',binding.thread]);
     check(current,h,binding.thread);
     if (this.get(p)!==s || current.status!=='completed' || current.turn?.turnId!==binding.cursor)
@@ -1513,7 +1761,7 @@ export class Studio {
       thinking: p.thinking ?? fallback?.thinking,
     });
     const { prompt, matchedLore, takeover } = await this.composeTurn(s, input, mode === 'regenerate',
-      this.writerBudget(s, p));
+      this.writerBudget(s, p), p.promptParts);
     // Inline the managed writer during takeover so thread delegation cannot append its static summary rule again.
     const inlineWriter = takeover && writerRole === 'story-writer';
     let instructions = tier || inlineWriter ? readRoleInstructions(writerRole, this.codexhostDir) : '';
@@ -1603,11 +1851,12 @@ export class Studio {
       directive = `[TAVERN_SUBAGENT_DISPATCH] turnKey=${key} tier=${tier} taskFile=${taskFile} outFile=${outFile}\n` +
         '请按 story-director 原生子代理模式派发分析子代理并写完立刻销毁，不要读取 taskFile 或 outFile，不要自行产出结果。';
     } else if (delegate) {
-      job.writerTaskName = '酒馆配图-' + key.slice(0, 8);
+      const what = kind === 'image_gen' ? '配图' : '助手';
+      job.writerTaskName = '酒馆' + what + '-' + key.slice(0, 8);
       directive = `[TAVERN_DISPATCH] turnKey=${key} role=none harness=${delegate.harness}` +
         ` model=${delegate.model ?? 'default'} thinking=${delegate.thinking ?? 'default'}` +
         ` taskName=${job.writerTaskName} cwd=${this.workspaceDir} taskFile=${taskFile}\n` +
-        '请按 story-director 规则直接派发该配图子会话，不要读取 taskFile，不要自行产出结果。';
+        `请按 story-director 规则直接派发该${what}子会话，不要读取 taskFile，不要自行产出结果。`;
     } else {
       job.writerTaskName = '酒馆分析-' + key.slice(0, 8);
       const bg = this.backgroundModel(harness, director);
@@ -1826,6 +2075,17 @@ export class Studio {
         this.removeHandoff(req);
         this.collectImages();
         return story;
+      }
+      if (req.kind === 'helper_gen') {
+        const text = raw.trim();
+        if (!text) throw Error('模型没有返回内容。');
+        this.helperResults.set(req.key, { id: current.id, request: req.helperRequest ?? '', text });
+        while (this.helperResults.size > 16) this.helperResults.delete(this.helperResults.keys().next().value!);
+        completed = { kind: req.kind, label: req.label, key: req.key, request: req.helperRequest ?? '', summary: '脚本的生成请求已完成。' };
+        const saved = this.save({ ...current, backgroundJob: undefined });
+        if (req.executor === 'external_api') this.externalRuns.take(req.key);
+        else this.removeHandoff(req);
+        return saved;
       }
       const next = { ...current, backgroundJob: undefined, revision: current.revision + 1 };
       const { kind, label, targetOrdinal, sheetUids, inputHash, taskId, presetId } = req;
@@ -2448,6 +2708,17 @@ export function activate(ctx: Context) {
   register('externalApi.testModels', studio.testExternalModels);
   register('helper.chunk', studio.helperChunk);
   registerStory('helper.vars', studio.helperVars);
+  // A story that changed goes back as its view; a library-only write as a plain receipt.
+  const storyOr = (value: unknown) => value && typeof value === 'object' && 'bindings' in value && 'card' in value
+    ? studio.view(value as Story) : value;
+  const storyOrAsync = async (value: unknown) => storyOr(await value);
+  registerStory('helper.store', studio.helperStore, storyOr);
+  registerStory('helper.messages', studio.helperMessages, storyOr);
+  registerStory('helper.worldbook', studio.helperWorldbook, storyOrAsync);
+  registerStory('helper.preset', studio.helperPreset, storyOr);
+  registerStory('helper.request', studio.helperRequest);
+  registerStory('helper.generate', studio.helperGenerate, storyOrAsync);
+  register('helper.generateResult', studio.helperGenerateResult);
   register('helper.list', studio.helperList);
   register('helper.save', studio.saveHelper);
   register('helper.toggle', studio.toggleHelper);

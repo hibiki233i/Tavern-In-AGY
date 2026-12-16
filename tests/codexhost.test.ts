@@ -618,10 +618,10 @@ function ordered(text: string, parts: string[]) {
   }
 }
 
-it('exposes all 107 Host RPCs and initializes private JSON files', async () => {
+it('exposes all 114 Host RPCs and initializes private JSON files', async () => {
   const { dir } = fixture();
   const { names, call } = api(dir);
-  expect(names).toHaveLength(107);
+  expect(names).toHaveLength(114);
   expect(names.sort()).toEqual([
     'card.page', 'card.cover', 'card.favorite', 'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
     'catalog', 'previewDetail', 'story.configure', 'preset.import', 'preset.get', 'preset.togglePrompt',
@@ -638,7 +638,8 @@ it('exposes all 107 Host RPCs and initializes private JSON files', async () => {
     'analyzer.toggleEntry', 'analyzer.deleteEntry', 'analyzer.rollback', 'analyzer.runStart',
     'bg.sync', 'bg.stop', 'bg.discard',
     'externalApi.get', 'externalApi.save', 'externalApi.testModels',
-    'helper.chunk', 'helper.vars', 'helper.list', 'helper.save', 'helper.toggle', 'helper.delete', 'story.toggleCardHelper',
+    'helper.chunk', 'helper.vars', 'helper.store', 'helper.messages', 'helper.worldbook', 'helper.preset',
+    'helper.request', 'helper.generate', 'helper.generateResult', 'helper.list', 'helper.save', 'helper.toggle', 'helper.delete', 'story.toggleCardHelper',
     'filter.preview', 'vars.set', 'vars.delete', 'vars.clear',
     'lorebook.create', 'lorebook.saveEntry', 'lorebook.deleteEntry', 'card.get', 'card.update',
     'card.lorebook.get', 'card.lorebook.saveEntry', 'card.lorebook.toggleEntry', 'card.lorebook.deleteEntry',
@@ -3954,4 +3955,161 @@ it('validates and commits reviewed chat variables atomically, preserving protect
   await replace({ a: '1', _keep: 'forged', $meta: 'no' });
   await expect(replace({})).rejects.toThrow(/刷新/);
   expect((await api(dir).call('get', on)).chatVariables).toEqual({ _keep: 'original', a: '1' });
+});
+
+// ---------- Tavern Helper parity: generation, request hook, persisted scopes and writes
+
+async function helperStory(access?: Record<string, unknown>) {
+  const f = await twoFloors();
+  const s = f.studio.configure({ ...f.cc, richDisplayEnabled: true, richBridgeEnabled: true,
+    ...(access && { helperAccess: access }) });
+  return { ...f, ref: { id: s.id, revision: s.revision } };
+}
+
+it('keeps every helper switch off until a story turns it on, and validates the switches', async () => {
+  const { studio, ref } = await helperStory();
+  expect(studio.view(studio.get(ref))).toMatchObject({ helperAccess: { generate: false, directWrite: false,
+    requestHook: false, toolCalls: false, network: false, networkHosts: [], hostDom: false, keepAlive: false } });
+  expect(() => studio.configure({ ...ref, helperAccess: { generate: 'yes' } as never })).toThrow(/权限/);
+  expect(() => studio.configure({ ...ref, helperAccess: { networkHosts: ['http://evil/'] } as never })).toThrow(/联网地址/);
+  const on = studio.configure({ ...ref, helperAccess: { network: true, networkHosts: ['https://cdn.jsdelivr.net/', '*.esm.sh'] } as never });
+  expect(studio.view(on).helperAccess).toMatchObject({ network: true, networkHosts: ['cdn.jsdelivr.net', '*.esm.sh'], generate: false });
+  await expect(studio.helperGenerate({ ...studio.get(ref), messages: [{ role: 'user', content: 'hi' }], request: 'r1' }))
+    .rejects.toThrow(/允许脚本发起生成/);
+  expect(() => studio.helperMessages({ ...studio.get(ref), change: { op: 'delete', ids: [4] } })).toThrow(/确认/);
+});
+
+it('returns the real request as role-tagged parts and sends a hook-rewritten request only with that switch on', async () => {
+  const { studio, ref, cc, sent, finish } = await helperStory();
+  await expect(studio.helperRequest({ ...cc, ...ref, input: '问路' })).rejects.toThrow(/读取请求/);
+  await expect(studio.start({ ...cc, ...ref, input: '问路', promptParts: [{ role: 'system', content: 'x' }] })).rejects.toThrow(/改写请求/);
+  const on = studio.configure({ ...ref, helperAccess: { requestHook: true } });
+  const request = await studio.helperRequest({ ...cc, id: on.id, revision: on.revision, input: '问路' });
+  const prompt = studio.preview({ ...cc, id: on.id, revision: on.revision, input: '问路' });
+  expect(request.parts.map((p: any) => p.content).join('\n')).toBe(prompt);
+  expect(request.parts.find((p: any) => p.content.endsWith('：问路'))).toMatchObject({ role: 'user' });
+  expect(request.parts.filter((p: any) => p.role === 'assistant').map((p: any) => p.content.split('：')[1]))
+    .toEqual(['初见。', '旧航线。']);
+  const parts = [...request.parts, { role: 'system', content: '【脚本注入】请提到灯塔。' }];
+  await expect(studio.start({ ...cc, id: on.id, revision: on.revision, input: '问路', promptParts: [{ role: 'tool', content: 'x' }] }))
+    .rejects.toThrow(/格式/);
+  await studio.start({ ...cc, id: on.id, revision: on.revision, input: '问路', promptParts: parts });
+  expect(sent.at(-1)).toBe(prompt + '\n【脚本注入】请提到灯塔。');
+  finish(cc.thread, '灯塔亮了。');
+  await studio.sync(cc);
+});
+
+it('runs a helper generation through the background executor and hands the text over once', async () => {
+  const { dir, studio: base, ref } = await helperStory({ generate: true });
+  const proxy = vi.fn<ProxyFn>().mockResolvedValueOnce(chatReply('脚本要的回答'));
+  const studio = new Studio(dir, vi.fn<Runner>(), undefined, proxy);
+  void base;
+  studio.saveExternalApi({ settings: externalSettings, apiKey: privateKey });
+  const s = studio.configure({ ...ref, backgroundExecutor: 'external_api' });
+  await expect(studio.helperGenerate({ ...s, messages: [], request: 'r1' })).rejects.toThrow(/消息/);
+  await expect(studio.helperGenerate({ ...s, messages: [{ role: 'user', content: 'hi' }], request: '<bad>' })).rejects.toThrow(/编号/);
+  const job = studio.view(await studio.helperGenerate({ ...s, messages: [{ role: 'system', content: '设定' },
+    { role: 'user', content: '天气如何' }], request: 'r1' })).backgroundJob!;
+  expect(job).toMatchObject({ kind: 'helper_gen', executor: 'external_api', helperRequest: 'r1' });
+  let done: any;
+  await vi.waitFor(async () => { done = await studio.syncBackground(ref); expect(done.completed).toBeTruthy(); });
+  expect(done.completed).toMatchObject({ kind: 'helper_gen', request: 'r1', key: job.key });
+  expect(done.view.revision).toBe(s.revision);
+  expect((proxy.mock.calls[0][0].payload as any).messages).toEqual([{ role: 'system', content: '设定' }, { role: 'user', content: '天气如何' }]);
+  expect(studio.helperGenerateResult({ id: ref.id, key: job.key })).toEqual({ request: 'r1', text: '脚本要的回答' });
+  expect(() => studio.helperGenerateResult({ id: ref.id, key: job.key })).toThrow(/已取走/);
+});
+
+it('dispatches a helper generation to the director as a plain worker with the writer model', async () => {
+  const f = directorFixture();
+  const { studio, selection } = f;
+  await f.setup();
+  const s = studio.configure({ ...selection, revision: 0, richDisplayEnabled: true, richBridgeEnabled: true,
+    helperAccess: { generate: true } });
+  const saved = await studio.helperGenerate({ ...s, messages: [{ role: 'user', content: '写一句诗' }], request: 'poem' });
+  expect(saved.backgroundJob).toMatchObject({ kind: 'helper_gen', helperRequest: 'poem' });
+  const directive = (f.run.mock.calls.findLast(c => c[0][1] === 'send')![1]) as string;
+  expect(directive).toMatch(/role=none harness=antigravity .*taskName=酒馆助手-/);
+  const task = readFileSync(join(f.handoff, saved.backgroundJob!.handoffFile!), 'utf8');
+  expect(task).toContain('【用户】\n写一句诗');
+});
+
+it('persists library, chat and message helper scopes and puts them back into the helper bundle', async () => {
+  const { dir, studio, ref } = await helperStory();
+  const s = studio.get(ref);
+  expect(studio.helperStore({ ...ref, scope: 'global', value: { theme: 'dark', n: 1 } })).toEqual({ stored: true });
+  expect(studio.helperStore({ ...ref, scope: 'character', scopeId: s.cardId, value: { met: true } })).toEqual({ stored: true });
+  expect(() => studio.helperStore({ ...ref, scope: 'character', scopeId: 'other', value: {} })).toThrow(/当前角色/);
+  expect(() => studio.helperStore({ ...ref, scope: 'script', scopeId: 'nope', value: {} })).toThrow(/脚本/);
+  expect(() => studio.helperStore({ ...ref, scope: 'global', value: { big: 'x'.repeat(70 * 1024) } })).toThrow(/64 KiB/);
+  expect(() => studio.helperStore({ ...ref, scope: 'chat', value: { a: 1 } })).toThrow(/确认/);
+  const chat = studio.helperStore({ ...ref, scope: 'chat', value: { mood: 'calm', count: 3, list: [1, 2] }, reviewed: true }) as any;
+  expect(chat.chatVariables).toMatchObject({ mood: 'calm', count: '3', list: '[1,2]' });
+  expect(chat.helperJsonKeys).toEqual(['count', 'list']);
+  const message = studio.helperStore({ id: chat.id, revision: chat.revision, scope: 'message', messageId: 4,
+    value: { note: '旁白', stat_data: { 票: 9 } }, reviewed: true }) as any;
+  expect(message.floors[1].state).toEqual({ 票: 9 });
+  expect(message.helperMessageVars).toEqual({ [message.floors[1].key + ':a']: { note: '旁白' } });
+  const fresh = new Studio(dir, vi.fn<Runner>());
+  const view = fresh.view(fresh.get(ref));
+  expect(view.helperJsonKeys).toEqual(['count', 'list']);
+  const part = fresh.helperChunk({ ...ref, revision: message.revision, key: view.helperKey!, offset: 0 });
+  const bundle = JSON.parse(Buffer.from(part.data, 'base64').toString());
+  expect(bundle.variables).toMatchObject({ global: { theme: 'dark', n: 1 }, character: { met: true },
+    message: { 4: { note: '旁白' } }, jsonKeys: ['count', 'list'] });
+});
+
+it('edits, creates, deletes and swipes messages as floors, keeping untouched floors as they were', async () => {
+  const { studio, ref } = await helperStory({ directWrite: true });
+  const s0 = studio.get(ref);
+  const op = (change: unknown) => studio.helperMessages({ ...studio.get(ref), change });
+  const edited = op({ op: 'set', id: 4, message: '新航线。' });
+  expect(edited.floors[1].text).toBe('新航线。');
+  expect(edited.floors[0]).toBe(s0.floors[0]);
+  const swiped = op({ op: 'set', id: 4, swipes: ['甲。', '新航线。'], swipeId: 0 });
+  expect(swiped.floors[1]).toMatchObject({ text: '甲。', activeCandidate: 0 });
+  expect(swiped.floors[1].candidates!.map(c => c.text)).toEqual(['甲。', '新航线。']);
+  const created = op({ op: 'create', messages: [{ role: 'user', message: '靠岸' }, { role: 'assistant', message: '船停了。' }] });
+  expect(created.floors).toHaveLength(3);
+  expect(created.floors[2]).toMatchObject({ input: '靠岸', text: '船停了。', imported: true });
+  expect(created.floors[2].state).toEqual(created.floors[1].state);
+  expect(() => op({ op: 'create', messages: [{ role: 'user', message: '只说一句' }] })).toThrow(/最后一条/);
+  expect(() => op({ op: 'delete', ids: [0] })).toThrow(/开场白/);
+  expect(() => op({ op: 'set', id: 0, message: 'x' })).toThrow(/开场白/);
+  const inserted = op({ op: 'create', before: 3, messages: [{ role: 'assistant', message: '插叙。' }] });
+  expect(inserted.floors.map(f => [f.input, f.text])).toEqual([['查看船票', '初见。'], ['', '插叙。'], ['登船', '甲。'], ['靠岸', '船停了。']]);
+  const deleted = op({ op: 'delete', ids: [3] });
+  expect(deleted.floors.map(f => [f.input, f.text])).toEqual([['查看船票', '初见。'], ['登船', '甲。'], ['靠岸', '船停了。']]);
+  expect(deleted.floors[0]).toBe(s0.floors[0]);
+  expect(deleted.floors[1]).toMatchObject({ key: s0.floors[1].key, input: '登船' });
+});
+
+it('writes worldbooks and presets in the Tavern Helper shapes, and binds them to the story', async () => {
+  const { studio, ref } = await helperStory({ directWrite: true });
+  const book = studio.importLorebook({ json: JSON.stringify({ entries: { 0: { uid: 0, key: ['旧'], content: '旧内容' } } }), name: '航海' });
+  const old = book.entries[0];
+  await studio.helperWorldbook({ ...studio.get(ref), op: 'replace', name: '航海', entries: [
+    { uid: old.uid, name: '灯塔', content: '灯塔在北岸。', strategy: { type: 'selective', keys: ['灯塔'],
+      keys_secondary: { logic: 'not_any', keys: ['夜'] } }, position: { type: 'at_depth', role: 'user', depth: 2, order: 5 } },
+    { name: '常驻', content: '总是在。', strategy: { type: 'constant', keys: [] }, position: { type: 'after_character_definition' } },
+  ] });
+  const saved = studio.getLorebook({ id: book.id }).entries;
+  expect(saved[0]).toMatchObject({ uid: old.uid, comment: '灯塔', keys: ['灯塔'], secondaryKeys: ['夜'], selectiveLogic: 2,
+    position: 'in_chat', depth: 2, role: 'user', order: 5, enabled: true });
+  expect(saved[1]).toMatchObject({ constant: true, position: 'after_char' });
+  await studio.helperWorldbook({ ...studio.get(ref), op: 'create', name: '新书', entries: [{ content: 'x', keys: ['k'] }] });
+  await expect(studio.helperWorldbook({ ...studio.get(ref), op: 'create', name: '新书' })).rejects.toThrow(/同名/);
+  const bound = await studio.helperWorldbook({ ...studio.get(ref), op: 'bind', additional: ['航海', '新书'] }) as any;
+  expect(bound.lorebookIds).toHaveLength(2);
+  const preset = studio.importPreset({ json: JSON.stringify({ name: 'P', prompts: [{ identifier: 'main', content: '主提示' }] }) });
+  const loaded = studio.helperPreset({ ...studio.get(ref), op: 'load', name: 'P' }) as any;
+  expect(loaded.presetId).toBe(preset.id);
+  studio.helperPreset({ ...studio.get(ref), op: 'replace', name: 'in_use', preset: { prompts: [
+    { id: 'main', content: '新主提示' }, { id: 'extra', name: '注入', role: 'user', content: '深度', position: { type: 'in_chat', depth: 1, order: 50 } },
+  ] } });
+  const prompts = studio.getPreset({ id: preset.id }).prompts;
+  expect(prompts.find(p => p.identifier === 'main')).toMatchObject({ content: '新主提示' });
+  expect(prompts.find(p => p.identifier === 'extra')).toMatchObject({ role: 'user', injectionPosition: 1, injectionDepth: 1, injectionOrder: 50 });
+  expect(studio.helperStore({ ...studio.get(ref), scope: 'preset', value: { v: 1 } })).toEqual({ stored: true });
+  expect((studio.getPreset({ id: preset.id }).extensions?.tavern_helper as any).variables).toEqual({ v: 1 });
 });

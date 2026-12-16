@@ -11,6 +11,7 @@ import { withHelperScriptIds } from '../core/helper-scripts.js';
 import { DEFAULT_EXTERNAL_API, normalizeExternalApi, type BackgroundExecutor, type ExternalApiSettings } from './external-api.js';
 import { ROLE_SLUG, SUBAGENT_TIERS, type SubagentTier } from './roles.js';
 import { IMAGE_ID } from './images.js';
+import { helperAccessOf, type HelperAccess, type HelperVariableStore } from './helper-host.js';
 
 export const harnesses = ['claude-code', 'antigravity', 'codex'] as const;
 export type Harness = typeof harnesses[number];
@@ -105,7 +106,7 @@ export function depthPromptOf(raw: unknown): DepthPrompt | undefined {
 }
 
 export type HostAnalyzerSettings = { enabled: boolean; activePresetId: string; autoTrigger: boolean };
-export type BackgroundJobKind = 'table_fill' | 'qrf_plan' | 'ruby_analyze' | 'image_gen';
+export type BackgroundJobKind = 'table_fill' | 'qrf_plan' | 'ruby_analyze' | 'image_gen' | 'helper_gen';
 export type ImageTarget = { kind: 'card' } | { kind: 'persona'; personaId: string } |
   { kind: 'floor'; floorKey: string; candidate: number };
 export type BackgroundJob = {
@@ -118,6 +119,8 @@ export type BackgroundJob = {
   inputHash?: string; taskId?: number; presetId?: string;
   /** An image job: what the picture is for, and the inbox name its agent was told to write. */
   imageTarget?: ImageTarget; imageBase?: string;
+  /** A Tavern Helper generate() call: the script's own request id, echoed back with the result. */
+  helperRequest?: string;
 };
 
 export type Story = {
@@ -138,6 +141,12 @@ export type Story = {
   promptPaddingConfig: PromptPaddingConfig;
   chatVariables: Record<string, string>;
   ejsEnabled: boolean; richDisplayEnabled: boolean; richBridgeEnabled: boolean;
+  /** What the Tavern Helper may do beyond the reviewed bridge. Absent means every switch is off. */
+  helperAccess?: HelperAccess;
+  /** Chat variables a helper stored as JSON (objects, numbers, booleans) rather than text. */
+  helperJsonKeys?: string[];
+  /** Message-scope helper variables, by message: 'opening', or a floor key with ':u' or ':a'. */
+  helperMessageVars?: Record<string, Record<string, unknown>>;
   id: string; revision: number; card: Card; player: string; floors: Floor[];
   bindings: Partial<Record<Harness, { thread: string; cursor: string }>>;
   pending?: Pending;
@@ -193,6 +202,8 @@ export type Library = {
   imageGen: ImageSettings;
   externalApi: ExternalApiSettings;
   helperScripts: (TavernHelperScript & { id: string })[];
+  /** Helper variables that outlive one story: global, per character card, per script and per extension. */
+  helperVariables?: HelperVariableStore;
   director?: DirectorBinding;
   presets: Preset[];
   lorebooks: Lorebook[];
@@ -380,6 +391,7 @@ export function readStories(file: string, warnings: string[] = []): Story[] {
     ...storyDefaults(), ...s, cardId: s.cardId || s.id,
     backgroundExecutor: s.backgroundExecutor === 'external_api' ? 'external_api' : 'director',
     richDisplayEnabled: s.richDisplayEnabled === true, richBridgeEnabled: s.richBridgeEnabled === true,
+    ...(s.helperAccess !== undefined && { helperAccess: helperAccessOf(s.helperAccess) }),
     sensitiveFilterConfig: resolveSensitiveWordFilterConfig(s.sensitiveFilterConfig),
     promptPaddingConfig: resolvePromptPaddingConfig(s.promptPaddingConfig),
     chatVariables: s.chatVariables ?? {},

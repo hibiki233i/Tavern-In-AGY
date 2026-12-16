@@ -149,6 +149,9 @@ export function tableTakesOver(s: Story, options: MemoryContext) {
     s.tableDbConfig.enabled && hasAnyDbDataRows(options.tableDbState);
 }
 
+export type PromptPart = { role: 'system' | 'user' | 'assistant'; content: string };
+const partRole = (role: unknown): PromptPart['role'] => role === 'user' || role === 'assistant' ? role : 'system';
+
 // fillHistory: without the memory plugin, take as many full floors as fit instead of the last 16.
 // Only for a writer that starts fresh each turn; a bound thread already holds every earlier prompt.
 // byteLimit: room left for this prompt when role instructions share its task file.
@@ -259,34 +262,46 @@ export function composePrompt(s: Story, input: string, library: Library,
   blocks.sort(compareInChatDepthBlocks);
   const padding = s.promptPaddingConfig.enabled ? buildPromptPaddingBlock(s.promptPaddingConfig).block : '';
   const head = [padding, '【人物与世界】' + card.name, settings, opening, '【近期剧情】'].filter(Boolean);
-  const tail = [
-    '【当前状态】', JSON.stringify(ctx.statData),
-    s.authorsNoteDepth === null ? noteText : '',
-    options.plotPlan?.planText.trim() ? '【本轮剧情细纲（QRF）】\n' + options.plotPlan.planText.trim() : '',
-    '【玩家行动】', player + '：' + action,
-    ...blocks.filter(b => b.depth <= 0).map(b => b.text),
-    compiled?.trailingPostBlocks.join('\n\n') || expand(card.postHistoryInstructions),
-    outputRules,
-    takeover ? '本轮由表格维护长期记忆，请省略楼层摘要。' : '',
-    s.memoryEnabled && !takeover ? summaryInstruction(s) : '',
-  ].filter(Boolean);
+  const sys = (content: string): PromptPart => ({ role: 'system', content });
+  const tailParts: PromptPart[] = [
+    sys('【当前状态】'), sys(JSON.stringify(ctx.statData)),
+    sys(s.authorsNoteDepth === null ? noteText : ''),
+    sys(options.plotPlan?.planText.trim() ? '【本轮剧情细纲（QRF）】\n' + options.plotPlan.planText.trim() : ''),
+    sys('【玩家行动】'), { role: 'user', content: player + '：' + action },
+    ...blocks.filter(b => b.depth <= 0).map(b => ({ role: partRole(b.role), content: b.text })),
+    sys(compiled?.trailingPostBlocks.join('\n\n') || expand(card.postHistoryInstructions)),
+    sys(outputRules),
+    sys(takeover ? '本轮由表格维护长期记忆，请省略楼层摘要。' : ''),
+    sys(s.memoryEnabled && !takeover ? summaryInstruction(s) : ''),
+  ];
+  const tail = tailParts.map(part => part.content).filter(Boolean);
   // A block at depth d sits before the d-th message from the end, counting this turn's action as the
   // first, as SillyTavern inserts in-chat prompts: depth 1 directly before the action section, deeper
   // ones between earlier messages, and any deeper than the history at its very top (TableDB's 9999).
   // Deepest first; an inserted block weighs nothing, and a shallower one never lands above it.
   const deep = blocks.filter(b => b.depth >= 1);
-  const withDepthBlocks = () => {
-    const units = [...history.slice(0, summaries).map(([text], i) => ({ text, weight: summaryWeights[i] })),
-      ...history.slice(summaries).flat().map(text => ({ text, weight: 1 }))];
+  type Unit = { text: string; weight: number; role: PromptPart['role'] };
+  const depthUnits = () => {
+    const units: Unit[] = [...history.slice(0, summaries).map(([text], i) => ({ text, weight: summaryWeights[i], role: 'system' as const })),
+      ...history.slice(summaries).flatMap(entry => entry.map((text, n) => ({ text, weight: 1,
+        role: entry.length === 2 && n === 0 ? 'user' as const : 'assistant' as const })))];
     let floor = 0;
     for (const block of deep) {
       let at = units.length;
       for (let left = block.depth - 1; left > 0 && at > floor;) left -= units[--at].weight;
-      units.splice(at, 0, { text: block.text, weight: 0 });
+      units.splice(at, 0, { text: block.text, weight: 0, role: partRole(block.role) });
       floor = at + 1;
     }
-    return units.map(unit => unit.text);
+    return units;
   };
+  const withDepthBlocks = () => depthUnits().map(unit => unit.text);
+  // The same prompt as role-tagged parts, before the sensitive filter: joined with newlines it is
+  // exactly that text. A Tavern Helper request hook edits these, and the Host joins them again.
+  const promptParts = (): PromptPart[] => [
+    ...head.map(content => ({ role: 'system' as const, content })),
+    ...depthUnits().map(({ text, role }) => ({ role, content: text })),
+    ...tailParts.filter(part => part.content),
+  ];
 
   // Drop the oldest floors that cannot fit before the exact loop below, which rebuilds the whole
   // prompt per floor: with a filled history that would be quadratic.
@@ -311,7 +326,7 @@ export function composePrompt(s: Story, input: string, library: Library,
     }
     const bytes = Buffer.byteLength(prompt);
     if (bytes <= limit) {
-      return { prompt, bytes, truncatedFloors: floors.length - history.length,
+      return { prompt, parts: promptParts(), bytes, truncatedFloors: floors.length - history.length,
         matchedLore, presetName: preset?.name ?? null, ejsEvaluated, filteredHitCount, paddingApplied: !!padding };
     }
     if (!history.length) throw Error(limit < PROMPT_LIMIT
@@ -322,6 +337,22 @@ export function composePrompt(s: Story, input: string, library: Library,
       summaryWeights.shift();
     }
   }
+}
+
+/** A prompt rewritten by a request hook: the parts joined again, then the story's own sensitive filter. */
+export function promptFromParts(s: Story, parts: PromptPart[], byteLimit = PROMPT_LIMIT) {
+  let prompt = parts.map(part => part.content).join('\n');
+  let filteredHitCount = 0;
+  if (s.sensitiveFilterConfig.enabled) {
+    const filtered = filterSensitiveWordsToBopomofo(prompt, s.sensitiveFilterConfig);
+    prompt = filtered.text;
+    filteredHitCount = filtered.hitCount;
+    if (filteredHitCount && s.sensitiveFilterConfig.injectHint) prompt += '\n' + buildBopomofoFilterHint(s.sensitiveFilterConfig);
+  }
+  const bytes = Buffer.byteLength(prompt);
+  if (!prompt.trim()) throw Error('脚本改写后的请求为空。');
+  if (bytes > Math.min(PROMPT_LIMIT, byteLimit)) throw Error('脚本改写后的请求超过 256 KiB，请精简。');
+  return { prompt, bytes, filteredHitCount };
 }
 
 function boundedSegments(segments: FloorSegment[]): FloorSegment[] {
