@@ -80,6 +80,7 @@
 .ts-root [data-hand="antigravity"] { --hand: var(--ts-azurite); }
 .ts-root [data-hand="codex"] { --hand: var(--ts-malachite); }
 .ts-root [data-hand="card"] { --hand: var(--ts-card); }
+.ts-root [data-hand="imported"] { --hand: var(--ts-ink-muted); }
 
 .ts-root [hidden] {
   display: none !important;
@@ -604,6 +605,26 @@
 
 .ts-empty {
   padding-left: 18px;
+}
+
+/* The author's note placement: one wrapping row of small controls under the note. */
+.ts-note-place {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 8px;
+}
+.ts-note-place .ts-hint { flex-basis: 100%; margin: 0; }
+.ts-note-num { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ts-ink-muted); }
+.ts-note-num .ts-number { width: 4.5em; }
+
+/* The fold above the earliest loaded floor: a note and the way back to older pages. */
+.ts-gap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
 }
 
 /* ---------- reply drafts and turns held for approval */
@@ -4066,4 +4087,57 @@ textarea.ts-helper-code {
   .ts-tabs {
     scroll-behavior: auto;
   }
+}
+
+/* ---------- avatars and floor illustrations */
+
+/* A face is a small round seal pressed beside a name; with no picture it shows the name's first glyph. */
+.ts-face {
+  display: inline-block;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  object-fit: cover;
+  vertical-align: middle;
+  border: 1px solid var(--ts-rule-strong);
+  background: var(--ts-sheet);
+}
+.ts-face.is-mini { width: 20px; height: 20px; margin-right: 6px; }
+.ts-face.is-large { width: 64px; height: 64px; }
+.ts-face.is-empty {
+  display: inline-grid;
+  place-items: center;
+  color: var(--ts-ink-muted);
+  font-family: var(--ts-serif);
+  font-size: 26px;
+}
+.ts-action .ts-face { margin-right: 6px; }
+.ts-colophon .ts-face { align-self: center; }
+
+.ts-face-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin: 10px 0 4px;
+}
+
+/* An illustration sits in the page like a tipped-in plate: full measure, a hairline frame. */
+.ts-plate-image {
+  margin: 14px 0 6px;
+}
+.ts-plate-image img {
+  display: block;
+  max-width: 100%;
+  max-height: 70vh;
+  margin: 0 auto;
+  border: 1px solid var(--ts-rule);
+  border-radius: 4px;
+  background: var(--ts-sheet);
+}
+.ts-plate-image figcaption {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
 }

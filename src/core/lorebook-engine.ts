@@ -28,6 +28,15 @@ function mapPosition(pos: unknown): 'before_char' | 'after_char' | 'in_chat' {
   return 'after_char';
 }
 
+const ST_POSITIONS: Record<number, NonNullable<LorebookEntry['stPosition']>> =
+  { 2: 'an_top', 3: 'an_bottom', 5: 'em_top', 6: 'em_bottom', 7: 'outlet' };
+
+function mapStPosition(pos: unknown): LorebookEntry['stPosition'] {
+  if (typeof pos === 'number') return ST_POSITIONS[pos];
+  return typeof pos === 'string' && (Object.values(ST_POSITIONS) as string[]).includes(pos)
+    ? pos as LorebookEntry['stPosition'] : undefined;
+}
+
 function mapRole(role: unknown): 'system' | 'user' | 'assistant' {
   if (role === 1 || role === 'user') return 'user';
   if (role === 2 || role === 'assistant') return 'assistant';
@@ -84,6 +93,9 @@ export function parseLorebookJson(
 
     // ST V2/V3 character_book stores numeric position/depth/recursion flags inside `entry.extensions`
     const rawPos = Array.isArray(rawEntries) ? ext.position ?? e.position : e.position ?? ext.position;
+    const stPosition = mapStPosition(rawPos);
+    const rawOutlet = e.outletName ?? ext.outlet_name ?? ext.outletName;
+    const outletName = typeof rawOutlet === 'string' ? rawOutlet.trim() : '';
     const depth =
       typeof e.depth === 'number'
         ? e.depth
@@ -106,6 +118,8 @@ export function parseLorebookJson(
       enabled: !disabled,
       order: Number(e.order ?? e.insertion_order ?? 100),
       position: mapPosition(rawPos),
+      ...(stPosition ? { stPosition } : {}),
+      ...(stPosition === 'outlet' && outletName ? { outletName } : {}),
       depth,
       role: mapRole(rawRole),
       caseSensitive: pickOptionalBool(

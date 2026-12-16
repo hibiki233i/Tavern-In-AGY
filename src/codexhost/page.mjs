@@ -36,6 +36,8 @@ const UPLOADS = {
   card_png: { legacy: 1.4 * MIB, direct: 1.2 * MIB, max: 12 * MIB },
   card_json: { legacy: 1.4 * MIB, direct: 900 * 1024, max: 2 * MIB },
   chat_jsonl: { legacy: 1.4 * MIB, direct: 900 * 1024, max: 6 * MIB },
+  story_archive: { legacy: 1.4 * MIB, direct: 900 * 1024, max: 6 * MIB },
+  avatar: { legacy: 1.2 * MIB, direct: 1.2 * MIB, max: 8 * MIB },
   lorebook: { legacy: MAX_JSON_BYTES, direct: MAX_JSON_BYTES, max: 2 * MIB },
   preset: { legacy: MAX_JSON_BYTES, direct: MAX_JSON_BYTES, max: 2 * MIB },
   regex: { legacy: MAX_JSON_BYTES, direct: MAX_JSON_BYTES, max: 2 * MIB },
@@ -97,7 +99,11 @@ const JOBS = new Map([
   ['table_fill', { doing: '正在维护表格数据库…', api: '正在通过外部 API 维护表格数据库…', name: '表格数据库维护' }],
   ['qrf_plan', { doing: '正在规划本轮剧情细纲（QRF）…', api: '正在通过外部 API 规划剧情细纲…', name: '剧情细纲规划' }],
   ['ruby_analyze', { doing: '正在整理周期档案（RUBY）…', api: '正在通过外部 API 整理周期档案…', name: '周期档案整理' }],
+  ['image_gen', { doing: '配图助手正在作画…', name: '配图' }],
 ]);
+// Image agents: a light model on a harness whose own image tool draws the picture.
+const IMAGE_HANDS = [['antigravity', 'Antigravity（generate_image）'], ['codex', 'Codex（image_gen）']];
+const PICTURE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 // TableDB knobs: the backend clamps to the same ranges, the reader says so before saving.
 const TDB_KNOBS = [
   { key: 'autoUpdateFrequency', label: '更新频率', unit: '楼一次', min: 1, max: 50, fallback: 1, title: '每写好几楼，自动整理一次表格' },
@@ -122,6 +128,7 @@ const LORE_POSITIONS = new Map([
   ['before', '角色定义前'], ['after', '角色定义后'], ['ANTop', '作者注释前'], ['ANBottom', '作者注释后'],
   ['EMTop', '示例前'], ['EMBottom', '示例后'], ['outlet', '指定出口'],
   ['before_char', '角色定义前'], ['after_char', '角色定义后'],
+  ['an_top', '作者注释前'], ['an_bottom', '作者注释后'], ['em_top', '示例前'], ['em_bottom', '示例后'],
 ]);
 const REGEX_PLACES = new Map([[1, '玩家输入'], [2, 'AI 输出'], [3, '快捷命令'], [5, '世界书'], [6, '思考过程']]);
 const PROMPT_ROLES = new Map([['user', '用户'], ['assistant', '助手']]);
@@ -130,7 +137,9 @@ const PROMPT_ROLES = new Map([['user', '用户'], ['assistant', '助手']]);
 // did not send is never guessed, so an entry without its text cannot be opened for editing.
 const ROLES = [['system', '系统'], ['user', '用户'], ['assistant', '助手']];
 const ROLE_IDS = new Set(ROLES.map(([id]) => id));
-const LORE_PLACES = [['before_char', '角色定义前'], ['after_char', '角色定义后'], ['in_chat', '对话中']];
+const LORE_PLACES = [['before_char', '角色定义前'], ['after_char', '角色定义后'], ['in_chat', '对话中'],
+  ['an_top', '作者注释前'], ['an_bottom', '作者注释后'], ['em_top', '示例对话前'], ['em_bottom', '示例对话后'],
+  ['outlet', '指定出口（用 {{outlet::名称}} 取用）']];
 const REGEX_SCOPES = [['both', '双向（显示与提示词）'], ['display', '仅显示'], ['prompt', '仅提示词']];
 const CARD_TEXT_KEYS = ['name', 'description', 'personality', 'scenario', 'firstMessage', 'systemPrompt', 'postHistoryInstructions', 'messageExample'];
 const CARD_GROUPS = [
@@ -173,6 +182,9 @@ const HELPER_CODE_BYTES = 128 * 1024;
 const HELPER_INFO_BYTES = 2 * 1024;
 
 const handName = (id) => HANDS.find((x) => x.id === id)?.name ?? id ?? '未知后端';
+// A floor or candidate from an imported chat was written by no harness here.
+const writerOf = (item) => (item?.imported === true ? 'imported' : item?.harness);
+const writerName = (item) => (item?.imported === true ? '导入的聊天' : handName(item?.harness));
 const lastIndex = (story) => story?.floors?.at(-1)?.index ?? 0;
 const list = (value) => (Array.isArray(value) ? value : []);
 const utf8 = new TextEncoder();
@@ -271,6 +283,13 @@ function errorText(error) {
   return message.trim() || '操作没有完成，请重试。';
 }
 
+function fromBase64(text) {
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
 function toBase64(bytes) {
   let binary = '';
   for (let i = 0; i < bytes.length; i += 0x8000) {
@@ -359,6 +378,18 @@ async function readChatFile(file, limit) {
   });
   if (!readable) throw new Error('这个文件不像 SillyTavern 的聊天记录：开头几行都不是 JSON。');
   const base = [...file.name.replace(/\.jsonl$/i, '').trim()].slice(0, MAX_NAME_CHARS).join('').trim();
+  return { text, base };
+}
+
+// An archive this reader exported: one JSON object, version 1, with its floors.
+async function readArchiveFile(file, limit) {
+  if (file.size > limit) throw new Error(`存档超过 ${sizeText(limit)}，无法导入。`);
+  const text = await file.text();
+  let data;
+  try { data = JSON.parse(text); } catch { throw new Error('这个文件不是有效的 JSON。'); }
+  if (!isPlainObject(data) || data.version !== 1 || !Array.isArray(data.floors))
+    throw new Error('这个 JSON 不像本插件导出的存档。SillyTavern 的聊天记录请选 .jsonl 文件。');
+  const base = [...file.name.replace(/\.json$/i, '').trim()].slice(0, MAX_NAME_CHARS).join('').trim();
   return { text, base };
 }
 
@@ -690,6 +721,7 @@ function loreDraft(entry) {
     keysText: list(e.keys).map(String).filter(Boolean).join(', '),
     content: textOf(e.content),
     position,
+    outletName: textOf(e.outletName),
     depth: String(Math.min(99, Math.max(0, intOf(e.depth, 4)))),
     order: String(intOf(e.order, 100)),
     role: ROLE_IDS.has(e.role) ? e.role : 'system',
@@ -1217,6 +1249,10 @@ export function mount(container, api, context) {
 
   const state = {
     loading: true,
+    // Older floors fetched on request, valid only for the revision they came from: { id, revision, floors }.
+    earlier: null,
+    // Bumped when a picture finishes loading, so the manuscript that shows it is drawn again.
+    pictureEpoch: 0,
     stories: [],
     setup: '',
     available: null, // harness ids reported by the Host; null while unknown
@@ -1688,6 +1724,7 @@ export function mount(container, api, context) {
     }
     // v0.9: also only from library(); externalApi.* and helper.* answers are adopted where they are made.
     if (isPlainObject(result.externalApi)) lib.externalApi = externalApiOf(result.externalApi);
+    if (isPlainObject(result.imageGen)) lib.imageGen = result.imageGen;
     if (Array.isArray(result.helperScripts)) lib.helperScripts = helperRows(result.helperScripts).map((row) => ({ ...row, content: null }));
     // Older backends send no warnings; workshop responses leave the last library() reading alone.
     if (Array.isArray(result.warnings)) {
@@ -2387,7 +2424,7 @@ export function mount(container, api, context) {
   // upload.begin → upload.chunk… → upload.commit; commit answers like the import RPC itself.
   // Any failure after begin asks the backend to drop the half-received file.
   async function chunkedUpload(kind, source, params, onProgress) {
-    const binary = kind === 'card_png';
+    const binary = kind === 'card_png' || kind === 'avatar';
     const bytes = binary ? source.bytes : utf8.encode(source.text);
     let begun;
     try {
@@ -2422,7 +2459,7 @@ export function mount(container, api, context) {
   // One import. Answers like call(): { view, seq }, where view is the import RPC's own result.
   async function sendUpload(kind, source, { method, field, params = {}, scope = 'desk' }) {
     let seq = ++reqSeq;
-    const binary = kind === 'card_png';
+    const binary = kind === 'card_png' || kind === 'avatar';
     const size = binary ? source.bytes.length : byteLength(source.text);
     if (size > uploadMax(kind)) throw new Error(`这个文件有 ${sizeText(size)}，超过 ${sizeText(uploadMax(kind))} 的上限。`);
     if (!willChunk(kind, size)) {
@@ -2834,7 +2871,7 @@ export function mount(container, api, context) {
       applyView(view, seq);
       const floor = list(view.floors).find((f) => f.index === index);
       const total = candidateTotal(floor);
-      info(`第 ${index} 楼换成了第 ${to + 1} 稿（${handName(floor?.harness)}${str(floor?.model) ? `，${shortModel(floor.model)}` : ''} 执笔）。`
+      info(`第 ${index} 楼换成了第 ${to + 1} 稿（${writerName(floor)}${str(floor?.model) ? `，${shortModel(floor.model)}` : ''}${floor?.imported === true ? '' : ' 执笔'}）。`
         + (wasBound ? '各后端的专用会话已解除绑定，接着写之前要换一个新会话。' : ''));
       focusNext = to <= 0 ? `cand-next-${index}` : to >= total - 1 ? `cand-prev-${index}` : back;
     }, { refresh: true });
@@ -3551,41 +3588,61 @@ export function mount(container, api, context) {
   function importChat(file) {
     const story = state.story;
     if (!file || !story || held(story) || state.busy) return;
+    const isArchive = /\.json$/i.test(file.name) || file.type === 'application/json';
     void act(async () => {
-      const picked = await readChatFile(file, uploadMax('chat_jsonl'));
+      const kind = isArchive ? 'story_archive' : 'chat_jsonl';
+      const picked = isArchive ? await readArchiveFile(file, uploadMax(kind)) : await readChatFile(file, uploadMax(kind));
       const params = { id: story.id, revision: story.revision };
       if (picked.base) params.playthroughName = picked.base;
-      const { view: result, seq } = await sendUpload('chat_jsonl', { text: picked.text }, {
-        method: 'story.importChat', field: 'jsonl', params,
-      });
+      const { view: result, seq } = await sendUpload(kind, { text: picked.text }, isArchive
+        ? { method: 'story.importArchive', field: 'json', params }
+        : { method: 'story.importChat', field: 'jsonl', params });
       if (!result?.story) throw new Error('没有收到导入结果，请刷新后再试。');
       adoptStories(result.stories);
       applyView(result.story, seq);
       state.view = 'reader';
       const floors = Math.max(0, Number(result.importedFloors) || 0);
       const skipped = Math.max(0, Number(result.skippedLines) || 0);
-      say(`已导入 ${floors} 楼，现在打开的是新周目「${runName(result.story)}」。${skipped ? `有 ${skipped} 行无法识别，已跳过。` : ''}`);
+      const other = str(result.archiveCardName);
+      say(`已${isArchive ? '还原' : '导入'} ${floors} 楼，现在打开的是新周目「${runName(result.story)}」。`
+        + (skipped ? `有 ${skipped} 行无法识别，已跳过。` : '')
+        + (other ? `这份存档原本属于《${other}》，已按当前角色卡续接。` : ''));
       focusNext = 'chat-import';
     }, { scope: 'desk' });
   }
 
-  function exportStory() {
+  // Both formats leave in chunks, so an archive is never capped by one Host message.
+  function exportStory(format = 'archive') {
     const story = state.story;
     if (!story || state.busy) return;
+    const focus = format === 'jsonl' ? 'story-export-jsonl' : 'story-export';
     void act(async () => {
-      const result = await invoke('story.export', { id: story.id });
-      const json = typeof result?.json === 'string' ? result.json : JSON.stringify(result?.json ?? null, null, 2);
-      if (!json || json === 'null') throw new Error('没有收到存档内容，请重试。');
-      const filename = typeof result?.filename === 'string' && result.filename.trim() ? result.filename.trim() : `${story.name}.json`;
-      const url = win.URL.createObjectURL(new win.Blob([json], { type: 'application/json' }));
+      const begun = await invoke('export.begin', { id: story.id, format });
+      const id = typeof begun?.downloadId === 'string' ? begun.downloadId : '';
+      const count = Number(begun?.chunkCount);
+      if (!id || !Number.isInteger(count) || count < 1) throw new Error('没有收到导出内容，请重试。');
+      const parts = [];
+      try {
+        for (let index = 0; index < count; index++) {
+          const piece = await invoke('export.chunk', { downloadId: id, index });
+          if (typeof piece?.data !== 'string') throw new Error('导出中断，请重试。');
+          parts.push(fromBase64(piece.data));
+          if (count > 1) say(`正在导出… ${index + 1} / ${count}`);
+        }
+      } catch (error) {
+        void invoke('export.abort', { downloadId: id }).catch(() => {});
+        throw error;
+      }
+      const filename = str(begun.filename) || `${story.name}.${format === 'jsonl' ? 'jsonl' : 'json'}`;
+      const type = format === 'jsonl' ? 'application/jsonl' : 'application/json';
+      const url = win.URL.createObjectURL(new win.Blob(parts, { type }));
       const link = h('a', { href: url, download: filename, class: 'ts-sr' });
       root.append(link);
       link.click();
       link.remove();
       win.setTimeout(() => win.URL.revokeObjectURL(url), 4000);
-      const bytes = Number.isFinite(result?.bytes) ? result.bytes : byteLength(json);
-      say(`已导出 ${filename}（${kib(bytes)}）。`);
-      focusNext = 'story-export';
+      say(`已导出 ${filename}（${kib(Number(begun.bytes) || 0)}）。`);
+      focusNext = focus;
     }, { scope: 'desk' });
   }
 
@@ -5005,6 +5062,7 @@ export function mount(container, api, context) {
     if (!v.content.trim()) return { text: '词条内容不能为空。', focus: 'lf-content' };
     if (byteLength(v.content) > 128 * 1024) return { text: '词条内容超过 128 KiB。', focus: 'lf-content' };
     if (v.position === 'in_chat' && !inRange(v.depth, 0, 99)) return { text: '深度要填 0 到 99 之间的整数。', focus: 'lf-depth' };
+    if (v.position === 'outlet' && !v.outletName.trim()) return { text: '放进出口的词条要写出口名称。', focus: 'lf-outlet' };
     if (!isInt(v.order) || Number(v.order) < -10000 || Number(v.order) > 100000) {
       return { text: '顺序要填 -10000 到 100000 之间的整数。', focus: 'lf-order' };
     }
@@ -5023,6 +5081,7 @@ export function mount(container, api, context) {
       ...(form.uid == null ? {} : { uid: form.uid }),
       comment: v.comment.trim(), keys: splitKeys(v.keysText), constant: v.constant, content: v.content,
       order: Number(v.order), position: v.position,
+      ...(v.position === 'outlet' ? { outletName: v.outletName.trim() } : {}),
       depth: inRange(v.depth, 0, 99) ? Number(v.depth) : Number(form.base.depth), role: v.role,
       preventRecursion: v.preventRecursion, excludeRecursion: v.excludeRecursion,
     };
@@ -5606,18 +5665,22 @@ export function mount(container, api, context) {
     if (Number(floor.matchedLoreCount) > 0) notes.push(`世界书 ${floor.matchedLoreCount} 条`);
     if (Number(floor.durationMs) > 0) notes.push(formatDuration(Number(floor.durationMs)));
     return h('article', {
-      class: `ts-floor${editing ? ' is-editing' : ''}`, 'data-hand': floor.harness,
-      'aria-label': `第 ${floor.index} 楼，${handName(floor.harness)} 执笔`,
+      class: `ts-floor${editing ? ' is-editing' : ''}`, 'data-hand': writerOf(floor),
+      'aria-label': `第 ${floor.index} 楼，${writerName(floor)}${floor.imported === true ? '' : ' 执笔'}`,
     },
     editing ? floorEditor(story, floor) : [
-      floor.input ? h('p', { class: 'ts-action' }, h('span', { class: 'ts-who', text: `${floorPlayer(story, floor)}：` }), floor.input) : null,
+      floor.input ? h('p', { class: 'ts-action' },
+        floorPlayer(story, floor) === story.player ? face(story.personaAvatar, story.player, 'is-mini') : null,
+        h('span', { class: 'ts-who', text: `${floorPlayer(story, floor)}：` }), floor.input) : null,
       thinking ? foldable(state.thoughts, key, 'ts-thought', '思考过程', thinking) : null,
       segments ? segmentsView(story, floor.index, segments) : prose(body),
+      floor.image ? plate(story, floor) : null,
       summary ? foldable(state.summaries, key, 'ts-summary', '剧情摘要', summary) : null,
     ],
     h('div', { class: 'ts-colophon' },
+      face(story.avatarImage, story.name, 'is-mini'),
       h('span', { class: 'ts-floor-no', text: `第 ${floor.index} 楼` }),
-      h('span', { class: 'ts-hand-tag', text: handName(floor.harness) }),
+      h('span', { class: 'ts-hand-tag', text: writerName(floor) }),
       modelNote(floor),
       notes.map((note) => h('span', { class: 'ts-floor-note', text: note })),
       floorTools(story, floor, editing)),
@@ -5660,6 +5723,11 @@ export function mount(container, api, context) {
           'aria-label': `从第 ${n} 楼分叉出新周目`, title: '以这一楼为结尾另开一个周目，原来的周目不变',
           onclick: () => branchFrom(floor), text: '分叉',
         }),
+        imageReady() ? h('button', {
+          class: 'ts-mini', type: 'button', 'data-focus': `floor-image-${n}`, disabled: locked || !state.director,
+          'aria-label': `为第 ${n} 楼配图`, title: state.director ? '请配图助手按这一楼的正文画一张插画' : '要先启动酒馆导演',
+          onclick: () => startImage('floor', n), text: floor.image ? '重画配图' : '配图',
+        }) : null,
         n < lastIndex(story) ? h('button', {
           class: 'ts-mini', type: 'button', 'data-focus': `floor-rollback-${n}`, disabled: locked,
           'aria-label': `回滚至此（第 ${n} 楼）`, 'aria-expanded': String(state.floorAsk?.kind === 'rollback' && state.floorAsk.index === n),
@@ -5677,7 +5745,7 @@ export function mount(container, api, context) {
     const metas = Array.from({ length: total }, (_, i) => candidateMeta(floor, i));
     const describe = (meta, i) => {
       const model = shortModel(meta?.model ?? (i === at ? floor.model : ''));
-      return `第 ${i + 1} 稿：${handName(meta?.harness ?? (i === at ? floor.harness : null))}`
+      return `第 ${i + 1} 稿：${meta ? writerName(meta) : i === at ? writerName(floor) : handName(null)}`
         + (model ? `（${model}）` : '')
         + (Number(meta?.durationMs) > 0 ? `，${formatDuration(Number(meta.durationMs))}` : '');
     };
@@ -5691,7 +5759,7 @@ export function mount(container, api, context) {
     }),
     total <= CANDIDATE_DOTS ? h('span', { class: 'ts-cand-dots', 'aria-hidden': 'true' },
       metas.map((meta, i) => h('span', {
-        class: `ts-cand-dot${i === at ? ' is-on' : ''}`, 'data-hand': meta?.harness ?? floor.harness,
+        class: `ts-cand-dot${i === at ? ' is-on' : ''}`, 'data-hand': writerOf(meta) ?? writerOf(floor),
       }))) : null,
     h('span', { class: 'ts-cand-at', text: `${at + 1} / ${total}` }),
     h('button', {
@@ -5778,6 +5846,7 @@ export function mount(container, api, context) {
     return h('article', { class: 'ts-floor ts-opening', 'data-hand': 'card', 'aria-label': '开场白' },
       segments ? segmentsView(story, 'open', segments) : prose(story.opening),
       h('div', { class: 'ts-colophon' },
+        face(story.avatarImage, story.name, 'is-mini'),
         h('span', { class: 'ts-hand-tag', text: '开场白，来自角色卡' }),
         canSwitch ? h('span', { class: 'ts-greet', role: 'group', 'aria-label': '切换开场白' },
           h('button', {
@@ -6049,15 +6118,225 @@ export function mount(container, api, context) {
     }) : null);
   }
 
+  const earlierOf = (story) => (state.earlier?.id === story.id && state.earlier.revision === story.revision
+    ? state.earlier.floors : []);
+
+  // ----- pictures: avatars and floor illustrations, by image id
+
+  const imageReady = () => isPlainObject(state.lib.imageGen);
+  // A picture as a data: URL, which the Host page allows. Fetched once in chunks, then kept for the session.
+  const pictures = new Map();
+  function pictureSrc(id) {
+    if (typeof id !== 'string' || !id) return null;
+    const known = pictures.get(id);
+    if (known) return known.url;
+    pictures.set(id, { url: null });
+    void (async () => {
+      try {
+        const begun = await invoke('image.open', { imageId: id });
+        const count = Number(begun?.chunkCount);
+        if (!PICTURE_MIMES.has(begun?.mime) || !Number.isInteger(count) || count < 1) throw new Error('bad picture');
+        const parts = [];
+        for (let index = 0; index < count; index++) {
+          const piece = await invoke('export.chunk', { downloadId: begun.downloadId, index });
+          parts.push(fromBase64(String(piece?.data ?? '')));
+        }
+        const bytes = new Uint8Array(parts.reduce((n, part) => n + part.length, 0));
+        let at = 0;
+        for (const part of parts) { bytes.set(part, at); at += part.length; }
+        pictures.set(id, { url: `data:${begun.mime};base64,${toBase64(bytes)}` });
+      } catch {
+        pictures.set(id, { url: null, failed: true });
+      }
+      if (disposed) return;
+      state.pictureEpoch++;
+      render();
+    })();
+    return null;
+  }
+
+  function face(id, name, extra = '') {
+    const src = pictureSrc(id);
+    return src ? h('img', { class: `ts-face ${extra}`.trim(), src, alt: `${name}的头像` }) : null;
+  }
+
+  function plate(story, floor) {
+    const n = floor.index;
+    const src = pictureSrc(floor.image);
+    const failed = pictures.get(floor.image)?.failed;
+    return h('figure', { class: 'ts-plate-image' },
+      src ? h('img', { src, alt: `第 ${n} 楼的配图` })
+        : h('p', { class: 'ts-hint', text: failed ? '这张配图读不出来，可能已被移除。' : '正在取出配图…' }),
+      held(story) ? null : h('figcaption', null,
+        h('button', {
+          class: 'ts-mini', type: 'button', 'data-focus': `floor-image-clear-${n}`, disabled: state.busy,
+          onclick: () => clearImage('floor', n), text: '移除配图',
+        })));
+  }
+
+  function startImage(target, floorIndex) {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return;
+    void act(async () => {
+      const { view, seq } = await call('image.start', {
+        id: story.id, revision: story.revision, target, ...(floorIndex ? { floorIndex } : {}),
+      });
+      applyView(view, seq);
+      const what = target === 'floor' ? `第 ${floorIndex} 楼的配图` : target === 'card' ? '角色头像' : '玩家头像';
+      say(`已请配图助手画${what}。进度显示在底栏，画完前不能续写。`);
+    }, { refresh: true, scope: target === 'floor' ? 'main' : 'desk' });
+  }
+
+  function clearImage(target, floorIndex) {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return;
+    void act(async () => {
+      const { view, seq } = await call('image.clear', {
+        id: story.id, revision: story.revision, target, ...(floorIndex ? { floorIndex } : {}),
+      });
+      applyView(view, seq);
+      say(target === 'floor' ? `已移除第 ${floorIndex} 楼的配图。` : '头像已移除。');
+    }, { refresh: true, scope: target === 'floor' ? 'main' : 'desk' });
+  }
+
+  function uploadAvatar(target, file) {
+    const story = state.story;
+    if (!file || !story || held(story) || state.busy) return;
+    void act(async () => {
+      if (!/^image\/(png|jpeg|webp)$/.test(file.type) && !/\.(png|jpe?g|webp)$/i.test(file.name))
+        throw new Error('只支持 PNG、JPEG 或 WebP 图片。');
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const params = target === 'persona'
+        ? { target, personaId: story.personaId } : { target, id: story.id, revision: story.revision };
+      const { view: result, seq } = await sendUpload('avatar', { bytes }, { method: 'image.attach', field: 'data', params });
+      if (target === 'persona') {
+        applyLibrary(result);
+        const fresh = await call('get', { id: story.id });
+        applyView(fresh.view, fresh.seq);
+      } else applyView(result, seq);
+      say('头像已更新。');
+    }, { refresh: true, scope: 'desk' });
+  }
+
+  // A face beside its three ways in: generate (through the director), upload, remove.
+  function avatarRow({ id, name, target, focus }) {
+    const story = state.story;
+    const locked = state.busy || held(story);
+    const fileId = `ts-face-${uid}-${target}`;
+    return h('div', { class: 'ts-face-row' },
+      face(id, name, 'is-large') ?? h('span', { class: 'ts-face is-large is-empty', 'aria-hidden': 'true', text: [...name][0] ?? '?' }),
+      h('div', { class: 'ts-row-tools' },
+        imageReady() ? h('button', {
+          class: 'ts-ghost', type: 'button', 'data-focus': `${focus}-gen`, disabled: locked || !state.director,
+          title: state.director ? '派一个轻量子会话，用它自带的生图工具来画' : '要先在「调度」里启动酒馆导演',
+          onclick: () => startImage(target), text: id ? '重新生成' : '生成头像',
+        }) : null,
+        h('span', { class: 'ts-pick' },
+          h('input', {
+            type: 'file', id: fileId, class: 'ts-file', accept: 'image/png,image/jpeg,image/webp',
+            'data-focus': `${focus}-upload`, disabled: locked,
+            onchange: (event) => {
+              const file = event.target.files?.[0];
+              event.target.value = '';
+              uploadAvatar(target, file);
+            },
+          }),
+          h('label', { class: 'ts-ghost', for: fileId, text: '上传图片' })),
+        id ? h('button', {
+          class: 'ts-btn', type: 'button', 'data-focus': `${focus}-clear`, disabled: locked,
+          onclick: () => clearImage(target), text: '移除',
+        }) : null));
+  }
+
+  function syncImageForm() {
+    const cfg = state.lib.imageGen;
+    const base = JSON.stringify(cfg);
+    if (state.desk.image?.base !== base) {
+      state.desk.image = { base, harness: str(cfg.harness) || 'antigravity', model: str(cfg.model),
+        thinking: str(cfg.thinking), style: textOf(cfg.style) };
+    }
+    return state.desk.image;
+  }
+
+  function saveImageSettings() {
+    const v = state.desk.image;
+    if (!v || state.busy) return;
+    void act(async () => {
+      const result = await invoke('imageGen.save', { harness: v.harness, model: v.model.trim(), thinking: v.thinking.trim(), style: v.style });
+      applyLibrary(result);
+      say('配图设置已保存，下一次作画起生效。');
+      focusNext = 'image-save';
+    }, { scope: 'desk' });
+  }
+
+  function imagePart() {
+    if (!imageReady()) return null;
+    const cfg = state.lib.imageGen;
+    const v = syncImageForm();
+    const id = (key) => `ts-img-${uid}-${key}`;
+    const dirty = () => v.harness !== str(cfg.harness) || v.model.trim() !== str(cfg.model)
+      || v.thinking.trim() !== str(cfg.thinking) || v.style !== textOf(cfg.style);
+    const save = h('button', {
+      class: 'ts-ghost', type: 'button', 'data-focus': 'image-save', disabled: state.busy || !dirty(),
+      onclick: saveImageSettings, text: '保存配图设置',
+    });
+    const sync = () => { save.disabled = state.busy || !dirty(); };
+    const models = list(state.models.get(v.harness)).filter(isPlainObject);
+    return part('配图与头像',
+      h('p', { class: 'ts-hint', text: '头像和楼层插画由酒馆导演派出的轻量子会话来画，它用所选后端自带的生图工具作图。作画期间这个故事暂停续写。' }),
+      fieldRow('作画后端', id('hand'), choice(id('hand'), 'image-hand', IMAGE_HANDS, v.harness, (value) => {
+        const fallback = objOf(objOf(cfg.defaults)[value]);
+        v.harness = value;
+        v.model = str(fallback.model);
+        v.thinking = str(fallback.thinking);
+        render();
+      })),
+      fieldRow('轻量模型', id('model'), h('input', {
+        id: id('model'), class: 'ts-field', value: v.model, autocomplete: 'off', 'data-focus': 'image-model',
+        list: models.length ? id('models') : null, placeholder: '留空用默认的轻量模型',
+        oninput: (event) => { v.model = event.target.value; sync(); },
+      }), 'Antigravity 默认 gemini-4-carbon（低思考），Codex 默认 gpt-6-luna。'),
+      models.length ? h('datalist', { id: id('models') }, models.map((m) => h('option', { value: str(m.id), text: str(m.label) || str(m.id) }))) : null,
+      fieldRow('思考强度', id('thinking'), h('input', {
+        id: id('thinking'), class: 'ts-field', value: v.thinking, autocomplete: 'off', 'data-focus': 'image-thinking',
+        placeholder: '留空用后端默认', oninput: (event) => { v.thinking = event.target.value; sync(); },
+      })),
+      fieldRow('画风', id('style'), h('textarea', {
+        id: id('style'), class: 'ts-field ts-note-box', rows: '2', value: v.style, maxlength: '300', 'data-focus': 'image-style',
+        placeholder: '例如：水彩插画，柔和光线，东方幻想', oninput: (event) => { v.style = event.target.value; sync(); },
+      })),
+      h('div', { class: 'ts-row ts-row-end' }, save));
+  }
+
+  function loadEarlier(story, before) {
+    if (state.busy) return;
+    void act(async () => {
+      const page = await invoke('floors.page', { id: story.id, before });
+      const current = state.story;
+      if (!current || current.id !== story.id || page?.revision !== current.revision || !Array.isArray(page.floors))
+        throw new Error('剧情刚刚更新过，请再点一次。');
+      state.earlier = { id: story.id, revision: current.revision, floors: [...page.floors, ...earlierOf(current)] };
+      const from = page.floors[0]?.index ?? before;
+      say(`已载入第 ${from}–${before - 1} 楼。`);
+      focusNext = from > 1 ? 'load-earlier' : null;
+    });
+  }
+
   function readerView(story) {
-    const first = story.floors[0]?.index ?? 1;
+    const shown = [...earlierOf(story), ...story.floors];
+    const first = shown[0]?.index ?? 1;
     const items = [warningSlip(), richHint(story)];
     if (first > 1) {
-      items.push(h('p', { class: 'ts-gap', text: `更早的 ${first - 1} 楼篇幅较长，没有载入。这里从第 ${first} 楼开始。` }));
+      items.push(h('div', { class: 'ts-gap' },
+        h('span', { text: `更早还有 ${first - 1} 楼没有载入。` }),
+        h('button', {
+          class: 'ts-mini', type: 'button', 'data-focus': 'load-earlier', disabled: state.busy,
+          onclick: () => loadEarlier(story, first), text: '载入更早的楼层',
+        })));
     } else if (story.opening || (richOn(story) && richSegments(story.openingSegments))) {
       items.push(openingBlock(story));
     }
-    for (const floor of story.floors) items.push(floorBlock(story, floor));
+    for (const floor of shown) items.push(floorBlock(story, floor));
     const draft = draftOf(story);
     if (draft) items.push(salvageBlock(story, draft));
     if (story.pending) items.push(pendingBlock(story));
@@ -6089,7 +6368,10 @@ export function mount(container, api, context) {
     // A revision that only saved writer choices changes nothing in the manuscript.
     const quiet = quietRevision?.id === s.id && quietRevision.to === s.revision;
     // With a draft open, its notices and busy labels are drawn inside the draft card.
-    return JSON.stringify([s.id, quiet ? quietRevision.from : s.revision, lastIndex(s), s.floors.length, s.pending?.key, s.pending?.turnId,
+    const earlier = earlierOf(s);
+    return JSON.stringify([s.id, quiet ? quietRevision.from : s.revision, lastIndex(s), s.floors.length,
+      earlier.length ? earlier[0].index : null, state.pictureEpoch, s.avatarImage ?? null, s.personaAvatar ?? null,
+      s.pending?.key, s.pending?.turnId,
       s.pending?.mode ?? null, Boolean(s.pending?.stopping), s.pending?.blockedReason ?? null,
       // Director turns change stage and writer without a new revision; the mode rewords the confirmations.
       s.dispatchMode ?? null, s.pending?.stage ?? null, s.pending?.writerThread ?? null, s.pending?.model ?? null,
@@ -6892,9 +7174,14 @@ export function mount(container, api, context) {
     keysField.hidden = v.constant;
     const depthCell = fieldCell('深度', id('depth'), numberField(id('depth'), 'lf-depth', v.depth, { min: 0, max: 99 }, (value) => { v.depth = value; }));
     const roleCell = fieldCell('角色', id('role'), choice(id('role'), 'lf-role', ROLES, v.role, (value) => { v.role = value; }));
+    const outletCell = fieldCell('出口名称', id('outlet'), h('input', {
+      id: id('outlet'), class: 'ts-field', value: v.outletName, autocomplete: 'off', 'data-focus': 'lf-outlet',
+      placeholder: '例如：天气', oninput: (event) => { v.outletName = event.target.value; },
+    }));
     const syncPlace = () => {
       depthCell.hidden = v.position !== 'in_chat';
       roleCell.hidden = v.position !== 'in_chat';
+      outletCell.hidden = v.position !== 'outlet';
     };
     syncPlace();
     const name = form.base.comment.trim() || splitKeys(form.base.keysText)[0] || '';
@@ -6927,6 +7214,7 @@ export function mount(container, api, context) {
           })),
           depthCell,
           roleCell,
+          outletCell,
           fieldCell('顺序', id('order'), numberField(id('order'), 'lf-order', v.order, { min: -10000, max: 100000 }, (value) => { v.order = value; }))),
         h('div', { class: 'ts-entries' },
           toggleRow({
@@ -7212,6 +7500,7 @@ export function mount(container, api, context) {
       const persona = personas.find((p) => p.id === story.personaId);
       const description = story.personaDescription || persona?.description || '';
       kids.push(h('p', { class: 'ts-excerpt', text: description || '这个人设还没有写设定描述。' }));
+      if (persona && imageReady()) kids.push(avatarRow({ id: persona.avatar, name: persona.name, target: 'persona', focus: 'persona-face' }));
     }
     return part('玩家', kids, personas.length ? null : goLink('人设库还是空的。', 'personas', '去新建人设'));
   }
@@ -7240,7 +7529,48 @@ export function mount(container, api, context) {
           save.disabled = state.busy || note.text === note.base;
         },
       }),
-      h('div', { class: 'ts-row ts-row-end' }, save));
+      h('div', { class: 'ts-row ts-row-end' }, save),
+      notePlacement(story));
+  }
+
+  // Where the note goes, as in SillyTavern's Author's Note panel. A story from before these settings
+  // reports none and keeps the note beside the action.
+  function notePlacement(story) {
+    if (!('authorsNoteInterval' in story)) return null;
+    const depth = Number.isInteger(story.authorsNoteDepth) ? story.authorsNoteDepth : null;
+    const number = (focus, label, value, min, max, apply) => h('label', { class: 'ts-note-num' },
+      h('span', { text: label }),
+      h('input', {
+        class: 'ts-field ts-number', type: 'number', step: '1', min: String(min), max: String(max), value: String(value),
+        'data-focus': focus, disabled: state.busy,
+        onchange: (event) => {
+          const n = Number(event.target.value);
+          if (Number.isInteger(n) && n >= min && n <= max) apply(n);
+          else event.target.value = String(value);
+        },
+      }));
+    const where = h('select', {
+      class: 'ts-field', 'data-focus': 'note-where', disabled: state.busy, 'aria-label': '作者注释的位置',
+      onchange: (event) => configure({ authorsNoteDepth: event.target.value === 'depth' ? 4 : null },
+        event.target.value === 'depth' ? '作者注释改为按聊天深度插入。' : '作者注释改回放在本轮行动旁。'),
+    },
+    h('option', { value: 'action', text: '放在本轮行动旁' }),
+    h('option', { value: 'depth', text: '按聊天深度插入' }));
+    where.value = depth === null ? 'action' : 'depth';
+    const role = h('select', {
+      class: 'ts-field', 'data-focus': 'note-role', disabled: state.busy || depth === null, 'aria-label': '作者注释的身份',
+      onchange: (event) => configure({ authorsNoteRole: event.target.value }, '作者注释的身份已更新。'),
+    },
+    [['system', '系统'], ['user', '玩家'], ['assistant', '角色']].map(([value, text]) => h('option', { value, text })));
+    role.value = story.authorsNoteRole || 'system';
+    return h('div', { class: 'ts-note-place' },
+      where,
+      depth === null ? null : number('note-depth', '深度', depth, 0, 99,
+        (n) => configure({ authorsNoteDepth: n }, `作者注释改为插在倒数第 ${n} 条消息处。`)),
+      depth === null ? null : role,
+      number('note-interval', '每几轮', story.authorsNoteInterval ?? 1, 0, 99,
+        (n) => configure({ authorsNoteInterval: n }, n ? `作者注释改为每 ${n} 轮插入一次。` : '作者注释暂停插入。')),
+      h('p', { class: 'ts-hint', text: '深度 0 在本轮行动之后，1 在行动之前，数字越大越靠前。世界书里放在「作者注释前后」的条目会随它一起插入；每几轮填 0 时都不插入。' }));
   }
 
   function cardPart(story) {
@@ -7257,6 +7587,7 @@ export function mount(container, api, context) {
     }
     return part(stage8Ready() ? '角色卡与开场白' : '角色卡',
       h('dl', { class: 'ts-facts' }, rows.map(([key, value]) => [h('dt', { text: key }), h('dd', { text: value })])),
+      'avatarImage' in story || imageReady() ? avatarRow({ id: story.avatarImage, name: story.name, target: 'card', focus: 'card-face' }) : null,
       count > 1 && !story.floors.length ? h('p', { class: 'ts-hint', text: '尚未开篇时，可以在开场白下方切换版本。' }) : null,
       stage8Ready() ? cardEditor(story) : null);
   }
@@ -7484,7 +7815,7 @@ export function mount(container, api, context) {
         h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'run-new', onclick: newBlankRun, text: '新建空白周目' }),
         h('span', { class: 'ts-pick' },
           h('input', {
-            type: 'file', id: fileId, class: 'ts-file', accept: '.jsonl,application/jsonl,application/x-ndjson',
+            type: 'file', id: fileId, class: 'ts-file', accept: '.jsonl,.json,application/jsonl,application/x-ndjson,application/json',
             'data-focus': 'chat-import',
             onchange: (event) => {
               const file = event.target.files?.[0];
@@ -7492,9 +7823,10 @@ export function mount(container, api, context) {
               importChat(file);
             },
           }),
-          h('label', { class: 'ts-ghost', for: fileId, text: '导入 ST 记录 (.jsonl)' })),
-        h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'story-export', onclick: exportStory, text: '导出存档' })),
-      h('p', { class: 'ts-hint', text: `SillyTavern 的聊天记录（${uploadNote('chat_jsonl')}）会导入成这张卡的一个新周目。导出的存档是一个 JSON 文件。` }),
+          h('label', { class: 'ts-ghost', for: fileId, text: '导入记录或存档' })),
+        h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'story-export', onclick: () => exportStory('archive'), text: '导出存档' }),
+        h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'story-export-jsonl', onclick: () => exportStory('jsonl'), text: '导出为 ST 记录' })),
+      h('p', { class: 'ts-hint', text: `SillyTavern 的聊天记录（.jsonl，${uploadNote('chat_jsonl')}）和本插件导出的存档（.json）都会导入成这张卡的一个新周目。存档保留全部楼层、候选稿和状态；ST 记录可以放回 SillyTavern 继续玩。` }),
       h('div', { class: 'ts-farewell' },
         isConfirming('story', story.id)
           ? h('div', { class: 'ts-confirm', role: 'group', 'aria-label': '确认删除存档' },
@@ -7550,6 +7882,7 @@ export function mount(container, api, context) {
         stage3 ? memoryPart(story) : null,
         templatePart(story),
         cardPart(story),
+        imagePart(),
         stage3 ? archivePart(story) : null));
   }
 

@@ -6,13 +6,15 @@ import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { proxyChatApi } from '../agy/external-api-proxy.js';
 import { withHelperScriptIds } from '../core/helper-scripts.js';
-import type { TavernHelperScript } from '../core/types.js';
+import type { ImportedSwipe, RegexScript, TavernHelperScript } from '../core/types.js';
 import { ExternalRuns, maskApiKey, normalizeExternalApi, readApiKey, testExternalModels, writeApiKey,
   type ExternalTask, type ModelOverrides, type ProxyFn } from './external-api.js';
 import { normalizeAnalyzerConfigData } from '../core/analyzer-config.js';
 import { resolvePlotPlannerConfig, resolveTableDatabaseConfig } from '../core/table-db-types.js';
 import { BUILTIN_SENSITIVE_WORDS, filterSensitiveWordsToBopomofo } from '../core/bopomofo-filter.js';
 import { BUILTIN_PADDING_CORPUS } from '../core/prompt-padding.js';
+import { archiveJson, parseArchive, stChatJsonl } from './archive.js';
+import { clearInbox, IMAGE_LIMIT, ImageStore, imageTask, placeReference, takeInbox, type ImageBrief } from './images.js';
 import * as editors from './editors.js';
 import * as addons from './memory-addons.js';
 import type { BackgroundJob, BackgroundJobKind } from './store.js';
@@ -28,7 +30,8 @@ import { composePrompt, ensureHostEjsLoaded, hasEjsInStory, macroContext, render
   isHostEjsLoaded, tableTakesOver, VIEW_LIMIT, viewError } from './composer.js';
 import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrary, readStories,
   MODEL_OPTION, resources, storeCard, storyDefaults, THREAD_ID, writeJson, writerMetadata,
-  type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig } from './store.js';
+  IMAGE_DEFAULTS, IMAGE_HARNESSES, normalizeImageSettings, type ImageTarget,
+  type Card, type Candidate, type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig } from './store.js';
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
   readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
@@ -104,7 +107,8 @@ type Configuration = Revision & AddonConfig & Partial<Pick<Story,
   'dispatchMode' | 'directorMode' | 'subagentTier' | 'writerRole' | 'writerModels' |
   'memoryLongTermMode' | 'memoryEnabled' | 'recentFullFloors' | 'playthroughName' | 'preferredHarness' |
   'presetId' | 'lorebookIds' | 'embeddedLorebookEnabled' | 'personaId' | 'player' |
-  'authorsNote' | 'authorsNoteEnabled' | 'greetingIndex' | 'ejsEnabled' | 'richDisplayEnabled' |
+  'authorsNote' | 'authorsNoteEnabled' | 'authorsNoteDepth' | 'authorsNoteRole' | 'authorsNoteInterval' |
+  'greetingIndex' | 'ejsEnabled' | 'richDisplayEnabled' |
   'backgroundExecutor' | 'richBridgeEnabled'>>;
 type Create = { json?: string; png?: string; player?: string; personaId?: string };
 type Import = { json: string; name?: string };
@@ -250,7 +254,10 @@ function privateDir(path: string) {
   chmodSync(path, 0o700);
 }
 type Directed = Pending | BackgroundJob;
-type BackgroundMeta = Pick<BackgroundJob, 'targetOrdinal' | 'sheetUids' | 'inputHash' | 'taskId' | 'presetId'>;
+type BackgroundMeta = Pick<BackgroundJob, 'targetOrdinal' | 'sheetUids' | 'inputHash' | 'taskId' | 'presetId' |
+  'imageTarget' | 'imageBase'>;
+// An image job skips the analyzer's role and model and is delegated to the chosen image harness.
+type Delegate = { harness: Harness; model?: string; thinking?: string };
 function listedWriter(req: Directed, list: Reply) {
   return list.threads?.find(t => t.title === req.writerTaskName && t.harnessId === req.harness &&
     typeof t.threadId === 'string' && THREAD_ID.test(t.threadId) && t.threadId !== req.directorThread);
@@ -445,6 +452,9 @@ export class Studio {
   private data: Library;
   private readonly warnings: string[] = [];
   private readonly activeStops = new Set<string>();
+  readonly downloads = new editors.Downloads();
+  readonly images: ImageStore;
+  private readonly inboxDir: string;
   private readonly workspaceDir: string;
   private readonly handoffDir: string;
   private readonly externalRuns = new ExternalRuns();
@@ -453,6 +463,9 @@ export class Studio {
     mkdirSync(dir,{recursive:true});
     this.workspaceDir = resolve(dir, 'workspace');
     this.handoffDir = resolve(dir, 'handoff');
+    this.images = new ImageStore(join(dir, 'images'));
+    // Inside the workspace a delegated image agent works in, so its sandbox lets it write there.
+    this.inboxDir = join(this.workspaceDir, 'images-inbox');
     this.file=join(dir,'stories-v1.json');
     this.libraryFile = join(dir, 'library-v1.json');
     this.stories = readStories(this.file, this.warnings);
@@ -466,6 +479,39 @@ export class Studio {
       if (s.personaId !== null && !personas.has(s.personaId)) s.personaId = null;
       s.lorebookIds = s.lorebookIds.filter(id => books.has(id));
     }
+    this.collectImages();
+  }
+  // Images no story or persona refers to any more: a removed avatar, a rolled-back floor, a deleted story.
+  private collectImages() {
+    const used = new Set<string>();
+    for (const persona of this.data.personas) if (persona.avatar) used.add(persona.avatar);
+    for (const s of this.stories) {
+      if (s.card.avatarImage) used.add(s.card.avatarImage);
+      for (const f of s.floors) for (const c of candidatesOf(f)) if (c.image) used.add(c.image);
+    }
+    this.images.collect(used);
+  }
+  // Every playthrough of a card shows the same avatar. Only `base` changes revision: it is the
+  // story the request named; its siblings keep theirs, so their open turns are not disturbed.
+  private saveCardAvatar(base: Story, avatar: string | undefined) {
+    const withAvatar = (card: Card): Card => {
+      const { avatarImage: _, ...rest } = card;
+      return avatar ? { ...rest, avatarImage: avatar } : rest;
+    };
+    const story = { ...base, card: withAvatar(base.card) };
+    const next = [story, ...this.stories.filter(x => x.id !== base.id)
+      .map(x => x.cardId === base.cardId ? { ...x, card: withAvatar(x.card) } : x)];
+    writeJson(this.file, next);
+    this.stories = next;
+    return story;
+  }
+  private savePersonaAvatar(personaId: string, avatar: string | undefined) {
+    byId(this.data.personas, personaId, '人设');
+    this.updateLibrary({ personas: this.data.personas.map(p => {
+      if (p.id !== personaId) return p;
+      const { avatar: _, ...rest } = p;
+      return avatar ? { ...rest, avatar } : rest;
+    }) });
   }
   private save(story: Story) {
     const next = [story, ...this.stories.filter(s => s.id !== story.id)];
@@ -583,7 +629,7 @@ export class Studio {
   library() {
     const { defaultConfig, ...status } = this.directorStatus();
     return {
-      ...status, defaultDirector: defaultConfig,
+      ...status, defaultDirector: defaultConfig, ...this.imageSettingsView(),
       externalApi: this.getExternalApi(), helperScripts: this.data.helperScripts.map(helperSummary),
       paddingCorpus: BUILTIN_PADDING_CORPUS.map(({ id, title }) => ({ id, title })),
       builtinSensitiveWordCount: BUILTIN_SENSITIVE_WORDS.length,
@@ -778,7 +824,12 @@ export class Studio {
   }
   private initialStory({json,png,player,personaId}: Create): Story {
     if (!json && !png) throw Error('请选择角色卡。');
-    const card = storeCard(png ? parseCharacterCardPng(Buffer.from(png,'base64')) : parseCharacterCardJson(JSON.parse(json!)));
+    const bytes = png ? Buffer.from(png, 'base64') : null;
+    const card = storeCard(bytes ? parseCharacterCardPng(bytes) : parseCharacterCardJson(JSON.parse(json!)));
+    // As in SillyTavern, a PNG card's picture is the character's avatar.
+    if (bytes && bytes.length <= IMAGE_LIMIT) {
+      try { card.avatarImage = this.images.save(bytes); } catch { /* A card without a usable picture keeps none. */ }
+    }
     const persona = this.data.personas.find(p => p.id === personaId);
     const name = persona?.name || [...(player?.trim() ?? '')].slice(0, 64).join('') ||
       byId(this.data.personas, this.data.activePersonaId, '默认人设').name;
@@ -800,6 +851,14 @@ export class Studio {
     checkedResponse(result);
     this.save(story);
     return result;
+  }
+  // Older floors for the reader, read-only: the page ends just before `before` (a 1-based floor index).
+  floorsPage(p: Ref & { before: number }) {
+    const s = this.get(p);
+    const before = inRange(p.before, 2, s.floors.length + 1, '楼层');
+    const { preset, persona, globalRegex } = resources(s, this.data);
+    const { floors, hasRich } = floorItems(s, resolveRegexScripts(globalRegex, preset, s.card), persona, before - 1);
+    return { id: s.id, revision: s.revision, floors, ...(hasRich && { hasRichDisplay: true }) };
   }
   view(s: Story) {
     return view(s, this.data, s.tableDbConfig.enabled ? this.table(s) : null,
@@ -871,6 +930,14 @@ export class Studio {
       next.authorsNote = p.authorsNote;
     }
     if (p.authorsNoteEnabled !== undefined) next.authorsNoteEnabled = flag(p.authorsNoteEnabled);
+    if (p.authorsNoteDepth !== undefined)
+      next.authorsNoteDepth = p.authorsNoteDepth === null ? null : inRange(p.authorsNoteDepth, 0, 99, '作者注释深度（0–99）');
+    if (p.authorsNoteRole !== undefined) {
+      if (!['system', 'user', 'assistant'].includes(p.authorsNoteRole)) throw Error('作者注释角色无效。');
+      next.authorsNoteRole = p.authorsNoteRole;
+    }
+    if (p.authorsNoteInterval !== undefined)
+      next.authorsNoteInterval = inRange(p.authorsNoteInterval, 0, 99, '作者注释间隔（0–99）');
     if (p.greetingIndex !== undefined) {
       if (s.floors.length) throw Error('已有楼层，不能切换开场白。');
       if (!Number.isInteger(p.greetingIndex) || p.greetingIndex < 0 ||
@@ -994,6 +1061,7 @@ export class Studio {
     this.stories = next;
     addons.deleteTableDbState(this.dir, s.id);
     addons.deleteAnalyzerState(this.dir, s.id);
+    this.collectImages();
     return response;
   }
   importChat(p: Revision & { jsonl: string; playthroughName?: string }, uploaded = false) {
@@ -1007,7 +1075,7 @@ export class Studio {
     try {
       chat = parseSillyTavernChatJsonl(p.jsonl, {
         greetings: [s.card.firstMessage, ...(s.card.alternateGreetings ?? [])],
-        fallbackUserName: s.player, maxBytes,
+        fallbackUserName: s.player, maxBytes, includeSwipes: true,
       });
     } catch {
       throw Error('无法解析聊天记录，请检查 SillyTavern JSONL 文件是否含有效消息。');
@@ -1016,15 +1084,25 @@ export class Studio {
     const story = this.newPlaythrough(s, 0, p.playthroughName, chat.greetingIndex);
     let state = story.initState;
     let bytes = jsonBytes(story);
+    const harness = s.preferredHarness ?? 'claude-code';
+    // A swipe without its own MVU data leaves the state as it was before this floor.
+    const candidate = (swipe: ImportedSwipe, base: Story['initState']): Candidate => ({
+      harness, imported: true, text: swipe.narrative, state: swipe.statData ?? base,
+      ...(swipe.memorySummary && { memorySummary: swipe.memorySummary }),
+      ...(swipe.thought && { reasoning: swipe.thought }),
+    });
     for (const turn of chat.turns) {
+      const base = state;
       state = turn.statData ?? state;
       // Keep each message's own speaker: a chat may switch personas midway.
       const player = [...(turn.userName?.trim() ?? '')].slice(0, 64).join('');
-      const floor: Floor = {
-        key: randomUUID(), harness: s.preferredHarness ?? 'claude-code', thread: '',
-        input: turn.userMessage ?? '', text: turn.narrative, state, memorySummary: turn.memorySummary,
-        turnId: turn.turnId, startedAt: Date.parse(turn.createdAt), ...(player && { player }),
+      let floor: Floor = {
+        key: randomUUID(), thread: '', input: turn.userMessage ?? '', turnId: turn.turnId,
+        startedAt: Date.parse(turn.createdAt), ...(player && { player }), ...candidate(turn, base),
       };
+      if (turn.swipes) floor = activateCandidate(floor,
+        turn.swipes.map((swipe, i) => i === turn.swipeIndex ? candidatesOf(floor)[0] : candidate(swipe, base)),
+        turn.swipeIndex!);
       // Account for repeated MVU snapshots before building a potentially huge archive.
       bytes += jsonBytes(floor) + (story.floors.length ? 1 : 0);
       if (bytes > archiveLimit) throw Error('导入楼层或整本存档超过 ' + archiveLimit / 1024 / 1024 + ' MiB。');
@@ -1033,24 +1111,64 @@ export class Studio {
     return this.addPlaythrough(story, { importedFloors: story.floors.length,
       skippedLines: chat.skippedInvalidLines + chat.skippedSystemCount });
   }
-  exportStory(p: Ref) {
-    const s = this.get(p);
+  importArchive(p: Revision & { json: string; playthroughName?: string }, uploaded = false) {
+    const maxBytes = uploaded ? editors.CHAT_LIMIT : TRANSFER_LIMIT;
+    const s = this.idle(p);
+    if (typeof p.json !== 'string' || Buffer.byteLength(p.json) > maxBytes)
+      throw Error('请提供不超过 ' + maxBytes / 1024 / 1024 + ' MiB 的存档文件。');
+    const restored = parseArchive(p.json);
+    if (!restored.floors.length) throw Error('存档里没有楼层。');
+    const greetings = 1 + (s.card.alternateGreetings?.length ?? 0);
+    const greeting = restored.greetingIndex !== undefined && restored.greetingIndex < greetings
+      ? restored.greetingIndex : s.greetingIndex;
+    const story = this.newPlaythrough(s, 0, p.playthroughName, greeting);
+    if (restored.initState) story.initState = restored.initState;
+    story.chatVariables = restored.chatVariables ?? {};
+    story.floors = restored.floors;
+    if (jsonBytes(story) > (uploaded ? maxBytes + IPC_LIMIT : IPC_LIMIT))
+      throw Error('还原后的存档超过 ' + (uploaded ? maxBytes + IPC_LIMIT : IPC_LIMIT) / 1024 / 1024 + ' MiB。');
+    // An archive of another card still restores; the reader says whose it was.
+    return this.addPlaythrough(story, { importedFloors: story.floors.length,
+      ...(restored.cardName && restored.cardName !== s.card.name && { archiveCardName: restored.cardName }) });
+  }
+  private exportFile(s: Story, format: 'archive' | 'jsonl') {
     const { persona, books } = resources(s, this.data);
-    const json = JSON.stringify({
-      version: 1, exportedAt: new Date().toISOString(), cardName: s.card.name,
-      playthroughName: s.playthroughName, player: s.player, opening: renderOpening(s, persona, books),
-      state: s.floors.at(-1)?.state ?? s.initState,
-      floors: s.floors.map(f => ({ ...f, candidates: candidatesOf(f), activeCandidate: f.activeCandidate ?? 0 })),
-    });
+    const opening = renderOpening(s, persona, books);
+    const base = (s.card.name + '-' + s.playthroughName).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_');
+    return format === 'jsonl'
+      ? { filename: base + '.jsonl', text: stChatJsonl(s, opening) }
+      : { filename: base + '.json', text: archiveJson(s, { opening,
+        floors: s.floors.map(f => ({ ...f, candidates: candidatesOf(f), activeCandidate: f.activeCandidate ?? 0 })) }) };
+  }
+  // Single-shot export for archives that fit one Host message; exportBegin has no such ceiling.
+  exportStory(p: Ref) {
+    const { filename, text: json } = this.exportFile(this.get(p), 'archive');
     const bytes = Buffer.byteLength(json);
-    if (bytes > TRANSFER_LIMIT) throw Error('导出存档超过 1.5 MiB，请缩短剧情后再导出。');
-    const filename = (s.card.name + '-' + s.playthroughName).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_') + '.json';
+    if (bytes > TRANSFER_LIMIT) throw Error('导出存档超过 1.5 MiB，请改用分片导出。');
     return checkedResponse({ filename, json, bytes });
+  }
+  exportBegin(p: Ref & { format?: unknown }) {
+    if (p.format !== undefined && p.format !== 'archive' && p.format !== 'jsonl') throw Error('导出格式无效。');
+    const { filename, text } = this.exportFile(this.get(p), p.format ?? 'archive');
+    return this.downloads.begin(text, filename);
   }
   preview(p:Selection) { return this.previewDetail(p).prompt; }
   previewDetail(p:Selection) {
     const s = this.idle(p);
-    return composePrompt(s, p.input, this.data, this.memory(s, p.input));
+    return composePrompt(s, p.input, this.data, { ...this.memory(s, p.input), ...this.writerBudget(s, p) });
+  }
+  // A director's writer starts fresh every turn, so its history fills what the task file allows, less
+  // the role instructions that may be written in front of it. A bound thread keeps the short window.
+  private writerBudget(s: Story, p: Dispatch) {
+    if (!(p.dispatchMode === 'director' || (!p.thread && s.dispatchMode === 'director'))) return {};
+    const inline = (p.directorMode ?? s.directorMode) === 'subagent';
+    const writerRole = p.writerRole ?? s.writerRole ?? 'story-writer';
+    let reserve = 0;
+    if (inline || writerRole === 'story-writer') {
+      try { reserve = Buffer.byteLength(readRoleInstructions(writerRole, this.codexhostDir)) + 2; }
+      catch { /* The dispatch reports a missing role itself, where it needs one. */ }
+    }
+    return { fillHistory: true, byteLimit: REPLY_LIMIT - reserve };
   }
   async bind(p:Selection) {
     const run = rpcRunner(this.run);
@@ -1067,12 +1185,13 @@ export class Studio {
   }
   start(p: Selection) { return this.dispatch(p, 'append'); }
   regenerate(p: Dispatch) { return this.dispatch(p, 'regenerate'); }
-  private async composeTurn(s: Story, input: string, retry: boolean) {
+  private async composeTurn(s: Story, input: string, retry: boolean,
+    budget: { fillHistory?: boolean; byteLimit?: number } = {}) {
     const historyFloors = retry ? s.floors.slice(0, -1) : s.floors;
     await this.ensureEjsForStory(s);
     const memory = this.memory(s, input);
     const composed = composePrompt(s, input, this.data, {
-      ...memory, historyFloors, baseState: historyFloors.at(-1)?.state ?? s.initState,
+      ...memory, ...budget, historyFloors, baseState: historyFloors.at(-1)?.state ?? s.initState,
     });
     return { ...composed, takeover: tableTakesOver(s, memory) };
   }
@@ -1132,7 +1251,8 @@ export class Studio {
       model: p.model ?? s.writerModels[h]?.model ?? (h === 'antigravity' ? DEFAULT_DIRECTOR.model : undefined),
       thinking: p.thinking ?? s.writerModels[h]?.thinking,
     });
-    const { prompt, matchedLore, takeover } = await this.composeTurn(s, input, mode === 'regenerate');
+    const { prompt, matchedLore, takeover } = await this.composeTurn(s, input, mode === 'regenerate',
+      this.writerBudget(s, p));
     // Inline the managed writer during takeover so thread delegation cannot append its static summary rule again.
     const inlineWriter = takeover && writerRole === 'story-writer';
     let instructions = tier || inlineWriter ? readRoleInstructions(writerRole, this.codexhostDir) : '';
@@ -1194,13 +1314,14 @@ export class Studio {
     return saved;
   }
   private async dispatchBackground(s: Story, kind: BackgroundJobKind, label: string,
-    analysis: ExternalTask & { prompt: string }, meta: BackgroundMeta, run: Runner) {
+    analysis: ExternalTask & { prompt: string }, meta: BackgroundMeta, run: Runner, delegate?: Delegate) {
     this.idle(s);
-    if (s.backgroundExecutor === 'external_api') return this.dispatchExternalBackground(s, kind, label, analysis, meta);
+    if (!delegate && s.backgroundExecutor === 'external_api') return this.dispatchExternalBackground(s, kind, label, analysis, meta);
     const { prompt } = analysis;
     const director = this.data.director;
     if (!director) throw Error('请先启动或绑定酒馆导演会话。');
-    const native = directorMode(s.directorMode) === 'subagent';
+    // A delegated worker always gets its own session: a native subagent runs only on the director's harness.
+    const native = !delegate && directorMode(s.directorMode) === 'subagent';
     this.prepareHandoff(native);
     const task = native ? readRoleInstructions('story-analyzer', this.codexhostDir) + '\n\n' + prompt : prompt;
     if (Buffer.byteLength(task) > REPLY_LIMIT) throw Error('分析任务超过 256 KiB，请精简。');
@@ -1209,7 +1330,8 @@ export class Studio {
     const key = randomUUID(), handoffFile = key + '.md', taskFile = join(this.handoffDir, handoffFile);
     const { thread, harness } = director;
     const ag = harness === 'antigravity';
-    const job: BackgroundJob = { ...meta, key, kind, label, directorMode: s.directorMode, harness,
+    const job: BackgroundJob = { ...meta, key, kind, label, directorMode: native ? 'subagent' : 'thread',
+      harness: delegate?.harness ?? harness, ...(delegate && delegate.harness !== harness && { directorHarness: harness }),
       directorThread: thread, handoffFile, startedAt: Date.now(), stage: native ? 'writing' : 'dispatching' };
     let directive: string;
     if (native) {
@@ -1218,6 +1340,12 @@ export class Studio {
       if (lstatSync(outFile, { throwIfNoEntry: false })) throw Error('原生子代理输出文件已存在，拒绝覆盖。');
       directive = `[TAVERN_SUBAGENT_DISPATCH] turnKey=${key} tier=${ag ? 'flash' : 'inherit'} taskFile=${taskFile} outFile=${outFile}\n` +
         '请按 story-director 原生子代理模式派发分析子代理并写完立刻销毁，不要读取 taskFile 或 outFile，不要自行产出结果。';
+    } else if (delegate) {
+      job.writerTaskName = '酒馆配图-' + key.slice(0, 8);
+      directive = `[TAVERN_DISPATCH] turnKey=${key} role=none harness=${delegate.harness}` +
+        ` model=${delegate.model ?? 'default'} thinking=${delegate.thinking ?? 'default'}` +
+        ` taskName=${job.writerTaskName} cwd=${this.workspaceDir} taskFile=${taskFile}\n` +
+        '请按 story-director 规则直接派发该配图子会话，不要读取 taskFile，不要自行产出结果。';
     } else {
       job.writerTaskName = '酒馆分析-' + key.slice(0, 8);
       directive = `[TAVERN_DISPATCH] turnKey=${key} role=story-analyzer harness=${harness}` +
@@ -1269,6 +1397,145 @@ export class Studio {
     return this.dispatchBackground(s, 'ruby_analyze', label, task, { targetOrdinal, taskId, presetId }, run);
   }
 
+  imageSettings(p: unknown) {
+    const v = p && typeof p === 'object' && !Array.isArray(p) ? p as Record<string, unknown> : {};
+    if (v.harness !== undefined && !IMAGE_HARNESSES.includes(v.harness as typeof IMAGE_HARNESSES[number]))
+      throw Error('配图后端只能是 Antigravity 或 Codex。');
+    for (const key of ['model', 'thinking'] as const)
+      if (v[key] !== undefined && v[key] !== '' && (typeof v[key] !== 'string' || !MODEL_OPTION.test(v[key] as string)))
+        throw Error('配图模型或思考强度无效。');
+    if (v.style !== undefined && (typeof v.style !== 'string' || [...v.style].length > 300)) throw Error('画风描述不能超过 300 字。');
+    const current = this.data.imageGen;
+    // A new harness starts from its own light default unless the request names a model.
+    const switched = v.harness !== undefined && v.harness !== current.harness;
+    const imageGen = normalizeImageSettings({ ...current, ...(switched && { model: undefined, thinking: undefined }),
+      ...v, ...(v.model === '' && { model: undefined }), ...(v.thinking === '' && { thinking: undefined }) });
+    this.updateLibrary({ imageGen });
+    return this.imageSettingsView();
+  }
+  private imageSettingsView() {
+    const { harness, model, thinking, style } = this.data.imageGen;
+    const fallback: { model: string; thinking?: string } = IMAGE_DEFAULTS[harness];
+    return { imageGen: { harness, style, model: model ?? fallback.model, thinking: thinking ?? fallback.thinking ?? '',
+      defaults: IMAGE_DEFAULTS } };
+  }
+  async imageStart(p: Revision & { target?: unknown; floorIndex?: number; note?: unknown }) {
+    const run = rpcRunner(this.run), s = this.idle(p);
+    if (p.note !== undefined && (typeof p.note !== 'string' || [...p.note].length > 300)) throw Error('补充要求不能超过 300 字。');
+    const settings = this.data.imageGen;
+    const fallback: { model: string; thinking?: string } = IMAGE_DEFAULTS[settings.harness];
+    const delegate: Delegate = { harness: settings.harness, model: settings.model ?? fallback.model,
+      thinking: settings.thinking ?? fallback.thinking };
+    const clip = (text: string, chars: number) => [...text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()]
+      .slice(0, chars).join('');
+    privateDir(this.workspaceDir);
+    privateDir(this.inboxDir);
+    const imageBase = 'img-' + randomUUID();
+    const refs = (ids: (string | undefined)[]) => settings.harness !== 'antigravity' ? [] : ids
+      .map((id, i) => placeReference(this.images, id, this.inboxDir, `${imageBase}-ref${i}`)).filter((x): x is string => !!x);
+    let target: ImageTarget, label: string, brief: Omit<ImageBrief, 'harness' | 'outBase' | 'style' | 'note'>;
+    const { card } = s;
+    if (p.target === 'card') {
+      target = { kind: 'card' };
+      label = '生成角色头像';
+      brief = { subject: `「${card.name}」的角色头像：胸像，面向观众，背景简洁`, aspect: '1:1', references: [],
+        material: [`【角色】${card.name}`, `【设定】${clip(card.description, 1500)}`,
+          card.personality && `【性格】${clip(card.personality, 300)}`].filter(Boolean).join('\n') };
+    } else if (p.target === 'persona') {
+      if (s.personaId === null) throw Error('这个故事没有选人设，请先在「玩家」里选一个人设再生成头像。');
+      const persona = byId(this.data.personas, s.personaId, '人设');
+      target = { kind: 'persona', personaId: persona.id };
+      label = '生成玩家头像';
+      brief = { subject: `玩家角色「${persona.name}」的头像：胸像，面向观众，背景简洁`, aspect: '1:1', references: [],
+        material: [`【角色】${persona.name}`, `【设定】${clip(persona.description || '（没有写设定，请按名字和故事气质自由发挥）', 1500)}`,
+          `【所在的故事】${card.name}：${clip(card.scenario || card.description, 300)}`].join('\n') };
+    } else if (p.target === 'floor') {
+      const i = inRange(p.floorIndex as number, 1, s.floors.length, '楼层') - 1;
+      const floor = s.floors[i];
+      target = { kind: 'floor', floorKey: floor.key, candidate: floor.activeCandidate ?? 0 };
+      label = `第 ${i + 1} 楼配图`;
+      const persona = s.personaId === null ? undefined : this.data.personas.find(x => x.id === s.personaId);
+      brief = { subject: `故事第 ${i + 1} 楼的场景插画：选这一段最有画面感的时刻`, aspect: '16:9',
+        references: refs([card.avatarImage, persona?.avatar]),
+        material: [`【角色】${card.name}：${clip(card.description, 600)}`,
+          floor.input && `【${floor.player ?? s.player}的行动】${clip(floor.input, 300)}`,
+          `【本楼正文】${clip(floor.text, 2000)}`].filter(Boolean).join('\n') };
+    } else throw Error('配图对象无效。');
+    const prompt = imageTask({ ...brief, harness: settings.harness, outBase: join(this.inboxDir, imageBase),
+      style: settings.style, note: typeof p.note === 'string' ? p.note.trim() : '' });
+    try {
+      return await this.dispatchBackground(s, 'image_gen', label, { prompt } as ExternalTask & { prompt: string },
+        { imageTarget: target, imageBase }, run, delegate);
+    } catch (error) {
+      if (this.get(s).backgroundJob?.imageBase !== imageBase) clearInbox(this.inboxDir, imageBase);
+      throw error;
+    }
+  }
+  // An image travels in chunks: a large PNG is more than one Host message once it is base64.
+  imageOpen(p: { imageId?: unknown }) {
+    const { buffer, mime } = this.images.read(p?.imageId);
+    return { ...this.downloads.begin(buffer, String(p.imageId)), mime };
+  }
+  imageClear(p: Revision & { target?: unknown; floorIndex?: number }) {
+    const s = this.idle(p);
+    if (p.target === 'card') return this.view(this.saveCardAvatar({ ...s, revision: s.revision + 1 }, undefined));
+    if (p.target === 'persona') {
+      if (s.personaId === null) throw Error('这个故事没有选人设。');
+      this.savePersonaAvatar(s.personaId, undefined);
+      return this.view(this.save({ ...this.get(s), revision: s.revision + 1 }));
+    }
+    if (p.target !== 'floor') throw Error('配图对象无效。');
+    const i = inRange(p.floorIndex as number, 1, s.floors.length, '楼层') - 1;
+    const floor = s.floors[i];
+    const index = floor.activeCandidate ?? 0;
+    const candidates = candidatesOf(floor).map((c, n) => {
+      if (n !== index) return c;
+      const { image: _, ...rest } = c;
+      return rest;
+    });
+    return this.view(this.save({ ...s, revision: s.revision + 1, floors: s.floors.map((f, n) =>
+      n === i ? activateCandidate(f, candidates, index) : f) }));
+  }
+  // An uploaded picture for the card (shared by its playthroughs) or for a persona.
+  attachAvatar(p: { id?: string; revision?: number; personaId?: string; target?: unknown }, data: string) {
+    const buffer = Buffer.from(data, 'base64');
+    if (p.target === 'persona') {
+      if (typeof p.personaId !== 'string') throw Error('请指定人设。');
+      byId(this.data.personas, p.personaId, '人设');
+      this.savePersonaAvatar(p.personaId, this.images.save(buffer));
+      return this.personaList();
+    }
+    if (p.target !== 'card' || typeof p.id !== 'string' || typeof p.revision !== 'number') throw Error('请提供存档编号和版本。');
+    const s = this.idle({ id: p.id, revision: p.revision });
+    return this.view(this.saveCardAvatar({ ...s, revision: s.revision + 1 }, this.images.save(buffer)));
+  }
+  // The agent's reply is only a receipt; the picture is the file it was told to write.
+  private finishImage(current: Story, job: BackgroundJob, raw: string) {
+    const { imageTarget: target, imageBase } = job;
+    if (!target || !imageBase || !/^img-[0-9a-f-]{36}$/.test(imageBase)) throw Error('配图任务记录不完整。');
+    const buffer = takeInbox(this.inboxDir, imageBase);
+    if (!buffer) {
+      const why = /IMAGE_FAILED[ \t]+(.+)/.exec(raw)?.[1]?.trim();
+      throw Error('配图助手没有交回图片' + (why ? '：' + [...why].slice(0, 200).join('') : '。请打开配图会话查看，或放弃本轮。'));
+    }
+    const id = this.images.save(buffer);
+    const next = { ...current, backgroundJob: undefined, revision: current.revision + 1 };
+    if (target.kind === 'card') return { story: this.saveCardAvatar(next, id), summary: '角色头像已更新。' };
+    if (target.kind === 'persona') {
+      if (this.data.personas.some(x => x.id === target.personaId)) {
+        this.savePersonaAvatar(target.personaId, id);
+        return { story: this.save(next), summary: '玩家头像已更新。' };
+      }
+      return { story: this.save(next), summary: '人设已被删除，这张头像没有保存。' };
+    }
+    const i = next.floors.findIndex(f => f.key === target.floorKey);
+    const floor = next.floors[i];
+    if (!floor || target.candidate >= candidatesOf(floor).length)
+      return { story: this.save(next), summary: '那一楼已经不在了，这张配图没有保存。' };
+    const candidates = candidatesOf(floor).map((c, n) => n === target.candidate ? { ...c, image: id } : c);
+    next.floors = next.floors.map((f, n) => n === i ? activateCandidate(f, candidates, f.activeCandidate ?? 0) : f);
+    return { story: this.save(next), summary: `第 ${i + 1} 楼的配图已生成。` };
+  }
   async syncBackground(p: Ref) {
     const started = performance.now(), run = rpcRunner(this.run);
     const s = this.get(p), job = s.backgroundJob;
@@ -1290,6 +1557,13 @@ export class Studio {
       }
       const executor = req.executor === 'external_api' ? req.executor : req.directorMode;
       if (Buffer.byteLength(raw) > REPLY_LIMIT) throw Error('结果超过 256 KiB，未写入。');
+      if (req.kind === 'image_gen') {
+        const { story, summary } = this.finishImage(current, req, raw);
+        completed = { kind: req.kind, label: req.label, summary };
+        this.removeHandoff(req);
+        this.collectImages();
+        return story;
+      }
       const next = { ...current, backgroundJob: undefined, revision: current.revision + 1 };
       const { kind, label, targetOrdinal, sheetUids, inputHash, taskId, presetId } = req;
       if (kind === 'qrf_plan' && inputHash) {
@@ -1454,6 +1728,7 @@ export class Studio {
         !lstatSync(this.handoffDir, { throwIfNoEntry: false })?.isDirectory()) return;
     if (req.handoffFile === req.key + '.md') rmSync(join(this.handoffDir, req.handoffFile), { force: true });
     if (req.outputFile === req.key + '.out.md') rmSync(join(this.handoffDir, req.outputFile), { force: true });
+    if ('kind' in req && req.imageBase && /^img-[0-9a-f-]{36}$/.test(req.imageBase)) clearInbox(this.inboxDir, req.imageBase);
   }
   private readSubagentOutput(req: Directed) {
     if (typeof req.key !== 'string' || !THREAD_ID.test(req.key) || req.outputFile !== req.key + '.out.md' ||
@@ -1524,7 +1799,7 @@ export class Studio {
   private async readDirector(req: Directed, run: Runner) {
     const thread = directorId(req);
     const reply = await run(['thread', 'read', thread]);
-    check(reply, 'kind' in req ? req.harness : req.directorHarness ?? target(reply.harnessId ?? ''), thread);
+    check(reply, 'kind' in req ? req.directorHarness ?? req.harness : req.directorHarness ?? target(reply.harnessId ?? ''), thread);
     if (req.directorMode === 'subagent' && req.directorTurnId && reply.turn?.turnId &&
         req.directorTurnId !== reply.turn.turnId) throw Error('导演会话已切换回合，拒绝写入或取消。');
     return reply;
@@ -1784,35 +2059,32 @@ interface Context {
   handle(method:string,handler:(params:unknown)=>unknown):void;
 }
 
-// Keep the card, previous MVU snapshots and long archives out of the 2 MiB Host IPC channel.
-function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbState> | null = null,
-  archive: addons.AnalyzerState | null = null) {
-  const { customTemplateJson, ...tableDbConfig } = s.tableDbConfig;
-  const { preset, persona, books, globalRegex } = resources(s, data);
-  const scripts = resolveRegexScripts(globalRegex, preset, s.card);
-  const opening = renderOpening(s, persona, books);
-  // Display depth counts messages, the latest at 0, as SillyTavern's message formatting does.
-  const messages = (f: Floor) => 1 + Number(!!f.input);
-  const openingDisplay = renderDisplayText(opening, scripts, macroContext(s, persona, undefined, 0), {
-    richDisplay: s.richDisplayEnabled, depth: s.floors.reduce((n, f) => n + messages(f), 0),
-    supplyStatusPlaceholder: false,
-  });
-  let hasRichDisplay = !!openingDisplay.hasRichBlocks;
+// Display depth counts messages, the latest at 0, as SillyTavern's message formatting does.
+const floorMessages = (f: Floor) => 1 + Number(!!f.input);
+
+// The floors before `end` (0-based, exclusive) as the reader shows them, newest first until the
+// budget runs out; the newest one always fits, so every page makes progress.
+function floorItems(s: Story, scripts: RegexScript[], persona: string, end: number, budget = 640 * 1024 - 2) {
+  let depth = s.floors.slice(end).reduce((n, f) => n + floorMessages(f), 0);
   const floors = [];
-  let budget = 640 * 1024 - 2;
-  let depth = 0;
-  for (let i = s.floors.length - 1; i >= 0; i--) {
+  let hasRich = false;
+  for (let i = end - 1; i >= 0; i--) {
     const floor = s.floors[i];
     const { text, input, harness, matchedLoreCount, durationMs, memorySummary } = floor;
     const display = renderDisplayText(text, scripts, macroContext(s, persona, undefined, i + 1), {
       depth, richDisplay: s.richDisplayEnabled,
     });
-    depth += messages(floor);
-    const candidates = candidatesOf(floor).map((c, index) => ({ index, harness: c.harness, ...writerMetadata(c),
+    depth += floorMessages(floor);
+    const candidates = candidatesOf(floor).map((c, index) => ({ index, harness: c.harness,
+      ...(c.imported && { imported: true }), ...writerMetadata(c),
       ...(c.durationMs === undefined ? {} : { durationMs: c.durationMs }),
       ...(c.matchedLoreCount === undefined ? {} : { matchedLoreCount: c.matchedLoreCount }),
     }));
-    const item = { text, input, harness, index: i + 1, ...display, ...writerMetadata(floor),
+    // Imported reasoning sits beside the text; a reply's own thought tags are found in it.
+    const thinking = [floor.reasoning, display.thinking].filter(Boolean).join('\n\n');
+    const item = { text, input, harness, index: i + 1, ...display, ...(thinking && { thinking }),
+      ...(floor.image && { image: floor.image }),
+      ...(floor.imported && { imported: true }), ...writerMetadata(floor),
       ...(floor.player === undefined ? {} : { player: floor.player }),
       candidateIndex: floor.activeCandidate ?? 0, candidateCount: candidates.length, candidates,
       ...(memorySummary === undefined ? {} : { memorySummary }),
@@ -1820,13 +2092,32 @@ function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbS
       ...(durationMs === undefined ? {} : { durationMs }) };
     budget -= jsonBytes(item) + (floors.length ? 1 : 0);
     if (budget < 0 && floors.length) break;
-    if (display.hasRichBlocks) hasRichDisplay = true;
+    if (display.hasRichBlocks) hasRich = true;
     floors.unshift(item);
   }
+  return { floors, hasRich };
+}
+
+// Keep the card, previous MVU snapshots and long archives out of the 2 MiB Host IPC channel.
+function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbState> | null = null,
+  archive: addons.AnalyzerState | null = null) {
+  const { customTemplateJson, ...tableDbConfig } = s.tableDbConfig;
+  const { preset, persona, books, globalRegex } = resources(s, data);
+  const scripts = resolveRegexScripts(globalRegex, preset, s.card);
+  const opening = renderOpening(s, persona, books);
+  const openingDisplay = renderDisplayText(opening, scripts, macroContext(s, persona, undefined, 0), {
+    richDisplay: s.richDisplayEnabled, depth: s.floors.reduce((n, f) => n + floorMessages(f), 0),
+    supplyStatusPlaceholder: false,
+  });
+  const { floors, hasRich } = floorItems(s, scripts, persona, s.floors.length);
+  const hasRichDisplay = !!openingDisplay.hasRichBlocks || hasRich;
   const { card } = s;
   const embedded = card.embeddedLorebook;
+  const personaAvatar = s.personaId === null ? undefined : data.personas.find(x => x.id === s.personaId)?.avatar;
   return {
     id: s.id, name: card.name, opening, player: s.player, revision: s.revision,
+    ...(card.avatarImage && { avatarImage: card.avatarImage }),
+    ...(personaAvatar && { personaAvatar }),
     dispatchMode: s.dispatchMode, writerRole: s.writerRole, writerModels: s.writerModels,
     directorMode: s.directorMode, subagentTier: s.subagentTier,
     sensitiveFilterConfig: s.sensitiveFilterConfig, promptPaddingConfig: s.promptPaddingConfig,
@@ -1846,7 +2137,8 @@ function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbS
     totalFloors: s.floors.length, personaId: s.personaId, personaDescription: persona,
     greetingIndex: s.greetingIndex, greetingCount: 1 + (card.alternateGreetings?.length ?? 0),
     presetId: s.presetId, lorebookIds: s.lorebookIds, authorsNote: s.authorsNote,
-    authorsNoteEnabled: s.authorsNoteEnabled,
+    authorsNoteEnabled: s.authorsNoteEnabled, authorsNoteDepth: s.authorsNoteDepth,
+    authorsNoteRole: s.authorsNoteRole, authorsNoteInterval: s.authorsNoteInterval,
     embeddedLorebook: embedded ? {
       name: embedded.name, entryCount: embedded.entries.length, enabled: s.embeddedLorebookEnabled,
     } : null,
@@ -1963,7 +2255,7 @@ export function activate(ctx: Context) {
   register('upload.chunk', uploads.chunk.bind(uploads));
   register('upload.abort', uploads.abort.bind(uploads));
   type UploadParams = Partial<Revision & Pick<Create, 'player' | 'personaId'>> &
-    { playthroughName?: string; name?: string; confirmOverwrite?: boolean };
+    { playthroughName?: string; name?: string; confirmOverwrite?: boolean; target?: 'card' | 'persona' };
   register('upload.commit', async ({ uploadId, params = {} }: { uploadId: string; params?: UploadParams }) => {
     const { kind, name, data } = uploads.take(uploadId);
     if (!params || typeof params !== 'object' || Array.isArray(params)) throw Error('上传参数无效。');
@@ -1977,15 +2269,19 @@ export function activate(ctx: Context) {
       case 'preset': return presetResult(studio.importPreset(file));
       case 'regex': return regexResult(studio.importRegex(file));
     }
+    if (kind === 'avatar' && params.target === 'persona') return studio.attachAvatar(params, data);
     if (typeof params.id !== 'string' || typeof params.revision !== 'number') throw Error('请提供存档编号和版本。');
     const revision = { id: params.id, revision: params.revision };
     await studio.ensureEjsForStory(studio.get(revision));
     switch (kind) {
       case 'chat_jsonl':
         return studio.importChat({ ...revision, jsonl: data, playthroughName: params.playthroughName }, true);
+      case 'story_archive':
+        return studio.importArchive({ ...revision, json: data, playthroughName: params.playthroughName }, true);
       case 'tabledb_template':
         return templateResult(studio.replaceTable({ ...revision, ...file, confirmOverwrite: params.confirmOverwrite }, false));
       case 'ruby_config': return analyzerResult(studio.analyzerConfig({ ...revision, json: data }, false));
+      case 'avatar': return studio.attachAvatar({ ...revision, target: 'card' }, data);
     }
   });
   register('create', studio.createForHost);
@@ -1997,7 +2293,22 @@ export function activate(ctx: Context) {
   registerStory('floor.selectCandidate', studio.selectCandidate, s => studio.view(s));
   registerStory('state.patch', studio.patchState, s => studio.view(s));
   registerStory('story.importChat', studio.importChat);
+  registerStory('story.importArchive', studio.importArchive);
   registerStory('story.export', studio.exportStory);
+  registerStory('floors.page', studio.floorsPage);
+  register('export.begin', studio.exportBegin);
+  register('imageGen.save', studio.imageSettings);
+  register('image.open', studio.imageOpen);
+  registerStory('image.start', studio.imageStart, async job => studio.view(await job));
+  registerStory('image.clear', studio.imageClear);
+  // A picture small enough for one Host message; larger ones arrive through upload.* as 'avatar'.
+  register('image.attach', (p: Parameters<Studio['attachAvatar']>[0] & { data?: unknown }) => {
+    if (typeof p?.data !== 'string' || Buffer.byteLength(p.data) >= IPC_LIMIT - 64 * 1024)
+      throw Error('图片过大，请使用分片上传。');
+    return studio.attachAvatar(p, p.data);
+  });
+  register('export.chunk', (p: { downloadId: string; index: number }) => studio.downloads.chunk(p));
+  register('export.abort', (p: { downloadId: string }) => studio.downloads.abort(p));
   registerStory('draft.commit', studio.commitDraft, s => studio.view(s));
   registerStory('draft.discard', studio.discardDraft, s => studio.view(s));
   registerStory('sync', async (p: Ref) => studio.view(await studio.sync(p, { recoverProtectedPaths: true })));

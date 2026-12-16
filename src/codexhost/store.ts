@@ -10,6 +10,7 @@ import { DEFAULT_TABLE_DATABASE_CONFIG, DEFAULT_PLOT_PLANNER_CONFIG, resolveTabl
 import { withHelperScriptIds } from '../core/helper-scripts.js';
 import { DEFAULT_EXTERNAL_API, normalizeExternalApi, type BackgroundExecutor, type ExternalApiSettings } from './external-api.js';
 import type { SubagentTier } from './roles.js';
+import { IMAGE_ID } from './images.js';
 
 export const harnesses = ['claude-code', 'antigravity', 'codex'] as const;
 export type Harness = typeof harnesses[number];
@@ -41,6 +42,12 @@ export type Draft = WriterMetadata & {
 export type Candidate = WriterMetadata & {
   harness: Harness; text: string; state: Record<string, unknown>;
   memorySummary?: string; matchedLoreCount?: number; durationMs?: number;
+  /** Reasoning kept apart from the text, as SillyTavern does. It is shown but never sent in a prompt. */
+  reasoning?: string;
+  /** Came from an imported chat, so no harness wrote it; harness only keeps the type total. */
+  imported?: true;
+  /** An illustration of this candidate's text (an image id). */
+  image?: string;
 };
 // player: the name the input was written under. Older floors lack it and fall back to the story's.
 export type Floor = Pick<Pending, 'key' | 'thread' | 'input' | 'turnId' | 'startedAt'> & Candidate & {
@@ -55,34 +62,60 @@ export function writerMetadata({ model, thinking, writerRole, writerThread }: Wr
 }
 
 // Keep single-candidate floors compact on disk, including archives from earlier versions.
+function sourceOf({ reasoning, imported, image }: Candidate): Pick<Candidate, 'reasoning' | 'imported' | 'image'> {
+  return { ...(reasoning === undefined ? {} : { reasoning }), ...(imported ? { imported } : {}),
+    ...(image === undefined ? {} : { image }) };
+}
+
 export function candidatesOf(floor: Floor): Candidate[] {
   if (floor.candidates?.length) return floor.candidates;
   const { harness, text, state, memorySummary, matchedLoreCount, durationMs } = floor;
-  return [{ harness, text, state, memorySummary, matchedLoreCount, durationMs, ...writerMetadata(floor) }];
+  return [{ harness, text, state, memorySummary, matchedLoreCount, durationMs, ...sourceOf(floor),
+    ...writerMetadata(floor) }];
 }
 
 export function activateCandidate(floor: Floor, candidates: Candidate[], index: number): Floor {
-  const { model, thinking, writerRole, writerThread, ...base } = floor;
+  const { model, thinking, writerRole, writerThread, reasoning, imported, image, ...base } = floor;
   const { harness, text, state, memorySummary, matchedLoreCount, durationMs } = candidates[index];
   return { ...base, candidates, activeCandidate: index, harness, text, state,
-    memorySummary, matchedLoreCount, durationMs, ...writerMetadata(candidates[index]) };
+    memorySummary, matchedLoreCount, durationMs, ...sourceOf(candidates[index]), ...writerMetadata(candidates[index]) };
 }
+export type Role = 'system' | 'user' | 'assistant';
+export type DepthPrompt = { prompt: string; depth: number; role: Role };
 export type Card = Pick<CharacterCard, 'name' | 'description' | 'personality' | 'scenario' |
   'firstMessage' | 'alternateGreetings' | 'systemPrompt' | 'postHistoryInstructions' |
   'messageExample' | 'embeddedLorebook' | 'regexScripts'> & {
     analyzerConfig?: NormalizedCardAnalyzerConfig;
     tavernHelperScripts?: TavernHelperScript[];
+    /** The character's note (SillyTavern card extension depth_prompt). */
+    depthPrompt?: DepthPrompt;
+    /** The character's avatar (an image id): the card PNG itself, an upload or a generated one. */
+    avatarImage?: string;
   };
 
+// SillyTavern writes { prompt, depth, role } with depth 4 and role system by default.
+export function depthPromptOf(raw: unknown): DepthPrompt | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const { prompt, depth, role } = raw as Record<string, unknown>;
+  if (typeof prompt !== 'string' || !prompt.trim()) return undefined;
+  return { prompt, depth: Number.isInteger(depth) && (depth as number) >= 0 && (depth as number) <= 999 ? depth as number : 4,
+    role: role === 'user' || role === 'assistant' ? role : 'system' };
+}
+
 export type HostAnalyzerSettings = { enabled: boolean; activePresetId: string; autoTrigger: boolean };
-export type BackgroundJobKind = 'table_fill' | 'qrf_plan' | 'ruby_analyze';
+export type BackgroundJobKind = 'table_fill' | 'qrf_plan' | 'ruby_analyze' | 'image_gen';
+export type ImageTarget = { kind: 'card' } | { kind: 'persona'; personaId: string } |
+  { kind: 'floor'; floorKey: string; candidate: number };
 export type BackgroundJob = {
   executor?: BackgroundExecutor;
   key: string; kind: BackgroundJobKind; label: string; stage: 'dispatching' | 'writing';
-  directorMode: DirectorMode; harness: Harness; directorThread: string; directorTurnId?: string;
+  // harness is the worker's; directorHarness is set only when the director runs elsewhere (images).
+  directorMode: DirectorMode; harness: Harness; directorHarness?: Harness; directorThread: string; directorTurnId?: string;
   writerThread?: string; writerTurnId?: string; writerTaskName?: string; handoffFile?: string; outputFile?: string;
   startedAt: number; stopping?: boolean; blockedReason?: 'approval'; targetOrdinal?: number; sheetUids?: string[];
   inputHash?: string; taskId?: number; presetId?: string;
+  /** An image job: what the picture is for, and the inbox name its agent was told to write. */
+  imageTarget?: ImageTarget; imageBase?: string;
 };
 
 export type Story = {
@@ -110,10 +143,30 @@ export type Story = {
   greetingIndex: number; presetId: string | null; lorebookIds: string[];
   embeddedLorebookEnabled: boolean; personaId: string | null;
   authorsNote: string; authorsNoteEnabled: boolean; initState: Record<string, unknown>;
+  /** null keeps the note beside this turn's action; a number injects it at that depth like SillyTavern. */
+  authorsNoteDepth: number | null; authorsNoteRole: Role;
+  /** Insert the note every this many turns; 0 never inserts it. */
+  authorsNoteInterval: number;
 };
 
-export type Persona = { id: string; name: string; description: string };
+export type Persona = { id: string; name: string; description: string; avatar?: string };
+export const IMAGE_HARNESSES = ['antigravity', 'codex'] as const;
+/** Image agents: a light model on a harness with a built-in image tool, plus a house style. */
+export type ImageSettings = { harness: typeof IMAGE_HARNESSES[number]; model?: string; thinking?: string; style: string };
+export const IMAGE_DEFAULTS = {
+  antigravity: { model: 'gemini-4-carbon', thinking: 'low' }, codex: { model: 'gpt-6-luna' },
+} as const;
+export function normalizeImageSettings(raw: unknown): ImageSettings {
+  const v = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+  const harness = IMAGE_HARNESSES.includes(v.harness as ImageSettings['harness'])
+    ? v.harness as ImageSettings['harness'] : 'antigravity';
+  const option = (x: unknown) => typeof x === 'string' && MODEL_OPTION.test(x) ? x : undefined;
+  const style = typeof v.style === 'string' ? [...v.style.trim()].slice(0, 300).join('') : '';
+  const model = option(v.model), thinking = option(v.thinking);
+  return { harness, ...(model && { model }), ...(thinking && { thinking }), style };
+}
 export type Library = {
+  imageGen: ImageSettings;
   externalApi: ExternalApiSettings;
   helperScripts: (TavernHelperScript & { id: string })[];
   director?: DirectorBinding;
@@ -161,7 +214,7 @@ export function readJson<T extends object>(file: string, warnings: string[], fal
 
 export function readLibrary(file: string, warnings: string[] = []): Library {
   const library = readJson<Library>(file, warnings, {
-    externalApi: { ...DEFAULT_EXTERNAL_API }, helperScripts: [],
+    externalApi: { ...DEFAULT_EXTERNAL_API }, helperScripts: [], imageGen: normalizeImageSettings(undefined),
     presets: [], lorebooks: [], regexScripts: [],
     personas: [{ id: 'default', name: '旅人', description: '' }], activePersonaId: 'default',
   }, data => !!data && Array.isArray(data.personas) && data.personas.length > 0 &&
@@ -171,6 +224,8 @@ export function readLibrary(file: string, warnings: string[] = []): Library {
   library.lorebooks ??= [];
   library.regexScripts ??= [];
   library.helperScripts = withHelperScriptIds(Array.isArray(library.helperScripts) ? library.helperScripts : []);
+  library.imageGen = normalizeImageSettings(library.imageGen);
+  for (const persona of library.personas) if (persona.avatar !== undefined && !IMAGE_ID.test(persona.avatar)) delete persona.avatar;
   try { library.externalApi = normalizeExternalApi(DEFAULT_EXTERNAL_API, library.externalApi ?? {}); }
   catch {
     library.externalApi = { ...DEFAULT_EXTERNAL_API };
@@ -201,6 +256,7 @@ export function storyDefaults() {
     ejsEnabled: true, richDisplayEnabled: false, richBridgeEnabled: false, backgroundExecutor: 'director' as const,
     greetingIndex: 0, presetId: null, lorebookIds: [], embeddedLorebookEnabled: true,
     personaId: null, authorsNote: '', authorsNoteEnabled: false, initState: {},
+    authorsNoteDepth: null as number | null, authorsNoteRole: 'system' as Role, authorsNoteInterval: 1,
   };
 }
 
@@ -232,13 +288,15 @@ export function checkSize(item: Card | Preset | Lorebook, label: string) {
 export function storeCard(parsed: CharacterCard): Card {
   const { name, description, personality, scenario, firstMessage, alternateGreetings,
     systemPrompt, postHistoryInstructions, messageExample, embeddedLorebook, regexScripts } = parsed;
+  const depthPrompt = depthPromptOf(parsed.customExtensions?.depth_prompt);
   if (!name || !(description || firstMessage || personality || scenario || alternateGreetings?.length))
     throw Error('角色卡缺少人物或开场信息。');
   const analyzerConfig = extractCardAnalyzerConfig(parsed);
   const scripts = withHelperScriptIds(parsed.tavernHelperScripts ?? []);
   if (scripts.reduce((sum, script) => sum + Buffer.byteLength(script.content), 0) > 256 * 1024)
     throw Error('卡片助手脚本超过 256 KiB。');
-  const card = { ...(scripts.length && { tavernHelperScripts: scripts }), ...(analyzerConfig && { analyzerConfig }), name, description, personality, scenario, firstMessage, alternateGreetings,
+  const card = { ...(scripts.length && { tavernHelperScripts: scripts }), ...(analyzerConfig && { analyzerConfig }),
+    ...(depthPrompt && { depthPrompt }), name, description, personality, scenario, firstMessage, alternateGreetings,
     systemPrompt, postHistoryInstructions, messageExample, embeddedLorebook, regexScripts };
   checkSize(card, '卡片文本');
   return card;

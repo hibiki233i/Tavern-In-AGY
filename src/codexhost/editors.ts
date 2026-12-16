@@ -72,19 +72,33 @@ export function patchCard(card: Card, patch: unknown): Card {
 
 export function bookName(raw: unknown) { return checked(name, raw, '世界书名称'); }
 
+// The form offers SillyTavern's eight positions as one choice. Positions 2/3/5/6/7 are stored as
+// after_char plus stPosition, so a consumer that knows only three positions keeps its fallback.
+const ST_PLACES = ['an_top', 'an_bottom', 'em_top', 'em_bottom', 'outlet'] as const;
+type Place = LorebookEntry['position'] | typeof ST_PLACES[number];
 const entryFields = z.object({
   uid: z.string().min(1), comment: z.string(), keys: strings, secondaryKeys: strings,
   selective: z.boolean(), selectiveLogic: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]),
   constant: z.boolean(), content: text(128), enabled: z.boolean(), order, depth, role,
-  position: z.enum(['before_char', 'after_char', 'in_chat']), preventRecursion: z.boolean(),
+  position: z.enum(['before_char', 'after_char', 'in_chat', ...ST_PLACES]), preventRecursion: z.boolean(),
   excludeRecursion: z.boolean(), caseSensitive: z.boolean(),
+  outletName: z.string().trim().refine(v => [...v].length <= 120, '超过 120 字'),
 }).partial().strict();
 
 export function entryDetail(e: LorebookEntry) {
   const { uid, comment, keys, secondaryKeys, selective, selectiveLogic, constant, content, enabled, order,
     position, depth = 0, role = 'system', preventRecursion = false, excludeRecursion = false, caseSensitive = false } = e;
   return { uid, comment, keys, secondaryKeys, selective, selectiveLogic, constant, content, enabled, order,
-    position, depth, role, preventRecursion, excludeRecursion, caseSensitive };
+    position: e.stPosition ?? position, ...(e.outletName !== undefined && { outletName: e.outletName }),
+    depth, role, preventRecursion, excludeRecursion, caseSensitive };
+}
+
+function placeEntry(entry: LorebookEntry, place: Place, outletName = entry.outletName): LorebookEntry {
+  const { stPosition: _st, outletName: _outlet, ...rest } = entry;
+  if (!(ST_PLACES as readonly string[]).includes(place)) return { ...rest, position: place as LorebookEntry['position'] };
+  if (place === 'outlet' && !outletName) throw Error('世界书词条的出口名称不能为空。');
+  return { ...rest, position: 'after_char', stPosition: place as typeof ST_PLACES[number],
+    ...(place === 'outlet' && { outletName }) };
 }
 
 export type EntryChange = { entry: unknown } | { uid: string; enabled: boolean } | { uid: string };
@@ -98,8 +112,14 @@ export function editBook(book: Lorebook, op: 'save' | 'delete' | 'toggle', p: En
     uid: randomUUID().slice(0, 12), keys: [], secondaryKeys: [], selective: false, selectiveLogic: 0,
     constant: false, content: '', comment: '', enabled: true, order: 100, position: 'after_char',
   };
-  const next = patch ? { ...base, ...patch } :
-    { ...base, enabled: checked(z.boolean(), 'enabled' in p ? p.enabled : null, '开关值') };
+  let next: LorebookEntry;
+  if (patch) {
+    const { position, outletName, ...fields } = patch;
+    next = { ...base, ...fields };
+    // A save that leaves the position out leaves it, and its outlet, as they were.
+    if (position !== undefined) next = placeEntry(next, position, outletName ?? base.outletName);
+    else if (outletName !== undefined && next.stPosition === 'outlet') next = { ...next, outletName };
+  } else next = { ...base, enabled: checked(z.boolean(), 'enabled' in p ? p.enabled : null, '开关值') };
   return { ...book, entries: old ? book.entries.map(e => e === old ? next : e) : [...book.entries, next] };
 }
 
@@ -156,10 +176,12 @@ export function editRegex(rules: Library['regexScripts'], raw: unknown) {
 const MiB = 1024 * 1024;
 export const CHAT_LIMIT = 6 * MiB;
 const uploadLimits = {
-  card_png: 12 * MiB, chat_jsonl: CHAT_LIMIT, card_json: 2 * MiB, lorebook: 2 * MiB,
+  card_png: 12 * MiB, avatar: 8 * MiB, chat_jsonl: CHAT_LIMIT, story_archive: CHAT_LIMIT, card_json: 2 * MiB, lorebook: 2 * MiB,
   preset: 2 * MiB, regex: 2 * MiB, tabledb_template: 2 * MiB, ruby_config: 2 * MiB,
 };
 type Begin = { kind: keyof typeof uploadLimits; totalBytes: number; name?: string };
+// Pictures arrive as base64 and are kept as bytes; everything else is UTF-8 text.
+const BINARY = new Set<string>(['card_png', 'avatar']);
 type Upload = Begin & {
   buffer: Buffer; nextIndex: number; receivedBytes: number; expires: number; timer: NodeJS.Timeout;
 };
@@ -203,7 +225,7 @@ export class Uploads {
     if (index !== s.nextIndex) throw Error('请按顺序上传分片。');
     if (typeof data !== 'string' || !data || Buffer.byteLength(data) > MiB)
       throw Error('分片不能为空或超过 1 MiB。');
-    const binary = s.kind === 'card_png';
+    const binary = BINARY.has(s.kind);
     const bytes = Buffer.from(data, binary ? 'base64' : 'utf8');
     if (binary && bytes.toString('base64') !== data) throw Error('PNG 分片的 Base64 编码无效。');
     if (s.receivedBytes + bytes.length > s.totalBytes) throw Error('累计分片超过声明的文件大小。');
@@ -217,7 +239,7 @@ export class Uploads {
     const s = this.session(uploadId);
     try {
       if (s.receivedBytes !== s.totalBytes) throw Error('文件尚未上传完整。');
-      return { kind: s.kind, name: s.name, data: s.buffer.toString(s.kind === 'card_png' ? 'base64' : 'utf8') };
+      return { kind: s.kind, name: s.name, data: s.buffer.toString(BINARY.has(s.kind) ? 'base64' : 'utf8') };
     } finally {
       this.release(uploadId);
     }
@@ -225,6 +247,53 @@ export class Uploads {
 
   abort({ uploadId }: { uploadId: string }) {
     this.release(uploadId);
+    return { aborted: true };
+  }
+}
+
+// The mirror of Uploads: a finished file waits in memory and leaves in chunks small enough for one
+// Host message each (base64 makes a 512 KiB chunk about 683 KiB). The last chunk releases it.
+export const DOWNLOAD_LIMIT = 32 * MiB;
+type Download = { buffer: Buffer; filename: string; expires: number; timer: NodeJS.Timeout };
+
+export class Downloads {
+  private sessions = new Map<string, Download>();
+  static readonly chunkBytes = 512 * 1024;
+
+  private release(id: string) {
+    const session = this.sessions.get(id);
+    if (session) clearTimeout(session.timer);
+    this.sessions.delete(id);
+  }
+
+  begin(content: string | Buffer, filename: string) {
+    const buffer = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
+    if (buffer.length > DOWNLOAD_LIMIT) throw Error('导出文件超过 ' + DOWNLOAD_LIMIT / MiB + ' MiB。');
+    for (const [id, session] of this.sessions) if (session.expires <= Date.now()) this.release(id);
+    if (this.sessions.size >= 4) throw Error('最多同时导出 4 个文件，请稍后再试。');
+    const downloadId = randomUUID();
+    this.sessions.set(downloadId, { buffer, filename, expires: Date.now() + lifetime,
+      timer: setTimeout(() => this.release(downloadId), lifetime).unref() });
+    return { downloadId, filename, bytes: buffer.length, chunkBytes: Downloads.chunkBytes,
+      chunkCount: Math.max(1, Math.ceil(buffer.length / Downloads.chunkBytes)) };
+  }
+
+  chunk({ downloadId, index }: { downloadId: string; index: number }) {
+    const session = this.sessions.get(downloadId);
+    if (!session || session.expires <= Date.now()) {
+      this.release(downloadId);
+      throw Error('导出会话不存在或已过期，请重新导出。');
+    }
+    const count = Math.max(1, Math.ceil(session.buffer.length / Downloads.chunkBytes));
+    if (!Number.isInteger(index) || index < 0 || index >= count) throw Error('导出分片序号无效。');
+    const start = index * Downloads.chunkBytes;
+    const data = session.buffer.subarray(start, start + Downloads.chunkBytes).toString('base64');
+    if (index === count - 1) this.release(downloadId);
+    return { downloadId, index, data, done: index === count - 1 };
+  }
+
+  abort({ downloadId }: { downloadId: string }) {
+    this.release(downloadId);
     return { aborted: true };
   }
 }

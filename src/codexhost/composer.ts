@@ -9,7 +9,7 @@ import { applyRegexScripts, closeDanglingCotTags, foldUnknownCustomTags, resolve
   sanitizeStaticHtml, splitFloorSegments, type FloorSegment } from '../core/regex-engine.js';
 import { blankSpans, findProtectedSpans, removeSpans, type TextSpan } from '../core/text-ranges.js';
 import type { HostEjsContext } from './ejs-sandbox.js';
-import type { Lorebook, RegexScript } from '../core/types.js';
+import type { Lorebook, LorebookEntry, RegexScript } from '../core/types.js';
 import { getEffectiveDbBoundaryOrdinal, hasAnyDbDataRows } from '../core/table-db-engine.js';
 import type { PendingPlotPlan, StoryTableDatabaseState } from '../core/table-db-types.js';
 import { buildTableDatabaseLorebook } from '../core/table-db-worldbook.js';
@@ -149,8 +149,12 @@ export function tableTakesOver(s: Story, options: MemoryContext) {
     s.tableDbConfig.enabled && hasAnyDbDataRows(options.tableDbState);
 }
 
+// fillHistory: without the memory plugin, take as many full floors as fit instead of the last 16.
+// Only for a writer that starts fresh each turn; a bound thread already holds every earlier prompt.
+// byteLimit: room left for this prompt when role instructions share its task file.
 export function composePrompt(s: Story, input: string, library: Library,
-  options: MemoryContext & { historyFloors?: Floor[]; baseState?: Record<string, unknown> } = {}) {
+  options: MemoryContext & { historyFloors?: Floor[]; baseState?: Record<string, unknown>;
+    fillHistory?: boolean; byteLimit?: number } = {}) {
   if (typeof input !== 'string' || !input.trim()) throw Error('请先输入行动。');
   const { card, player } = s;
   const floors = options.historyFloors ?? s.floors;
@@ -175,49 +179,62 @@ export function composePrompt(s: Story, input: string, library: Library,
   const scripts = resolveRegexScripts(globalRegex, preset, card);
   const filter = (text: string, placement: number, depth: number) =>
     applyRegexScripts(text, scripts, { placement, depth, target: 'prompt', macroCtx: ctx });
-  const recent = floors.slice(-(s.memoryEnabled ? s.recentFullFloors : 16));
+  const window = s.memoryEnabled ? s.recentFullFloors : options.fillHistory ? floors.length : 16;
+  const recent = window ? floors.slice(-window) : [];
   const boundary = floors.length - recent.length;
-  const history: string[] = [];
+  const limit = Math.min(PROMPT_LIMIT, options.byteLimit ?? PROMPT_LIMIT);
+  // One entry per floor: a summary line, or the floor's messages. Trimming drops whole floors.
+  const history: string[][] = [];
+  // A summary line stands for its floor's messages when in-chat depth is counted.
+  const summaryWeights: number[] = [];
   if (s.memoryEnabled) {
     const covered = takeover ? getEffectiveDbBoundaryOrdinal(options.tableDbState) - Number(!!opening.trim()) : 0;
     for (let i = Math.max(0, covered, boundary - 40); i < boundary; i++) {
       const f = floors[i];
       const summary = f.memorySummary || [...f.text.slice(0, 360)].slice(0, 180).join('');
-      history.push(`[第 ${i + 1} 楼摘要] ${summary}`);
+      history.push([`[第 ${i + 1} 楼摘要] ${summary}`]);
+      summaryWeights.push(1 + Number(!!f.input));
     }
   }
+  let summaries = history.length;
   // Regex depth counts messages from the end, as SillyTavern does while building a prompt: this
   // turn's action is 0, the last reply 1, the input before it 2. A floor without an input (possible
   // in an imported chat) has no message to count. Each floor keeps the name it was written under,
   // so switching personas never rewrites who said what.
-  const recentLines: string[] = [];
+  const recentEntries: string[][] = [];
   for (let i = recent.length - 1, depth = 0; i >= 0; i--) {
     const f = recent[i];
-    const reply = filter(f.text, 2, ++depth);
-    const said = f.input ? filter(f.input, 1, ++depth) : '';
-    recentLines.unshift((f.player ?? player) + '：' + said + '\n' + card.name + '：' + reply);
+    const reply = card.name + '：' + filter(f.text, 2, ++depth);
+    recentEntries.unshift(f.input ? [(f.player ?? player) + '：' + filter(f.input, 1, ++depth), reply] : [reply]);
   }
-  history.push(...recentLines);
+  history.push(...recentEntries);
   const action = filter(input, 1, 0);
   if (!floors.length) ctx.lastCharMessage = opening;
   const names = new Map(active.map(b => [b.id, b.name]));
   // SillyTavern reads no per-book recursion flag (recursive_scanning exists only in its card spec
   // types): recursion and whole-word matching are global settings, both on by default.
   const scan = scanLorebooks(active.map(b => ({ ...b, recursiveScanning: true })), {
-    recentMessages: [opening, ...history, action], currentTurn: floors.length + 1,
+    recentMessages: [opening, ...history.map(entry => entry.join('\n')), action], currentTurn: floors.length + 1,
     cooldownTurns: 0, injectedLorebookTurns: {}, matchWholeWords: true,
   });
   const hits = [...scan.constantBefore, ...scan.constantAfter, ...scan.triggered];
+  type Place = NonNullable<LorebookEntry['stPosition']> | LorebookEntry['position'];
+  const place = (entry: LorebookEntry): Place => entry.stPosition ?? entry.position;
   const matchedLore = hits.map(({ bookId, entry }) => ({
-    bookName: names.get(bookId)!, comment: entry.comment, position: entry.position,
+    bookName: names.get(bookId)!, comment: entry.comment, position: place(entry),
   }));
-  const worldInfo = (position: 'before_char' | 'after_char') => hits
-    .filter(x => x.entry.position === position).sort((a, b) => a.entry.order - b.entry.order)
-    .map(x => x.entry.content).join('\n');
+  const placed = (where: Place) => hits.filter(x => place(x.entry) === where)
+    .sort((a, b) => a.entry.order - b.entry.order).map(x => x.entry);
+  const worldInfo = (where: Place) => placed(where).map(entry => entry.content).join('\n');
+  // Position 7: each named outlet is read back where a prompt writes {{outlet::name}}.
+  const outlets: Record<string, string[]> = {};
+  for (const entry of placed('outlet')) if (entry.outletName) (outlets[entry.outletName] ??= []).push(expand(entry.content));
+  ctx.outlets = Object.fromEntries(Object.entries(outlets).map(([name, parts]) => [name, parts.join('\n')]));
   const slots = {
     worldInfoBefore: worldInfo('before_char'), charDescription: card.description,
     charPersonality: card.personality, scenario: card.scenario, personaDescription: persona,
-    worldInfoAfter: worldInfo('after_char'), dialogueExamples: card.messageExample,
+    worldInfoAfter: worldInfo('after_char'),
+    dialogueExamples: [worldInfo('em_top'), card.messageExample, worldInfo('em_bottom')].filter(Boolean).join('\n'),
   };
   const compiled = preset ? compilePreset(preset, ctx, slots, { ejsRender: renderEjs }) : null;
   const settings = compiled?.staticText ?? [
@@ -225,18 +242,26 @@ export function composePrompt(s: Story, input: string, library: Library,
     slots.scenario, persona, slots.worldInfoAfter, slots.dialogueExamples,
   ].map(expand).filter(Boolean).join('\n');
   const blocks = compiled?.depthBlocks ?? [];
-  for (const { entry } of hits) {
-    if (entry.position !== 'in_chat') continue;
-    blocks.push({ text: expand(entry.content), depth: entry.depth ?? 0, role: entry.role ?? 'system',
-      order: entry.order, seq: blocks.length });
-  }
+  const inject = (text: string, depth: number, role: LorebookEntry['role'] = 'system', order = 100) => {
+    if (text.trim()) blocks.push({ text, depth, role: role ?? 'system', order, seq: blocks.length });
+  };
+  for (const entry of placed('in_chat')) inject(expand(entry.content), entry.depth ?? 0, entry.role, entry.order);
+  // The character's note (card extension depth_prompt), injected like SillyTavern's.
+  if (card.depthPrompt) inject(expand(card.depthPrompt.prompt), card.depthPrompt.depth, card.depthPrompt.role);
+  // The author's note joins the World Info entries placed around it (positions 2 and 3), every
+  // `interval` turns. With no depth set it keeps Host's own place, beside this turn's action.
+  const interval = s.authorsNoteInterval;
+  const noteDue = interval > 0 && (floors.length + 1) % interval === 0;
+  const note = noteDue ? [expand(worldInfo('an_top')), s.authorsNoteEnabled ? expand(s.authorsNote) : '',
+    expand(worldInfo('an_bottom'))].filter(text => text.trim()).join('\n') : '';
+  const noteText = note ? '【作者注释】' + note : '';
+  if (s.authorsNoteDepth !== null) inject(noteText, s.authorsNoteDepth, s.authorsNoteRole);
   blocks.sort(compareInChatDepthBlocks);
   const padding = s.promptPaddingConfig.enabled ? buildPromptPaddingBlock(s.promptPaddingConfig).block : '';
   const head = [padding, '【人物与世界】' + card.name, settings, opening, '【近期剧情】'].filter(Boolean);
   const tail = [
-    ...blocks.filter(b => b.depth >= 1).map(b => b.text),
     '【当前状态】', JSON.stringify(ctx.statData),
-    s.authorsNoteEnabled && s.authorsNote ? '【作者注释】' + expand(s.authorsNote) : '',
+    s.authorsNoteDepth === null ? noteText : '',
     options.plotPlan?.planText.trim() ? '【本轮剧情细纲（QRF）】\n' + options.plotPlan.planText.trim() : '',
     '【玩家行动】', player + '：' + action,
     ...blocks.filter(b => b.depth <= 0).map(b => b.text),
@@ -247,10 +272,37 @@ export function composePrompt(s: Story, input: string, library: Library,
       ? '请在正文末尾、<update> 之前或之外，用 <memory_summary>...</memory_summary> 包裹约 150–250 字的客观剧情小总结。'
       : '',
   ].filter(Boolean);
+  // A block at depth d sits before the d-th message from the end, counting this turn's action as the
+  // first, as SillyTavern inserts in-chat prompts: depth 1 directly before the action section, deeper
+  // ones between earlier messages, and any deeper than the history at its very top (TableDB's 9999).
+  // Deepest first; an inserted block weighs nothing, and a shallower one never lands above it.
+  const deep = blocks.filter(b => b.depth >= 1);
+  const withDepthBlocks = () => {
+    const units = [...history.slice(0, summaries).map(([text], i) => ({ text, weight: summaryWeights[i] })),
+      ...history.slice(summaries).flat().map(text => ({ text, weight: 1 }))];
+    let floor = 0;
+    for (const block of deep) {
+      let at = units.length;
+      for (let left = block.depth - 1; left > 0 && at > floor;) left -= units[--at].weight;
+      units.splice(at, 0, { text: block.text, weight: 0 });
+      floor = at + 1;
+    }
+    return units.map(unit => unit.text);
+  };
 
+  // Drop the oldest floors that cannot fit before the exact loop below, which rebuilds the whole
+  // prompt per floor: with a filled history that would be quadratic.
+  let size = Buffer.byteLength([...head, ...withDepthBlocks(), ...tail].join('\n'));
+  while (size > limit && history.length > 1) {
+    size -= Buffer.byteLength(history.shift()!.join('\n')) + 1;
+    if (summaries) {
+      summaries--;
+      summaryWeights.shift();
+    }
+  }
   // Freeze macro/regex output across retries (random macros must only run once).
   for (;;) {
-    let prompt = [...head, ...history, ...tail].join('\n');
+    let prompt = [...head, ...withDepthBlocks(), ...tail].join('\n');
     let filteredHitCount = 0;
     if (s.sensitiveFilterConfig.enabled) {
       const filtered = filterSensitiveWordsToBopomofo(prompt, s.sensitiveFilterConfig);
@@ -260,12 +312,17 @@ export function composePrompt(s: Story, input: string, library: Library,
         prompt += '\n' + buildBopomofoFilterHint(s.sensitiveFilterConfig);
     }
     const bytes = Buffer.byteLength(prompt);
-    if (bytes <= PROMPT_LIMIT) {
+    if (bytes <= limit) {
       return { prompt, bytes, truncatedFloors: floors.length - history.length,
         matchedLore, presetName: preset?.name ?? null, ejsEvaluated, filteredHitCount, paddingApplied: !!padding };
     }
-    if (!history.length) throw Error('本轮设定和输入超过 256 KiB，请精简。');
+    if (!history.length) throw Error(limit < PROMPT_LIMIT
+      ? '角色指令与本轮任务合计超过 256 KiB，请精简。' : '本轮设定和输入超过 256 KiB，请精简。');
     history.shift();
+    if (summaries) {
+      summaries--;
+      summaryWeights.shift();
+    }
   }
 }
 

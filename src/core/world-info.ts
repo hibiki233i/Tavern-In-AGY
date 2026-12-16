@@ -11,18 +11,22 @@ export function worldInfoEntryKey(entry: LorebookEntry): string {
 function nativeEntry(entry: LorebookEntry): Record<string, unknown> {
   const original = entry.nativeFields ?? {};
   const uid = /^(0|[1-9]\d*)$/.test(entry.uid) && Number.isSafeInteger(Number(entry.uid)) ? Number(entry.uid) : entry.uid;
-  const position = entry.position === 'before_char' ? 0 : entry.position === 'in_chat' ? 4 : 1;
+  const stPosition = { an_top: 2, an_bottom: 3, em_top: 5, em_bottom: 6, outlet: 7 } as const;
+  const position = entry.stPosition ? stPosition[entry.stPosition]
+    : entry.position === 'before_char' ? 0 : entry.position === 'in_chat' ? 4 : 1;
   const originalPosition = typeof original.position === 'number' ? original.position : undefined;
   return {
     ...original,
     uid: original.uid ?? uid, key: entry.keys, keysecondary: entry.secondaryKeys,
     comment: entry.comment, content: entry.content, disable: !entry.enabled,
     constant: entry.constant, selective: entry.selective, selectiveLogic: entry.selectiveLogic,
-    order: entry.order, position: position === 1 && originalPosition !== 0 && originalPosition !== 4 ? originalPosition ?? 1 : position,
+    // A position past SillyTavern's 0–7 (from a later version) survives the round trip unchanged.
+    order: entry.order, position: position === 1 && originalPosition !== undefined && originalPosition > 7 ? originalPosition : position,
     depth: entry.depth, role: entry.role === 'user' ? 1 : entry.role === 'assistant' ? 2 : 0,
     caseSensitive: entry.caseSensitive, matchWholeWords: entry.matchWholeWords,
     excludeRecursion: entry.excludeRecursion, preventRecursion: entry.preventRecursion,
     delayUntilRecursion: entry.delayUntilRecursion, scanDepth: entry.scanDepth,
+    ...(entry.outletName !== undefined && { outletName: entry.outletName }),
   };
 }
 

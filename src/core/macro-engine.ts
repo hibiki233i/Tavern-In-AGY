@@ -15,6 +15,8 @@ export interface MacroContext {
   original?: string;
   now?: Date;
   rng?: () => number;
+  /** World Info outlets (position 7) by name. Without it, {{outlet::name}} stays as written. */
+  outlets?: Record<string, string>;
 }
 
 const TRIM_SENTINEL = '\u0000__TAVERN_TRIM__\u0000';
@@ -119,6 +121,9 @@ function evaluateMacroExpression(expr: string, ctx: MacroContext): string {
   if (lower === 'lastcharmessage') return ctx.lastCharMessage ?? '';
   if (lower === 'lastmessage') return ctx.lastMessage ?? ctx.lastCharMessage ?? ctx.lastUserMessage ?? '';
   if (lower === 'lastmessageid') return String(ctx.lastMessageId ?? 0);
+  if (ctx.outlets && lower.startsWith('outlet::')) {
+    return Object.hasOwn(ctx.outlets, trimmed.slice(8).trim()) ? ctx.outlets[trimmed.slice(8).trim()] : '';
+  }
 
   if (lower === 'time' || lower === 'isotime') {
     const d = ctx.now ?? new Date();

@@ -14,6 +14,14 @@ export interface LorebookEntry {
   enabled: boolean;
   order: number;
   position: 'before_char' | 'after_char' | 'in_chat';
+  /**
+   * SillyTavern positions 2, 3, 5, 6 and 7 (around the author's note, around the example dialogue,
+   * and a named outlet). `position` still reads 'after_char' for them, so a consumer that only knows
+   * the three main positions keeps its old fallback.
+   */
+  stPosition?: 'an_top' | 'an_bottom' | 'em_top' | 'em_bottom' | 'outlet';
+  /** The outlet a position-7 entry fills, read back with {{outlet::name}}. */
+  outletName?: string;
   depth?: number;
   /** SillyTavern in-chat injection role (0=system, 1=user, 2=assistant) */
   role?: 'system' | 'user' | 'assistant';
@@ -174,6 +182,16 @@ export interface StoryTurn {
   statDataReplaced?: boolean;
   options?: Array<{ label: string; category: string; text: string }>;
   createdAt: string;
+  /** Alternative replies, only when an importer is asked for them. The active one is at swipeIndex. */
+  swipes?: ImportedSwipe[];
+  swipeIndex?: number;
+}
+
+export interface ImportedSwipe {
+  narrative: string;
+  memorySummary?: string;
+  thought?: string;
+  statData?: Record<string, unknown>;
 }
 
 export interface MvuCommand {
