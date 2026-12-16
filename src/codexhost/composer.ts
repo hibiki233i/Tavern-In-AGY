@@ -7,6 +7,9 @@ import { applyRegexScripts, closeDanglingCotTags, foldUnknownCustomTags, resolve
   sanitizeStaticHtml, splitFloorSegments, type FloorSegment } from '../core/regex-engine.js';
 import { blankSpans, findProtectedSpans, removeSpans, type TextSpan } from '../core/text-ranges.js';
 import type { Lorebook, RegexScript } from '../core/types.js';
+import { getEffectiveDbBoundaryOrdinal, hasAnyDbDataRows } from '../core/table-db-engine.js';
+import type { PendingPlotPlan, StoryTableDatabaseState } from '../core/table-db-types.js';
+import { buildTableDatabaseLorebook } from '../core/table-db-worldbook.js';
 import { resources, type Card, type Floor, type Library, type Story } from './store.js';
 
 const PROMPT_LIMIT = 256 * 1024;
@@ -30,14 +33,32 @@ export function hasEjsTemplate(text?: string | null): boolean {
   return typeof text === 'string' && text.includes('<%');
 }
 
-export function hasEjsInStory(s: Story, library: Library): boolean {
+export type MemoryContext = {
+  tableDbState?: StoryTableDatabaseState | null;
+  rubyLorebook?: Lorebook | null;
+  plotPlan?: PendingPlotPlan | null;
+};
+
+function activeBooks(s: Story, books: Lorebook[], options: MemoryContext) {
+  const active = [...selectedBooks(s.card, books, s.embeddedLorebookEnabled)];
+  if (s.tableDbConfig.enabled && options.tableDbState) {
+    const book = buildTableDatabaseLorebook(options.tableDbState, s.tableDbConfig,
+      { recalledCodes: options.plotPlan?.recalledCodes ?? [] });
+    if (book) active.push({ ...book, id: '__tavern_tabledb__', name: '结构化表格数据库（TableDB）' });
+  }
+  if (s.analyzerSettings.enabled && options.rubyLorebook?.entries.some(e => e.enabled))
+    active.push({ ...options.rubyLorebook, id: '__tavern_ruby__', name: '周期档案（RUBY）' });
+  return active;
+}
+
+export function hasEjsInStory(s: Story, library: Library, options: MemoryContext = {}): boolean {
   const { card } = s;
   const { books, preset, persona } = resources(s, library);
   return [card.name, card.description, card.personality, card.scenario, card.systemPrompt,
     card.postHistoryInstructions, card.messageExample, card.firstMessage, ...(card.alternateGreetings ?? []),
     persona, s.authorsNote].some(hasEjsTemplate) ||
     !!preset?.prompts.some(p => p.enabled && !p.unused && hasEjsTemplate(p.content)) ||
-    selectedBooks(card, books, s.embeddedLorebookEnabled)
+    activeBooks(s, books, options)
       .some(book => book.entries.some(e => e.enabled && hasEjsTemplate(e.content)));
 }
 
@@ -112,14 +133,20 @@ const outputRules = [
   '需要更新状态时，在文末追加 <update>[JSON Patch]</update>，标签内填写有效的 JSON Patch 数组。',
 ].join('\n');
 
+export function tableTakesOver(s: Story, options: MemoryContext) {
+  return s.memoryEnabled && s.memoryLongTermMode === 'table_db_takeover' &&
+    s.tableDbConfig.enabled && hasAnyDbDataRows(options.tableDbState);
+}
+
 export function composePrompt(s: Story, input: string, library: Library,
-  options: { historyFloors?: Floor[]; baseState?: Record<string, unknown> } = {}) {
+  options: MemoryContext & { historyFloors?: Floor[]; baseState?: Record<string, unknown> } = {}) {
   if (typeof input !== 'string' || !input.trim()) throw Error('请先输入行动。');
   const { card, player } = s;
   const floors = options.historyFloors ?? s.floors;
   const { preset, books, persona, globalRegex } = resources(s, library);
   const ctx = macroContext({ ...s, floors }, persona, input);
-  const active = selectedBooks(card, books, s.embeddedLorebookEnabled);
+  const active = activeBooks(s, books, options);
+  const takeover = tableTakesOver(s, options);
   const ejsStatData = structuredClone(options.baseState ?? ctx.statData ?? {});
   const ejsVars: Record<string, string> = {};
   ctx.vars = ejsVars;
@@ -141,7 +168,8 @@ export function composePrompt(s: Story, input: string, library: Library,
   const boundary = floors.length - recent.length;
   const history: string[] = [];
   if (s.memoryEnabled) {
-    for (let i = Math.max(0, boundary - 40); i < boundary; i++) {
+    const covered = takeover ? getEffectiveDbBoundaryOrdinal(options.tableDbState) - Number(!!opening.trim()) : 0;
+    for (let i = Math.max(0, covered, boundary - 40); i < boundary; i++) {
       const f = floors[i];
       const summary = f.memorySummary || [...f.text.slice(0, 360)].slice(0, 180).join('');
       history.push(`[第 ${i + 1} 楼摘要] ${summary}`);
@@ -185,11 +213,13 @@ export function composePrompt(s: Story, input: string, library: Library,
     ...blocks.filter(b => b.depth >= 1).map(b => b.text),
     '【当前状态】', JSON.stringify(ctx.statData),
     s.authorsNoteEnabled && s.authorsNote ? '【作者注释】' + expand(s.authorsNote) : '',
+    options.plotPlan?.planText.trim() ? '【本轮剧情细纲（QRF）】\n' + options.plotPlan.planText.trim() : '',
     '【玩家行动】', player + '：' + action,
     ...blocks.filter(b => b.depth <= 0).map(b => b.text),
     compiled?.trailingPostBlocks.join('\n\n') || expand(card.postHistoryInstructions),
     outputRules,
-    s.memoryEnabled
+    takeover ? '本轮由表格维护长期记忆，请省略楼层摘要。' : '',
+    s.memoryEnabled && !takeover
       ? '请在正文末尾、<update> 之前或之外，用 <memory_summary>...</memory_summary> 包裹约 150–250 字的客观剧情小总结。'
       : '',
   ].filter(Boolean);

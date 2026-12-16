@@ -2014,13 +2014,32 @@
 }
 
 .ts-tabs {
+  position: relative; /* the reader measures tab offsets against the strip itself */
   display: flex;
   flex: none;
   gap: 2px;
   padding: 0 10px;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-behavior: smooth;
   border-bottom: 1px solid var(--ts-rule);
   scrollbar-width: none;
+}
+
+/* Seven tabs outrun a 360px sidebar: whichever edge has more tabs beyond it fades out. */
+.ts-tabs[data-fade="end"] {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+}
+
+.ts-tabs[data-fade="start"] {
+  -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to left, #000 calc(100% - 28px), transparent);
+}
+
+.ts-tabs[data-fade="both"] {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
 }
 
 .ts-tab {
@@ -2474,6 +2493,764 @@
   background: color-mix(in srgb, var(--ts-cinnabar) 10%, transparent);
 }
 
+/* ---------- stage seven: background upkeep, the plot plan, the table library and the archive
+   Nothing here shows until the reader turns a feature on; every colour is one of the inks above. */
+
+/* A background job: a slim slip above the writer row. Its stripe steeps like a floor being
+   written, in the pigment of the engine doing the work. */
+.ts-bg-bar {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  padding: 0 0 10px 14px;
+  border-bottom: 1px solid var(--ts-rule);
+}
+
+.ts-bg-bar::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  bottom: 13px;
+  left: 0;
+  width: 3px;
+  border-radius: 2px;
+  background: linear-gradient(to bottom, var(--hand) 0 50%, var(--ts-rule) 50% 100%) 0 100% / 100% 200%;
+  animation: ts-steep 2.4s ease-in-out infinite alternate;
+}
+
+/* Waiting on the reader: tinted like the approval dock, the stripe held still. */
+.ts-bg-bar.is-asking {
+  padding: 8px 10px 8px 18px;
+  background: color-mix(in srgb, var(--hand) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--hand) 45%, var(--ts-rule));
+  border-radius: 6px;
+}
+
+.ts-bg-bar.is-asking::before {
+  top: 9px;
+  bottom: 9px;
+  left: 7px;
+  background: var(--hand);
+  animation: none;
+}
+
+.ts-bg-bar.is-error::before,
+.ts-bg-bar.is-stopping::before {
+  background: repeating-linear-gradient(to bottom, var(--ts-cinnabar) 0 4px, transparent 4px 7px);
+  animation: none;
+}
+
+.ts-bg-text {
+  flex: 1 1 14em;
+  min-width: 0;
+}
+
+.ts-bg-lead {
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.ts-bg-bar.is-asking .ts-bg-lead {
+  font-weight: 600;
+}
+
+.ts-bg-bar.is-error .ts-bg-lead {
+  color: var(--ts-cinnabar);
+  overflow-wrap: anywhere;
+}
+
+.ts-bg-note {
+  margin: 1px 0 0;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ts-bg-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  margin-left: auto;
+  margin-right: -6px;
+}
+
+.ts-mini.is-lead {
+  color: var(--ts-ink-bright);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hand) 60%, var(--ts-rule-strong));
+}
+
+/* QRF on: one quiet line under the input, a hollow ring in the writer's pigment. */
+.ts-qrf-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  margin-top: -4px;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+}
+
+.ts-qrf-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ts-ink);
+  white-space: nowrap;
+}
+
+.ts-qrf-mark::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border: 1.5px solid var(--hand);
+  border-radius: 50%;
+}
+
+.ts-qrf-note {
+  white-space: nowrap;
+}
+
+.ts-qrf-only {
+  margin-left: auto;
+  margin-right: -6px;
+}
+
+/* The plan for the next turn: a slip tucked into the spine of the manuscript. The double
+   rule on its binding edge is the one ornament stage seven allows itself. */
+.ts-qrf-card {
+  position: relative;
+  min-width: 0;
+  padding-left: 16px;
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+}
+
+.ts-qrf-card::before {
+  content: "";
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  left: 6px;
+  width: 4px;
+  border-left: 1.5px solid var(--hand);
+  border-right: 1px solid color-mix(in srgb, var(--hand) 40%, transparent);
+}
+
+.ts-qrf-card > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 12px 6px 2px;
+  list-style: none;
+  cursor: pointer;
+}
+
+.ts-qrf-card > summary::-webkit-details-marker {
+  display: none;
+}
+
+.ts-qrf-card > summary::after {
+  content: "";
+  flex: none;
+  align-self: center;
+  width: 6px;
+  height: 6px;
+  margin-left: 2px;
+  border: solid var(--ts-ink-muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+  transition: transform 160ms ease;
+}
+
+.ts-qrf-card[open] > summary::after {
+  transform: translateY(1px) rotate(-135deg);
+}
+
+.ts-root .ts-qrf-card > summary:focus-visible {
+  outline-offset: -2px;
+}
+
+.ts-qrf-title {
+  flex: none;
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+
+.ts-qrf-gist {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ts-ink-muted);
+  font-family: var(--ts-serif);
+  font-size: 12.5px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ts-qrf-card[open] .ts-qrf-gist {
+  visibility: hidden;
+}
+
+.ts-qrf-count {
+  flex: none;
+  color: var(--ts-ink-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ts-qrf-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 12px 10px 2px;
+}
+
+.ts-qrf-text {
+  max-height: min(14em, 32vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  color: var(--ts-ink);
+  font-family: var(--ts-serif);
+  font-size: 13.5px;
+  line-height: 1.75;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ts-rule-strong) transparent;
+}
+
+/* In the drawer the slip lies open on the desk: no fold, the same binding edge. */
+.ts-qrf-card.is-flat {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 12px 10px 18px;
+}
+
+.ts-qrf-codes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin: 0;
+}
+
+.ts-qrf-codes-label {
+  margin-right: 2px;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+}
+
+/* A chronicle code, stamped like a small square seal. */
+.ts-seal {
+  padding: 0 5px;
+  color: var(--ts-ink-bright);
+  border: 1px solid color-mix(in srgb, var(--hand) 55%, var(--ts-rule-strong));
+  border-radius: 2px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  line-height: 17px;
+  white-space: nowrap;
+}
+
+.ts-root :is(.ts-qrf-text, .ts-ruby-text, .ts-table-wrap):focus-visible {
+  outline: 2px solid var(--hand);
+  outline-offset: 2px;
+}
+
+/* 记忆库: the template card, the knobs and the overwrite question */
+.ts-db-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 12px 10px;
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+}
+
+.ts-db-name {
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.ts-db-stats {
+  margin: 0;
+  color: var(--ts-ink);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-knobs {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr));
+  gap: 10px 14px;
+  margin-top: 2px;
+}
+
+.ts-knob {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ts-knob-name {
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+}
+
+.ts-knob-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ts-desk .ts-knob .ts-number {
+  width: 6.5em;
+  flex: none;
+}
+
+.ts-knob-unit {
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.ts-db-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.ts-archive > .ts-db-reset {
+  margin-left: auto;
+  margin-right: -8px;
+}
+
+/* Overwriting the library: the one loud card in the drawer, in vermilion, with the counts. */
+.ts-confirm-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  background: color-mix(in srgb, var(--ts-cinnabar) 7%, var(--ts-paper));
+  border: 1px solid color-mix(in srgb, var(--ts-cinnabar) 55%, var(--ts-rule));
+  border-left-width: 3px;
+  border-radius: 6px;
+}
+
+.ts-confirm-box p {
+  margin: 0;
+  color: var(--ts-ink);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.ts-confirm-box .ts-confirm-title {
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* 记忆库: the tables. Sheet tabs read like index tabs on a ledger. */
+.ts-db-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ts-db-tab {
+  padding: 3px 9px;
+  color: var(--ts-ink-muted);
+  background: transparent;
+  border: 1px solid var(--ts-rule);
+  border-radius: 4px;
+  font: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ts-db-tab:hover {
+  color: var(--ts-ink);
+  border-color: var(--ts-rule-strong);
+}
+
+.ts-db-tab[aria-pressed="true"] {
+  color: var(--ts-ink-bright);
+  background: var(--ts-wash);
+  border-color: var(--ts-ink-muted);
+}
+
+.ts-db-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+}
+
+.ts-db-bar > .ts-mini {
+  margin-right: -6px;
+}
+
+/* The table scrolls inside its own frame, both ways, so the drawer never does sideways. */
+.ts-table-wrap {
+  max-width: 100%;
+  max-height: min(34rem, 62vh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ts-rule-strong) transparent;
+}
+
+.ts-db-table {
+  min-width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ts-db-table th,
+.ts-db-table td {
+  padding: 0;
+  border-bottom: 1px solid var(--ts-rule);
+  text-align: left;
+  vertical-align: top;
+}
+
+.ts-db-table tbody tr:last-child > * {
+  border-bottom: 0;
+}
+
+.ts-db-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 6px 10px;
+  color: var(--ts-ink-muted);
+  background: var(--ts-sheet);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* The code column stays put while the reader scrolls across; it carries the row's commands. */
+.ts-db-key {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--ts-sheet);
+  border-right: 1px solid var(--ts-rule);
+}
+
+.ts-db-table thead .ts-db-key {
+  z-index: 3;
+}
+
+.ts-db-table tbody .ts-db-key {
+  min-width: 6.5em;
+  padding: 6px 6px 6px 10px;
+  font-weight: 400;
+}
+
+.ts-db-id {
+  display: block;
+  color: var(--ts-ink-bright);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.ts-db-ops {
+  display: flex;
+  margin: 2px 0 0 -6px;
+}
+
+.ts-db-ops .ts-mini {
+  padding: 0 6px;
+  font-size: 11.5px;
+}
+
+.ts-db-lock.is-on {
+  color: var(--ts-ink-bright);
+}
+
+/* A locked row is sealed: a filled square beside 已锁, and the row sits on a faint wash. */
+.ts-db-lock.is-on::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 4px;
+  vertical-align: 0.1em;
+  background: currentColor;
+  border-radius: 1px;
+}
+
+.ts-db-table tr.is-locked > td {
+  background: var(--ts-wash);
+}
+
+.ts-db-table tr.is-asking > td {
+  background: color-mix(in srgb, var(--ts-cinnabar) 8%, transparent);
+}
+
+.ts-db-table tr.is-asking > .ts-db-key {
+  background: color-mix(in srgb, var(--ts-cinnabar) 10%, var(--ts-sheet));
+}
+
+.ts-db-cell {
+  min-width: 8em;
+  max-width: 20em;
+}
+
+.ts-cell {
+  display: block;
+  width: 100%;
+  min-height: 2.6em;
+  padding: 6px 10px;
+  color: var(--ts-ink);
+  background: none;
+  border: 0;
+  border-radius: 0;
+  font: inherit;
+  text-align: left;
+  cursor: text;
+}
+
+.ts-cell-text {
+  display: -webkit-box;
+  overflow: hidden;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+}
+
+.ts-cell-text:empty::before {
+  content: "—";
+  color: var(--ts-ink-muted);
+}
+
+.ts-cell:hover:not(:disabled) {
+  background: var(--ts-wash);
+}
+
+.ts-cell:disabled {
+  cursor: default;
+}
+
+/* Inside the scrolling frame an outside ring would be clipped: draw focus within the cell. */
+.ts-root .ts-table-wrap :is(.ts-cell, .ts-mini):focus-visible {
+  outline-offset: -2px;
+}
+
+.ts-db-cell.is-code {
+  min-width: 5.5em;
+  padding: 7px 10px;
+  white-space: nowrap;
+}
+
+.ts-db-cell.is-editing {
+  min-width: 15em;
+  padding: 6px;
+  background: var(--ts-sheet);
+}
+
+.ts-cell-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ts-desk .ts-cell-input {
+  min-height: 3.2em;
+  font-size: 12.5px;
+  line-height: 1.55;
+  resize: vertical;
+}
+
+.ts-db-table .ts-db-empty {
+  padding: 12px 10px;
+  color: var(--ts-ink-muted);
+}
+
+.ts-db-add {
+  align-self: flex-start;
+}
+
+.ts-db-form {
+  padding: 10px 12px 12px;
+  background: var(--ts-paper);
+  border: 1px dashed var(--ts-rule-strong);
+  border-radius: 6px;
+}
+
+.ts-desk .ts-db-input {
+  min-height: 2.3em;
+  font-size: 12.5px;
+  line-height: 1.55;
+  resize: vertical;
+}
+
+/* Execution logs: folded under the snapshots, newest first. */
+.ts-log > summary {
+  padding: 2px 0;
+  color: var(--ts-ink-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.ts-log > summary:hover {
+  color: var(--ts-ink);
+}
+
+.ts-log-list {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--ts-rule);
+}
+
+.ts-log-item {
+  display: grid;
+  grid-template-columns: 7em minmax(0, 1fr);
+  gap: 0 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--ts-rule);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.ts-log-time {
+  color: var(--ts-ink-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ts-log-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ts-log-label {
+  color: var(--ts-ink);
+  overflow-wrap: anywhere;
+}
+
+.ts-log-meta,
+.ts-log-why {
+  color: var(--ts-ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.ts-log-why {
+  white-space: pre-line;
+}
+
+.ts-log-item.is-fail .ts-log-meta {
+  color: var(--ts-cinnabar);
+}
+
+/* 规划与分析: the RUBY task list and archive entries */
+.ts-task-head {
+  margin-top: 6px;
+}
+
+.ts-task-head .ts-label {
+  margin-top: 0;
+}
+
+.ts-task-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--ts-rule);
+}
+
+.ts-task {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--ts-rule);
+}
+
+.ts-task-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ts-task > .ts-mini {
+  flex: none;
+  margin-right: -6px;
+}
+
+.ts-task.is-off .ts-entry-name {
+  color: var(--ts-ink-muted);
+}
+
+.ts-ruby-row > .ts-btn {
+  margin-right: 0;
+  padding-inline: 6px;
+}
+
+.ts-ruby-row > .ts-btn:last-child {
+  margin-right: -6px;
+}
+
+.ts-ruby-text {
+  max-height: 18em;
+  margin: 0 0 10px 25px;
+  padding: 8px 10px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  color: var(--ts-ink);
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+  font-family: var(--ts-serif);
+  font-size: 13px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ts-rule-strong) transparent;
+}
+
 /* ---------- wide page and narrow sidebar */
 
 @container ts (min-width: 720px) {
@@ -2518,6 +3295,18 @@
   }
 }
 
+/* A sidebar-width drawer: tighter tabs, narrower cells, and the job bar's commands
+   drop under its text instead of squeezing it. */
+@container ts (max-width: 420px) {
+  .ts-tab { padding-inline: 7px; }
+  .ts-db-cell { min-width: 7em; max-width: 15em; }
+  .ts-db-cell.is-editing { min-width: 12em; }
+  .ts-db-table tbody .ts-db-key { min-width: 5.5em; padding-left: 8px; }
+  .ts-bg-actions { flex-basis: 100%; }
+  .ts-log-item { grid-template-columns: minmax(0, 1fr); }
+  .ts-ruby-text { margin-left: 0; }
+}
+
 /* Below about 440px a third of the writer row cannot hold "原生子代理 · 用完即毁" on one line:
    the two halves stack and the dot goes, rather than the text being cut short. */
 @container ts (max-width: 440px) {
@@ -2552,6 +3341,10 @@
   .ts-sandbox-head { padding-left: 8px; }
   .ts-sandbox-frame { width: calc(100% - 16px); margin: 8px; }
   .ts-sandbox-src { padding-inline: 8px; }
+  .ts-bg-bar.is-asking { padding-right: 8px; }
+  .ts-qrf-note { display: none; }
+  .ts-knobs { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .ts-confirm-box { padding-inline: 10px 12px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2567,7 +3360,18 @@
   }
 
   .ts-shelf-name::before,
-  .ts-tools {
+  .ts-tools,
+  .ts-qrf-card > summary::after {
     transition: none;
+  }
+
+  /* The background stripe stands still, half inked, still reading as "in progress". */
+  .ts-bg-bar:not(.is-asking, .is-error, .is-stopping)::before {
+    animation: none;
+    background: repeating-linear-gradient(to bottom, var(--hand) 0 6px, transparent 6px 10px);
+  }
+
+  .ts-tabs {
+    scroll-behavior: auto;
   }
 }

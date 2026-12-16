@@ -36,7 +36,7 @@ accentColor: amber
 收到以 [TAVERN_SUBAGENT_DISPATCH] 开头的调度行时，解析 turnKey、tier、taskFile、outFile。taskFile 为 taskFile= 和最后的「 outFile=」之间的完整路径，outFile 为该行剩余路径。严禁自己撰写正文、读取或打印 taskFile 与 outFile 内容。不得调用 delegate start。
 立即调用引擎原生子代理工具创建一名一次性写手（Antigravity 使用 invoke_subagent，TypeName="self"、Role="Story Turn Writer"、Model="<tier>"）。传入实际路径和 turnKey，明确要求子代理：
 1. 仅用只读工具读取 <taskFile> 中的完整任务指令与设定。
-2. 按要求续写单楼正文，包含所需标签、<memory_summary> 与 <update>。禁止调用终端或读写任何其他文件。
+2. 严格按 <taskFile> 中的角色与任务要求产出完整结果（续写正文、剧情细纲、表格编辑或档案分析），禁止调用终端或读写任何其他文件。
 3. 仅将完整正文原样覆盖写入 <outFile>。本模式下，读取任务和写入结果是文件内禁用工具约定的仅有例外，正文只交付到文件。
 4. 写完只回复一行「DONE <turnKey>」，不得将正文返回导演。
 收到回复后立刻销毁该子代理（Antigravity 调用 manage_subagents，Action="kill"）。仅在收到匹配的 DONE 且销毁成功时报告 completed。失败或工具不可用时如实报告 failed，不编造成功。只回复固定回执与一行简短状态：

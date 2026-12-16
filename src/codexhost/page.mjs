@@ -9,8 +9,11 @@ const HANDS = [
   { id: 'antigravity', name: 'Antigravity' },
   { id: 'codex', name: 'Codex' },
 ];
+// The two story-scoped stage-seven tabs sit beside 本故事; the library tabs follow.
 const TABS = [
   { id: 'story', name: '本故事' },
+  { id: 'memory', name: '记忆库', focus: 'desk-tab-memory' },
+  { id: 'intel', name: '规划与分析', focus: 'desk-tab-intel' },
   { id: 'presets', name: '预设' },
   { id: 'lorebooks', name: '世界书' },
   { id: 'personas', name: '人设' },
@@ -25,6 +28,7 @@ const KINDS = {
 const LAST_STORY_KEY = 'tavern-studio:last-story';
 const MAX_CARD_BYTES = 1.4 * 1024 * 1024; // base64 must stay under the 2 MiB Host IPC limit
 const MAX_JSON_BYTES = 512 * 1024;
+const MAX_TEMPLATE_BYTES = 768 * 1024; // a TableDB template; the backend takes up to 768 KiB
 const MAX_NAME_CHARS = 64;
 const MAX_PERSONA_BYTES = 8 * 1024;
 const PROMPT_BUDGET = 256 * 1024; // the context size the preview gauge measures against
@@ -59,6 +63,45 @@ const SUBAGENT_TIERS = [
 ];
 const SUBAGENT_PREFIX = 'subagent:';
 
+// Stage seven: structured memory (TableDB), plot planning before a turn (QRF) and the
+// periodic archive analyzer (RUBY). Every field is optional; an older backend shows none of it.
+const UPKEEP_DELAY_MS = 2500; // a floor's background upkeep waits out the director's own wrap-up
+const LONG_TERM_MODES = [
+  {
+    id: 'light_summary', label: '轻量每楼摘要（默认）',
+    hint: '较早的楼层以每楼摘要写进上下文，开销最小，适合大多数故事。',
+  },
+  {
+    id: 'table_db_takeover', label: '表格数据库接管长程记忆',
+    hint: '较早的剧情改由表格数据库里的人物、物品、纪要等表格承载，不再逐楼放入摘要。',
+  },
+  {
+    id: 'hybrid_both', label: '摘要 + 表格双轨并行',
+    hint: '每楼摘要和表格数据库同时写进上下文：信息最全，上下文也最长。',
+  },
+];
+const JOBS = new Map([
+  ['table_fill', { doing: '正在维护表格数据库…', name: '表格数据库维护' }],
+  ['qrf_plan', { doing: '正在规划本轮剧情细纲（QRF）…', name: '剧情细纲规划' }],
+  ['ruby_analyze', { doing: '正在整理周期档案（RUBY）…', name: '周期档案整理' }],
+]);
+// TableDB knobs: the backend clamps to the same ranges, the reader says so before saving.
+const TDB_KNOBS = [
+  { key: 'autoUpdateFrequency', label: '更新频率', unit: '楼一次', min: 1, max: 50, fallback: 1, title: '每写好几楼，自动整理一次表格' },
+  { key: 'autoUpdateThreshold', label: '上下文楼层', unit: '楼', min: 1, max: 50, fallback: 3, title: '整理表格时读取最近几楼的正文' },
+  { key: 'updateBatchSize', label: '批处理大小', unit: '楼一批', min: 1, max: 20, fallback: 3, title: '补齐积压楼层时，每一批处理几楼' },
+  { key: 'skipUpdateFloors', label: '跳过最新楼层', unit: '楼', min: 0, max: 20, fallback: 0, title: '最新的几楼先不整理，等剧情稳定下来' },
+  { key: 'recentChronicleBlueLightCount', label: '近期纪要蓝灯', unit: '条', min: 0, max: 30, fallback: 3, title: '最近几条大事纪要常驻上下文；0 表示不常驻' },
+  { key: 'worldbookTokenBudget', label: '注入预算', unit: 'token', min: 2048, max: 65536, fallback: 16384, title: '表格投射进世界书的篇幅上限' },
+];
+const QRF_TURNS_MIN = 1;
+const QRF_TURNS_MAX = 30;
+const RUBY_SOURCES = new Map([['card', '角色卡内置'], ['imported', '手动导入'], ['none', '未配置']]);
+const LOG_ROWS = 30; // execution log lines shown, newest first
+const TABLE_ROWS = 300; // rows drawn per sheet before the rest are only counted
+const ROW_FILTER_AT = 12; // a sheet longer than this gets a row filter
+const EXECUTORS = new Map([['subagent', '原生子代理'], ['external_api', '外部接口'], ['thread', '子会话']]);
+
 // SillyTavern world-info positions, numeric and named; 4 / atDepth is rendered with its depth.
 const LORE_POSITIONS = new Map([
   [0, '角色定义前'], [1, '角色定义后'], [2, '作者注释前'], [3, '作者注释后'],
@@ -90,7 +133,10 @@ const draftOf = (story) => (story?.draft && typeof story.draft === 'object' ? st
 const draftKey = (draft) => (typeof draft?.key === 'string' && draft.key) || String(draft?.rawText ?? '');
 const draftRaw = (draft) => (typeof draft?.rawText === 'string' ? draft.rawText : String(draft?.proseText ?? ''));
 // A pending turn or an unresolved draft both freeze the floors, the settings and the dock.
-const held = (story) => Boolean(story?.pending) || Boolean(draftOf(story));
+const turnHeld = (story) => Boolean(story?.pending) || Boolean(draftOf(story));
+// Stage seven: a background job (table upkeep, plot planning, archive analysis) talks to the same
+// director, so it freezes them too, while the reader keeps reading and typing the next action.
+const held = (story) => turnHeld(story) || Boolean(jobOf(story));
 const candidateTotal = (floor) => Math.max(1, Math.floor(Number(floor?.candidateCount)) || 1);
 const candidateAt = (floor) => Math.min(candidateTotal(floor) - 1, Math.max(0, Math.floor(Number(floor?.candidateIndex)) || 0));
 const candidateMeta = (floor, at) => list(floor?.candidates).find((c) => Number(c?.index) === at) ?? list(floor?.candidates)[at] ?? null;
@@ -196,10 +242,10 @@ function regexScope(script) {
   return '双向';
 }
 
-async function readJsonFile(file, label) {
+async function readJsonFile(file, label, limit = MAX_JSON_BYTES) {
   const isJson = file.type === 'application/json' || /\.json$/i.test(file.name);
   if (!isJson) throw new Error(`只支持 JSON 格式的${label}文件。`);
-  if (file.size > MAX_JSON_BYTES) throw new Error(`文件超过 512 KiB，请确认选的是${label}导出文件。`);
+  if (file.size > limit) throw new Error(`文件超过 ${Math.round(limit / 1024)} KiB，请确认选的是${label}导出文件。`);
   const text = await file.text();
   let data;
   try {
@@ -335,6 +381,160 @@ function checkStateText(text) {
   const bytes = byteLength(JSON.stringify(value));
   if (bytes > MAX_STATE_BYTES) return { error: `状态有 ${kib(bytes)}，超出 128 KiB 上限。` };
   return { value, bytes };
+}
+
+// ---------- stage seven: defensive readers for TableDB, QRF and RUBY
+
+const intOf = (value, fallback) => (Number.isFinite(Number(value)) && value !== '' && value !== null ? Math.floor(Number(value)) : fallback);
+const objOf = (value) => (isPlainObject(value) ? value : {});
+const isStage7 = (story) => isPlainObject(story?.tableDbConfig);
+const jobOf = (story) => {
+  const job = story?.backgroundJob;
+  return isPlainObject(job) && typeof job.key === 'string' && job.key ? job : null;
+};
+const jobInfo = (job) => JOBS.get(job?.kind) ?? { doing: '正在处理后台任务…', name: '后台任务' };
+const planOf = (story) => {
+  const plan = story?.pendingPlotPlan;
+  return isPlainObject(plan) && typeof plan.planText === 'string' && plan.planText.trim() ? plan : null;
+};
+const planCodes = (plan) => list(plan?.recalledCodes).map((code) => String(code ?? '').trim()).filter(Boolean);
+const dueOf = (story) => objOf(story?.dueBackground);
+
+function tdbConfigOf(story) {
+  const raw = objOf(story?.tableDbConfig);
+  const config = { enabled: raw.enabled === true, specialIndexLockEnabled: raw.specialIndexLockEnabled !== false };
+  for (const knob of TDB_KNOBS) config[knob.key] = intOf(raw[knob.key], knob.fallback);
+  config.customTemplateName = str(raw.customTemplateName);
+  return config;
+}
+
+function qrfConfigOf(story) {
+  const raw = objOf(story?.plotPlannerConfig);
+  return {
+    enabled: raw.enabled === true,
+    contextTurns: intOf(raw.contextTurns, 6),
+    includeTableDbContext: raw.includeTableDbContext !== false,
+    enableChronicleRecall: raw.enableChronicleRecall !== false,
+    customPrompt: typeof raw.customPrompt === 'string' ? raw.customPrompt : '',
+  };
+}
+
+function rubySettingsOf(story) {
+  const raw = objOf(story?.analyzerSettings);
+  return { enabled: raw.enabled === true, autoTrigger: raw.autoTrigger === true, activePresetId: str(raw.activePresetId) };
+}
+
+function longTermMode(story) {
+  const mode = story?.memoryLongTermMode;
+  return LONG_TERM_MODES.some((m) => m.id === mode) ? mode : LONG_TERM_MODES[0].id;
+}
+
+// RPCs answer with a view, with { view, … } or with { skipped, reason, view }.
+function viewIn(result) {
+  if (isPlainObject(result) && typeof result.id === 'string') return result;
+  return isPlainObject(result?.view) && typeof result.view.id === 'string' ? result.view : null;
+}
+
+// Timestamps arrive as epoch milliseconds or ISO strings.
+function clockText(at) {
+  const date = new Date(typeof at === 'number' || /^\d+$/.test(String(at ?? '')) ? Number(at) : String(at ?? ''));
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+// tabledb.get / every tabledb.* result's `tabledb`: sheets in template order, cells as strings.
+function tableDbData(raw) {
+  if (!isPlainObject(raw)) return null;
+  const st = objOf(raw.state);
+  const source = objOf(st.sheets);
+  const sheets = new Map();
+  for (const [key, sheet] of Object.entries(source)) {
+    if (!isPlainObject(sheet)) continue;
+    const uid = str(sheet.uid) || key;
+    const content = list(sheet.content).filter(Array.isArray).map((row) => row.map((cell) => (cell == null ? '' : String(cell))));
+    if (!content.length) content.push(['row_id']);
+    sheets.set(uid, { uid, name: str(sheet.name) || uid, head: content[0], rows: content.slice(1) });
+  }
+  const order = list(st.sheetOrder).map(String).filter((uid) => sheets.has(uid));
+  for (const uid of sheets.keys()) if (!order.includes(uid)) order.push(uid);
+  const locked = new Map();
+  for (const [uid, ids] of Object.entries(objOf(st.lockedRowsBySheet))) locked.set(uid, new Set(list(ids).map(String)));
+  const stats = objOf(raw.stats);
+  return {
+    templateName: str(st.templateName),
+    order,
+    sheets,
+    locked,
+    logs: list(st.logs).filter(isPlainObject),
+    snapshots: list(raw.snapshots).filter((s) => isPlainObject(s) && Number.isFinite(Number(s.ordinal)))
+      .map((s) => ({ ordinal: Number(s.ordinal), capturedAt: s.capturedAt, totalRows: intOf(s.totalRows, 0) }))
+      .sort((a, b) => b.ordinal - a.ordinal),
+    stats: {
+      sheetCount: intOf(stats.sheetCount, order.length),
+      totalRows: intOf(stats.totalRows, [...sheets.values()].reduce((n, s) => n + s.rows.length, 0)),
+      lockedRows: intOf(stats.lockedRows, [...locked.values()].reduce((n, s) => n + s.size, 0)),
+      snapshotCount: intOf(stats.snapshotCount, list(raw.snapshots).length),
+      boundaryOrdinal: intOf(stats.boundaryOrdinal, 0),
+    },
+  };
+}
+
+// The chronicle sheet's AM code column: numbered by the backend, read-only while the code lock is on.
+const CHRONICLE_SHEETS = new Set(['纪要表', '总结表', '纪要']);
+function codeColumn(sheet) {
+  if (!CHRONICLE_SHEETS.has(String(sheet?.name ?? '').trim())) return -1;
+  return list(sheet.head).findIndex((name, i) => i > 0 && /编码|索引/.test(String(name)));
+}
+
+function rubyTask(raw, startup) {
+  if (!isPlainObject(raw)) return null;
+  return {
+    id: intOf(raw.id, startup ? 0 : -1),
+    startup,
+    enabled: raw.enabled === true,
+    manualOnly: raw.manualOnly === true,
+    name: str(raw.displayName) || (startup ? '开局分析' : `任务 ${intOf(raw.id, 0)}`),
+    positions: list(raw.cyclePositions).map(Number).filter((n) => Number.isInteger(n) && n > 0),
+    outputKey: str(raw.outputKey),
+  };
+}
+
+// analyzer.get / every analyzer.* result's `analyzer`.
+function analyzerData(raw) {
+  if (!isPlainObject(raw)) return null;
+  const config = isPlainObject(raw.config) ? raw.config : null;
+  const st = objOf(raw.state);
+  const presets = list(config?.presets).filter(isPlainObject).map((p) => ({
+    id: str(p.id),
+    name: str(p.name) || str(p.id) || '未命名方案',
+    description: str(p.description),
+    startup: rubyTask(p.startupTask, true),
+    tasks: list(p.tasks).map((t) => rubyTask(t, false)).filter((t) => t && t.id >= 0),
+  })).filter((p) => p.id);
+  return {
+    configured: Boolean(config),
+    source: str(raw.source),
+    charName: str(config?.charName),
+    presets,
+    activePresetId: str(st.activePresetId) || str(config?.activePresetId),
+    lastProcessedOrdinal: intOf(st.lastProcessedOrdinal, 0),
+    entries: list(st.entries).filter((e) => isPlainObject(e) && e.uid != null),
+    snapshots: list(st.snapshots).filter((s) => isPlainObject(s) && s.id != null)
+      .sort((a, b) => (intOf(b.floorOrdinal, 0) - intOf(a.floorOrdinal, 0)) || String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? ''))),
+    logs: list(st.logs).filter(isPlainObject),
+  };
+}
+
+// The RUBY cycle: the largest trigger position among the tasks that run on their own.
+function rubyCycle(preset) {
+  let max = 0;
+  const startup = preset?.startup;
+  if (startup?.enabled) for (const n of startup.positions.length ? startup.positions : [1]) max = Math.max(max, n);
+  for (const task of list(preset?.tasks)) {
+    if (task.enabled && !task.manualOnly) for (const n of task.positions) max = Math.max(max, n);
+  }
+  return max;
 }
 
 function builder(doc) {
@@ -546,6 +746,14 @@ export function mount(container, api, context) {
     importPersona: null, // persona id, CUSTOM, or null to follow the default persona
     copied: false,
     sandboxSource: new Set(), // `${story id}:${place}:${segment}` plates showing their HTML source
+    // Stage seven background work. A send that waits on its plot plan stays in the input box
+    // until start() succeeds; a failed or stopped plan only forgets the intent.
+    autoSend: null, // { storyId, input } a send waiting for its QRF plan
+    qrfAsk: null, // { storyId, input } a plan being written: the action it is for
+    qrfFor: new Map(), // story id -> { input, hash } the action the pending plan was made for
+    qrfOpen: false, // the plan slip in the dock is unfolded
+    bgError: null, // bg.sync failed; shown on the background bar with a way to read again
+    bgBusy: false, // an automatic background start is in flight; holds the send button only
     desk: {
       open: false,
       tab: 'story',
@@ -559,6 +767,11 @@ export function mount(container, api, context) {
       custom: null, // { id: story id, text } custom player name draft
       run: null, // { id: story id, base, text } playthrough name draft
       memory: null, // { id: story id, enabled, floors, baseEnabled, baseFloors } memory settings draft
+      ask: null, // { kind, id: story id, back, … } the one overwrite / rollback / delete question in 记忆库 or 规划与分析
+      tdb: null, // { id, data, loading, error, sheet, edit, add, filter, snapshot, logOpen } 记忆库 tables
+      intel: null, // { id, data, loading, error, open: Set, snapshot, logOpen } 规划与分析 archive
+      tdbCfg: null, // { id, base, values } TableDB knobs being edited
+      qrfCfg: null, // { id, base, values } plot planner settings being edited
     },
   };
 
@@ -577,6 +790,15 @@ export function mount(container, api, context) {
   let revealFocus = false;
   let deskScrollReset = false;
   let quietRevision = null; // { id, from, to }: revisions added only by saving writer choices
+  let bgTimer = 0; // bg.sync while a background job runs
+  let bgPolling = false;
+  let upkeepTimer = 0; // the gentle start of table upkeep or archive analysis after a floor lands
+  let followTimer = 0; // the planned send, waiting for a user action to finish
+  let upkeepChain = null; // story id whose automatic upkeep may still continue with RUBY
+  let completedNote = null; // bg.sync's report for the view being applied
+  let endingJob = null; // key of a job the reader is stopping or discarding; they report it themselves
+  let tdbSeq = 0;
+  let intelSeq = 0;
   const sandboxFrames = new Map(); // token -> iframe in the current manuscript
   const sandboxHeights = new Map(); // plate key -> last reported height, so rebuilds keep their layout
 
@@ -586,7 +808,7 @@ export function mount(container, api, context) {
   const dock = h('footer', { class: 'ts-dock' });
   const sheet = h('section', { class: 'ts-sheet', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': `ts-sheet-${uid}` });
   const deskHead = h('div', { class: 'ts-desk-head' });
-  const deskTabs = h('div', { class: 'ts-tabs', role: 'tablist', 'aria-label': '设定分页', onkeydown: onTabKey });
+  const deskTabs = h('div', { class: 'ts-tabs', role: 'tablist', 'aria-label': '设定分页', onkeydown: onTabKey, onscroll: () => markTabEdges() });
   const deskBody = h('div', { class: 'ts-desk-body', role: 'tabpanel', id: `ts-panel-${uid}` });
   const deskStatus = h('div', { class: 'ts-desk-status', 'aria-live': 'polite' });
   const deskLayer = h('div', { class: 'ts-desk-layer' },
@@ -603,7 +825,9 @@ export function mount(container, api, context) {
     class: 'ts-draft', rows: '3', 'aria-label': '你的行动', 'data-focus': 'draft',
     oninput: () => {
       if (state.story) state.drafts.set(state.story.id, draftBox.value);
-      if (sendBtn) sendBtn.disabled = state.busy || state.writerSaving || !draftBox.value.trim();
+      const empty = !draftBox.value.trim();
+      if (sendBtn) sendBtn.disabled = sendHeld(state.story) || empty;
+      if (planBtn) planBtn.disabled = sendHeld(state.story) || empty;
     },
     onkeydown: (event) => {
       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
@@ -613,6 +837,9 @@ export function mount(container, api, context) {
     },
   });
   let sendBtn = null;
+  let planBtn = null;
+  // Sending waits for user actions, writer saves, a background job and an automatic start of one.
+  const sendHeld = (story) => state.busy || state.writerSaving || state.bgBusy || held(story);
 
   // ---------- theme: the page lives in Shadow DOM, so detect instead of relying on ancestor selectors
 
@@ -822,9 +1049,21 @@ export function mount(container, api, context) {
       state.threadDraft = '';
       pendingScroll = 'bottom';
       remember(view.id);
+      // Background intents belong to the story they started on; the action stays in its draft.
+      state.bgError = null;
+      if (state.autoSend?.storyId !== view.id) state.autoSend = null;
+      if (state.qrfAsk?.storyId !== view.id) state.qrfAsk = null;
+      state.desk.ask = null;
+      win.clearTimeout(upkeepTimer);
+      win.clearTimeout(followTimer);
+      upkeepTimer = 0;
+      followTimer = 0;
+      upkeepChain = null;
     }
+    const lastJob = previous?.id === view.id ? jobOf(previous) : null;
     state.story = view;
     if (!view.pending) state.syncError = null;
+    if (!jobOf(view)) state.bgError = null;
     dropStaleEdits(view);
     const at = state.stories.findIndex((x) => x.id === view.id);
     const before = at >= 0 ? state.stories[at] : null;
@@ -841,6 +1080,8 @@ export function mount(container, api, context) {
     if (at >= 0) state.stories[at] = entry;
     else state.stories.unshift(entry);
     schedulePoll();
+    scheduleBgPoll();
+    if (lastJob && jobOf(view)?.key !== lastJob.key) jobEnded(lastJob, view, completedNote, previous);
     return true;
   }
 
@@ -1016,6 +1257,8 @@ export function mount(container, api, context) {
         } else if (lastIndex(view) > lastIndex(before)) {
           pendingScroll = 'bottom';
           announce(`第 ${lastIndex(view)} 楼写好了`);
+          // A new floor may leave tables or archive tasks due: start them quietly, a moment later.
+          armUpkeep(view.id);
         }
       }
     } catch (error) {
@@ -1030,8 +1273,191 @@ export function mount(container, api, context) {
     schedulePoll();
   }
 
+  // ---------- polling a background job (table upkeep, plot planning, archive analysis)
+
+  // The same pace as a turn: 2.5 s, gentler while the director waits for an approval.
+  function scheduleBgPoll(delay) {
+    win.clearTimeout(bgTimer);
+    bgTimer = 0;
+    const job = jobOf(state.story);
+    // An unconfirmed stop is not read again: bg.sync refuses it, and the bar offers 重试停止 / 放弃.
+    if (disposed || !job || job.stopping || state.bgError) return;
+    const wait = delay ?? (isAsking(job) ? ASK_POLL_MS : POLL_MS);
+    bgTimer = win.setTimeout(readBackground, doc.hidden ? wait * 3 : wait);
+  }
+
+  async function readBackground() {
+    bgTimer = 0;
+    const before = state.story;
+    const job = jobOf(before);
+    if (disposed || !job || bgPolling) return;
+    if (state.busy) return scheduleBgPoll();
+    bgPolling = true;
+    let changed = false;
+    try {
+      const { view: result, seq } = await call('bg.sync', { id: before.id });
+      if (disposed || state.story?.id !== before.id) return;
+      const view = viewIn(result);
+      if (!view) throw new Error('没有收到后台任务的状态。可以重新读取，或停止这个任务。');
+      const next = jobOf(view);
+      changed = view.revision !== before.revision || (next?.key ?? null) !== job.key
+        || (next?.stage ?? null) !== (job.stage ?? null)
+        || (next?.blockedReason ?? null) !== (job.blockedReason ?? null)
+        || (next?.writerThread ?? null) !== (job.writerThread ?? null)
+        || Boolean(next?.stopping) !== Boolean(job.stopping)
+        || (planOf(view)?.createdAt ?? null) !== (planOf(before)?.createdAt ?? null);
+      completedNote = isPlainObject(result?.completed) ? result.completed : null;
+      applyView(view, seq);
+    } catch (error) {
+      if (disposed || state.story?.id !== before.id) return;
+      state.bgError = errorText(error);
+      announce(state.bgError);
+      changed = true;
+    } finally {
+      completedNote = null;
+      bgPolling = false;
+    }
+    if (changed) render();
+    scheduleBgPoll();
+  }
+
+  function retryBackground() {
+    state.bgError = null;
+    render();
+    void readBackground();
+  }
+
+  // Called from applyView once a job is gone; it only sets state, the caller renders.
+  // A stop or discard from this reader reports itself; anything else is reported here.
+  function jobEnded(job, view, completed, before) {
+    const id = view.id;
+    const auto = state.autoSend?.storyId === id ? state.autoSend : null;
+    const ask = state.qrfAsk?.storyId === id ? state.qrfAsk : null;
+    const ours = endingJob === job.key;
+    const failed = completed?.ok === false || Boolean(str(completed?.error));
+    let text = '';
+    let tone = 'info';
+    if (job.kind === 'qrf_plan') {
+      state.qrfAsk = null;
+      const plan = planOf(view);
+      // A plan written by this job, whether bg.sync or another read noticed the end first.
+      const fresh = plan && (completed?.kind === 'qrf_plan' || planOf(before)?.createdAt !== plan.createdAt
+        || Number(plan.createdAt) >= Number(job.startedAt) - 1000);
+      if (fresh && !failed) {
+        const source = auto ?? ask;
+        if (source) state.qrfFor.set(id, { input: source.input, hash: str(plan.inputHash) });
+        const codes = planCodes(plan);
+        text = `已生成本轮剧情细纲${codes.length ? `，召回 ${codes.length} 条纪要` : ''}。${auto ? '正在交给导演续写。' : ''}`;
+        if (auto) queuePlannedSend(id, auto.input);
+      } else {
+        if (auto) state.autoSend = null;
+        if (!ours) {
+          tone = failed || (auto && !job.stopping) ? 'error' : 'info';
+          const why = str(completed?.error) || str(completed?.summary);
+          const keep = auto ? '你的行动还留在输入框里，可以重新发送，或在「规划与分析」里关闭 QRF 后直接续写。' : '';
+          text = job.stopping && !completed ? `已停止剧情细纲规划。${keep}` : `剧情细纲没有生成${why ? `：${why}` : '。'}${keep}`;
+        }
+      }
+    } else if (!ours) {
+      const name = jobInfo(job).name;
+      const summary = str(completed?.summary);
+      if (!completed) {
+        // Noticed by another read, without bg.sync's report: say only what is certain.
+        text = job.stopping ? `已停止${name}。`
+          : `${name}已结束，结果可以在「${job.kind === 'ruby_analyze' ? '规划与分析' : '记忆库'}」的执行日志里查看。`;
+      } else if (failed) {
+        tone = 'error';
+        text = `${name}没有完成：${str(completed?.error) || summary || '请在执行日志里查看原因。'}`;
+      } else if (job.kind === 'table_fill') {
+        const ops = Number(completed?.appliedOps);
+        text = Number.isFinite(ops) ? (ops > 0 ? `表格数据库已更新 ${ops} 项。` : '表格数据库已检查完毕，这次没有需要改动的内容。')
+          : summary || '表格数据库已更新。';
+      } else if (job.kind === 'ruby_analyze') {
+        const cleaned = intOf(completed?.sanitizedCount, 0);
+        const what = summary.replace(/^已更新/, '');
+        text = `RUBY 周期档案已更新${what ? `：${what}` : '。'}${cleaned ? `过滤了 ${cleaned} 处不合规内容。` : ''}`;
+      } else {
+        text = summary || `${name}已结束。`;
+      }
+    }
+    if (text) {
+      state.notice = { tone, text };
+      announce(text);
+      if (state.desk.open && (state.desk.tab === 'memory' || state.desk.tab === 'intel')) state.desk.notice = { tone, text };
+    }
+    // Open detail tabs read again; a closed one reads afresh when it is next opened.
+    if (job.kind === 'table_fill' || job.kind === 'qrf_plan') reloadSoon('tdb');
+    if (job.kind === 'ruby_analyze') reloadSoon('intel');
+    // Automatic upkeep runs one job at a time: tables first, then any archive task due.
+    if (upkeepChain === id && job.kind === 'table_fill' && !failed && !ours) armUpkeep(id, { only: 'ruby' });
+    else if (upkeepChain === id) upkeepChain = null;
+  }
+
+  function reloadSoon(which) {
+    win.setTimeout(() => {
+      if (disposed || !state.desk.open) return;
+      if (which === 'tdb' && state.desk.tab === 'memory') loadTdb();
+      else if (which === 'intel' && state.desk.tab === 'intel') loadIntel();
+    }, 0);
+  }
+
+  // ---------- automatic upkeep after a floor lands: never a notice, never in the way
+
+  function upkeepDue(story, only) {
+    if (!story || held(story) || !directorReady() || state.view !== 'reader') return null;
+    const due = dueOf(story);
+    if (only !== 'ruby' && tdbConfigOf(story).enabled && due.tableDbDue === true) return 'table';
+    const ruby = rubySettingsOf(story);
+    if (ruby.enabled && ruby.autoTrigger && intOf(due.rubyDueCount, 0) > 0) return 'ruby';
+    return null;
+  }
+
+  function armUpkeep(storyId, { only = null, retried = false, waits = 0 } = {}) {
+    win.clearTimeout(upkeepTimer);
+    upkeepTimer = win.setTimeout(() => {
+      upkeepTimer = 0;
+      void runUpkeep(storyId, { only, retried, waits });
+    }, UPKEEP_DELAY_MS);
+  }
+
+  async function runUpkeep(storyId, { only, retried, waits }) {
+    const story = state.story;
+    if (disposed || story?.id !== storyId) { upkeepChain = null; return; }
+    // The reader is in the middle of something: try again shortly, a few times at most.
+    if (state.busy || state.writerSaving || bgPolling) {
+      if (waits < 4) armUpkeep(storyId, { only, retried, waits: waits + 1 });
+      return;
+    }
+    const kind = upkeepDue(story, only);
+    if (!kind) { upkeepChain = null; return; }
+    upkeepChain = storyId;
+    state.bgBusy = true;
+    let again = null;
+    try {
+      const { view: result, seq } = kind === 'table'
+        ? await call('tabledb.fillStart', { id: story.id, revision: story.revision, mode: 'due' })
+        : await call('analyzer.runStart', { id: story.id, revision: story.revision });
+      if (disposed || state.story?.id !== storyId) return;
+      const view = viewIn(result);
+      if (view) applyView(view, seq);
+      // Nothing to fill after all: the archive may still be due.
+      if (result?.skipped && kind === 'table') again = { only: 'ruby' };
+      else if (result?.skipped) upkeepChain = null;
+    } catch {
+      // Most likely the director is still finishing the floor: one quiet retry, then let it be.
+      if (!retried) again = { only, retried: true };
+      else upkeepChain = null;
+    } finally {
+      state.bgBusy = false;
+      if (!disposed) render();
+    }
+    if (again && !disposed) armUpkeep(storyId, again);
+  }
+
   function onVisibility() {
-    if (!doc.hidden && state.story?.pending && !state.syncError) schedulePoll(200);
+    if (doc.hidden) return;
+    if (state.story?.pending && !state.syncError) schedulePoll(200);
+    if (jobOf(state.story) && !state.bgError) scheduleBgPoll(200);
   }
   doc.addEventListener('visibilitychange', onVisibility);
 
@@ -1039,11 +1465,15 @@ export function mount(container, api, context) {
   // re-reads at once rather than waiting out the slow approval interval.
   function onReturn() {
     const pending = state.story?.pending;
-    if (disposed || doc.hidden || polling || state.syncError || !isAsking(pending)) return;
+    const job = jobOf(state.story);
+    const turn = !polling && !state.syncError && isAsking(pending);
+    const background = !bgPolling && !state.bgError && isAsking(job);
+    if (disposed || doc.hidden || (!turn && !background)) return;
     const now = Date.now();
     if (now - nudgedAt < 2000) return;
     nudgedAt = now;
-    schedulePoll(200);
+    if (turn) schedulePoll(200);
+    if (background) scheduleBgPoll(200);
   }
   win.addEventListener('focus', onReturn);
   root.addEventListener('pointerenter', onReturn);
@@ -1231,20 +1661,170 @@ export function mount(container, api, context) {
     const story = state.story;
     const hand = currentHand();
     const text = draftBox.value.trim();
-    if (!story || held(story) || state.busy || state.writerSaving || !text || !canDispatch(story, hand)) return;
+    if (!story || sendHeld(story) || !text || !canDispatch(story, hand)) return;
+    // QRF: an action without a matching plan is planned first, then sent on its own.
+    if (qrfOn(story) && !planFits(story, text)) return planFirst(story, text, true);
+    return startTurn(story, hand, text);
+  }
+
+  // The input box is cleared only once start() has taken the turn.
+  function startTurn(story, hand, text) {
     const floor = lastIndex(story) + 1;
     const directed = isDirectorMode(story);
+    const planned = directed && planOf(story) ? '，带着本轮细纲' : '';
     return act(async () => {
       const params = directed ? directorParams(story, hand, { input: text }) : selection({ input: text });
       const { view, seq } = await call('start', params);
       draftBox.value = '';
       state.drafts.delete(story.id);
+      state.qrfFor.delete(story.id);
       applyView(view, seq);
       pendingScroll = 'bottom';
       announce(!directed ? `已交给 ${handName(hand)}，正在写第 ${floor} 楼`
-        : isSubagentMode(story) ? `已交给酒馆导演，由 ${handName(hand)} 原生子代理写第 ${floor} 楼`
-          : `已交给酒馆导演，派 ${handName(hand)} 写第 ${floor} 楼`);
+        : isSubagentMode(story) ? `已交给酒馆导演${planned}，由 ${handName(hand)} 原生子代理写第 ${floor} 楼`
+          : `已交给酒馆导演${planned}，派 ${handName(hand)} 写第 ${floor} 楼`);
     }, { refresh: true });
+  }
+
+  // ---------- QRF: a plot plan written before the turn
+
+  // Planning needs the director: it is the director that writes the plan.
+  const qrfOn = (story) => qrfConfigOf(story).enabled && isDirectorMode(story) && directorReady();
+
+  // A plan this reader saw being made fits only its own action. One made before this page
+  // opened (or in another window) is trusted: the backend matches it against the input itself.
+  function planFits(story, text) {
+    const plan = planOf(story);
+    if (!plan) return false;
+    const known = state.qrfFor.get(story.id);
+    if (known && known.hash === str(plan.inputHash)) return known.input === text;
+    return true;
+  }
+
+  // thenSend: the send button's path. The action stays in the box and the box stays still
+  // until the plan is back and start() has taken it.
+  function planFirst(story, text, thenSend) {
+    if (thenSend) state.autoSend = { storyId: story.id, input: text };
+    state.qrfAsk = { storyId: story.id, input: text };
+    let sendNow = false;
+    return act(async () => {
+      try {
+        const { view: result, seq } = await call('qrf.planStart', { id: story.id, revision: story.revision, input: text });
+        const view = viewIn(result);
+        if (view) applyView(view, seq);
+        const current = state.story?.id === story.id ? state.story : null;
+        if (current && jobOf(current)) {
+          announce(thenSend
+            ? `正在规划第 ${lastIndex(current) + 1} 楼的剧情细纲，写好后会自动交给导演续写。`
+            : '正在生成本轮剧情细纲，不会自动续写。');
+          return;
+        }
+        // Nothing went to the background: the plan is already here, or planning was skipped.
+        state.qrfAsk = null;
+        const plan = current ? planOf(current) : null;
+        if (plan && !result?.skipped) {
+          state.qrfFor.set(story.id, { input: text, hash: str(plan.inputHash) });
+          if (thenSend) sendNow = true;
+          else info('本轮剧情细纲已经写好，在输入框上方。');
+        } else {
+          state.autoSend = null;
+          const reason = str(result?.reason);
+          info(`这次没有生成细纲${reason ? `：${reason}` : '。'}${thenSend ? '你的行动还留在输入框里。' : ''}`);
+        }
+      } catch (error) {
+        state.autoSend = null;
+        state.qrfAsk = null;
+        throw error;
+      }
+    }, { refresh: true }).then(() => {
+      if (!sendNow || disposed) return;
+      state.autoSend = null;
+      const now = state.story;
+      if (now?.id === story.id && !sendHeld(now) && canDispatch(now, currentHand())) return startTurn(now, currentHand(), text);
+    });
+  }
+
+  function planOnly() {
+    const story = state.story;
+    const text = draftBox.value.trim();
+    if (!story || sendHeld(story) || !qrfOn(story)) return;
+    if (!text) {
+      info('先写下你的行动，才能为这一轮生成细纲。');
+      focusNext = 'draft';
+      render();
+      return;
+    }
+    focusNext = 'qrf-plan';
+    void planFirst(story, text, false);
+  }
+
+  // The plan is back: send the very action it was planned for, once nothing else is running.
+  function queuePlannedSend(storyId, input, tries = 0) {
+    win.clearTimeout(followTimer);
+    followTimer = win.setTimeout(() => {
+      followTimer = 0;
+      if (disposed || state.autoSend?.storyId !== storyId || state.autoSend.input !== input) return;
+      const story = state.story;
+      if (story?.id !== storyId) { state.autoSend = null; return; }
+      if (state.busy || state.writerSaving) {
+        if (tries < 40) queuePlannedSend(storyId, input, tries + 1);
+        else state.autoSend = null;
+        return;
+      }
+      state.autoSend = null;
+      const hand = currentHand();
+      if (sendHeld(story) || !canDispatch(story, hand)) {
+        info('本轮细纲已经写好，但现在还不能续写。你的行动还留在输入框里，稍后再点发送。');
+        render();
+        return;
+      }
+      if (draftBox.value.trim() !== input) {
+        info('本轮细纲已经写好。输入框里的行动改过了，确认之后再点发送。');
+        render();
+        return;
+      }
+      void startTurn(story, hand, input);
+    }, tries ? 300 : 0);
+  }
+
+  function clearPlan(scope = 'main') {
+    const story = state.story;
+    if (!story || !planOf(story) || held(story) || state.busy) return;
+    void act(async () => {
+      const { view: result, seq } = await call('qrf.clear', { id: story.id, revision: story.revision });
+      const view = viewIn(result);
+      if (view) applyView(view, seq);
+      state.qrfFor.delete(story.id);
+      const text = qrfOn(state.story) ? '已清除本轮细纲，下次发送前会重新规划。' : '已清除本轮细纲。';
+      if (scope === 'desk') say(text);
+      else info(text);
+      focusNext = scope === 'desk' ? 'qrf-enabled' : 'draft';
+    }, { refresh: true, scope });
+  }
+
+  // ---------- background job controls
+
+  function endJob(how) {
+    const story = state.story;
+    const job = jobOf(story);
+    if (!story || !job || state.busy) return;
+    const auto = state.autoSend?.storyId === story.id && job.kind === 'qrf_plan';
+    endingJob = job.key;
+    void act(async () => {
+      const { view: result, seq } = await call(how === 'stop' ? 'bg.stop' : 'bg.discard', { id: story.id, key: job.key });
+      const view = viewIn(result);
+      if (view) applyView(view, seq);
+      else await refreshStory();
+      if (state.story?.id === story.id && !jobOf(state.story)) {
+        state.autoSend = null;
+        state.qrfAsk = null;
+      }
+      const verb = how === 'stop' ? '已停止' : '已放弃';
+      const still = jobOf(state.story)?.key === job.key;
+      info(still ? `正在停止${jobInfo(job).name}，结果尚未确认。可以稍后重试，或直接放弃。`
+        : `${verb}${jobInfo(job).name}。${auto ? '你的行动还留在输入框里，可以重新发送，或关闭 QRF 后直接续写。' : ''}`);
+      focusNext = still ? `bg-${how}` : 'draft';
+    }, { refresh: true }).finally(() => { endingJob = null; });
   }
 
   // A stopped redraw leaves the original last floor exactly as it was; say so.
@@ -1307,6 +1887,7 @@ export function mount(container, api, context) {
   }
 
   function undo() {
+    if (!state.story || held(state.story)) return;
     const directed = isDirectorMode(state.story);
     void act(async () => {
       const { view, seq } = await call('undo', selection());
@@ -1332,7 +1913,7 @@ export function mount(container, api, context) {
     const story = state.story;
     const hand = currentHand();
     const last = story?.floors?.at(-1);
-    if (!story || held(story) || state.busy || state.writerSaving || !last || !canDispatch(story, hand)) return;
+    if (!story || sendHeld(story) || !last || !canDispatch(story, hand)) return;
     const directed = isDirectorMode(story);
     void act(async () => {
       let params;
@@ -1856,9 +2437,19 @@ export function mount(container, api, context) {
   const isConfirming = (kind, id) => state.desk.confirm?.kind === kind && state.desk.confirm.id === id;
   const isExpanded = (kind, id) => state.desk.expanded?.kind === kind && state.desk.expanded.id === id;
 
+  // 记忆库 and 规划与分析 belong to the open story, and only a stage-seven backend has them.
   function visibleTabs() {
     const reading = state.view === 'reader' && Boolean(state.story);
-    return TABS.filter((tab) => tab.id !== 'story' || reading);
+    const stage7 = reading && isStage7(state.story);
+    return TABS.filter((tab) => (tab.id === 'story' ? reading : tab.id === 'memory' || tab.id === 'intel' ? stage7 : true));
+  }
+
+  const tabFocus = (id) => TABS.find((tab) => tab.id === id)?.focus ?? `tab-${id}`;
+
+  // Tables and the archive are read each time their tab is entered, never on a timer.
+  function loadTabData(id) {
+    if (id === 'memory') loadTdb();
+    else if (id === 'intel') loadIntel();
   }
 
   function openDesk() {
@@ -1868,7 +2459,8 @@ export function mount(container, api, context) {
     state.desk.notice = null;
     state.desk.confirm = null;
     deskScrollReset = true;
-    focusNext = `tab-${state.desk.tab}`;
+    focusNext = tabFocus(state.desk.tab);
+    loadTabData(state.desk.tab);
     render();
   }
 
@@ -1890,6 +2482,7 @@ export function mount(container, api, context) {
     if (!state.desk.open) return;
     state.desk.open = false;
     state.desk.confirm = null;
+    state.desk.ask = null;
     state.desk.notice = null;
     focusNext = 'desk-open';
     render();
@@ -1900,8 +2493,10 @@ export function mount(container, api, context) {
     state.desk.tab = id;
     state.desk.confirm = null;
     state.desk.notice = null;
+    state.desk.ask = null;
     deskScrollReset = true;
-    focusNext = `tab-${id}`;
+    focusNext = tabFocus(id);
+    loadTabData(id);
     render();
   }
 
@@ -1931,15 +2526,17 @@ export function mount(container, api, context) {
       focusNext = `${kind}-open-${id}`;
       loadDetail(kind, id);
     } else {
-      focusNext = `tab-${tab}`;
+      focusNext = tabFocus(tab);
+      loadTabData(tab);
       render();
     }
   }
 
+  // Resolves once the call has settled either way, so a tab can read its details again after it.
   function configure(patch, message) {
     const story = state.story;
-    if (!story || held(story)) return;
-    void act(async () => {
+    if (!story || held(story)) return Promise.resolve();
+    return act(async () => {
       const { view, seq } = await call('story.configure', { id: story.id, revision: story.revision, ...patch });
       applyView(view, seq);
       if (message) say(message);
@@ -2301,6 +2898,483 @@ export function mount(container, api, context) {
     }, { scope: 'desk' });
   }
 
+  // ---------- 记忆库 and 规划与分析: details read on demand, every write through the story revision
+
+  function tdbSlot(story) {
+    let slot = state.desk.tdb;
+    if (!slot || slot.id !== story.id) {
+      slot = state.desk.tdb = {
+        id: story.id, data: null, loading: false, error: '', sheet: '', edit: null, add: null, filter: '', snapshot: null, logOpen: false,
+      };
+    }
+    return slot;
+  }
+
+  function intelSlot(story) {
+    let slot = state.desk.intel;
+    if (!slot || slot.id !== story.id) {
+      slot = state.desk.intel = { id: story.id, data: null, loading: false, error: '', open: new Set(), snapshot: null, logOpen: false };
+    }
+    return slot;
+  }
+
+  // Never renders on the way in, so a render may call it; the answer renders once it arrives.
+  function loadTdb() {
+    const story = state.story;
+    if (!story || !isStage7(story)) return;
+    const slot = tdbSlot(story);
+    slot.loading = true;
+    slot.error = '';
+    const mine = ++tdbSeq;
+    invoke('tabledb.get', { id: story.id }).then((result) => {
+      if (disposed || mine !== tdbSeq || state.desk.tdb !== slot) return;
+      slot.loading = false;
+      const data = tableDbData(result);
+      if (data) slot.data = data;
+      else slot.error = '没有收到表格数据。';
+      render();
+    }, (error) => {
+      if (disposed || mine !== tdbSeq || state.desk.tdb !== slot) return;
+      slot.loading = false;
+      slot.error = errorText(error);
+      render();
+    });
+  }
+
+  function loadIntel() {
+    const story = state.story;
+    if (!story || !isStage7(story)) return;
+    const slot = intelSlot(story);
+    slot.loading = true;
+    slot.error = '';
+    const mine = ++intelSeq;
+    invoke('analyzer.get', { id: story.id }).then((result) => {
+      if (disposed || mine !== intelSeq || state.desk.intel !== slot) return;
+      slot.loading = false;
+      const data = analyzerData(result);
+      if (data) slot.data = data;
+      else slot.error = '没有收到分析器数据。';
+      render();
+    }, (error) => {
+      if (disposed || mine !== intelSeq || state.desk.intel !== slot) return;
+      slot.loading = false;
+      slot.error = errorText(error);
+      render();
+    });
+  }
+
+  // tabledb.* writes answer { view, tabledb } and analyzer.* writes { view, analyzer }; a write
+  // that does not carry the details reads them again. A newer answer outranks a read in flight.
+  function applyDetail(method, result, seq, storyId) {
+    const view = viewIn(result);
+    if (view) applyView(view, seq);
+    const story = state.story;
+    if (!story || story.id !== storyId) return;
+    if (method.startsWith('tabledb.')) {
+      const data = tableDbData(result?.tabledb);
+      if (!data) { loadTdb(); return; }
+      const slot = tdbSlot(story);
+      tdbSeq += 1;
+      slot.data = data;
+      slot.loading = false;
+      slot.error = '';
+    } else if (method.startsWith('analyzer.')) {
+      const data = analyzerData(result?.analyzer);
+      if (!data) { loadIntel(); return; }
+      const slot = intelSlot(story);
+      intelSeq += 1;
+      slot.data = data;
+      slot.loading = false;
+      slot.error = '';
+    }
+  }
+
+  function deskWrite(method, extra, { message, focus, after } = {}) {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return Promise.resolve();
+    return act(async () => {
+      const { view: result, seq } = await call(method, { id: story.id, revision: story.revision, ...extra });
+      applyDetail(method, result, seq, story.id);
+      after?.(result);
+      if (message) say(typeof message === 'function' ? message(result) : message);
+      if (focus) focusNext = focus;
+    }, { refresh: true, scope: 'desk' });
+  }
+
+  // Drafts of the knob forms: a saved value flows in unless the reader is editing that field.
+  function syncDraft(name, id, base) {
+    let draft = state.desk[name];
+    if (!draft || draft.id !== id) {
+      draft = state.desk[name] = { id, base: { ...base }, values: { ...base } };
+      return draft;
+    }
+    for (const [key, value] of Object.entries(base)) {
+      if (draft.base[key] === value) continue;
+      if (draft.values[key] === draft.base[key]) draft.values[key] = value;
+      draft.base[key] = value;
+    }
+    return draft;
+  }
+
+  const draftDirty = (draft) => Object.keys(draft.base).some((key) => draft.values[key] !== draft.base[key]);
+  const inRange = (text, min, max) => /^\d+$/.test(String(text).trim()) && Number(text) >= min && Number(text) <= max;
+
+  function tdbDraft(story) {
+    const config = tdbConfigOf(story);
+    const base = { specialIndexLockEnabled: config.specialIndexLockEnabled };
+    for (const knob of TDB_KNOBS) base[knob.key] = String(config[knob.key]);
+    return syncDraft('tdbCfg', story.id, base);
+  }
+
+  const knobProblem = (draft) => TDB_KNOBS.find((knob) => !inRange(draft.values[knob.key], knob.min, knob.max)) ?? null;
+
+  function saveTdbConfig() {
+    const story = state.story;
+    const draft = state.desk.tdbCfg;
+    if (!story || !draft || draft.id !== story.id || held(story) || state.busy || !draftDirty(draft)) return;
+    const bad = knobProblem(draft);
+    if (bad) {
+      deskError(`「${bad.label}」要填 ${bad.min} 到 ${bad.max} 之间的整数。`);
+      focusNext = `tdb-knob-${bad.key}`;
+      render();
+      return;
+    }
+    const patch = {};
+    for (const knob of TDB_KNOBS) {
+      if (draft.values[knob.key] !== draft.base[knob.key]) patch[knob.key] = Number(draft.values[knob.key]);
+    }
+    if (draft.values.specialIndexLockEnabled !== draft.base.specialIndexLockEnabled) {
+      patch.specialIndexLockEnabled = draft.values.specialIndexLockEnabled;
+    }
+    focusNext = 'tabledb-save';
+    configure({ tableDbConfig: patch }, '表格设定已保存，从下一次整理起生效。');
+  }
+
+  function toggleTableDb(on) {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return;
+    focusNext = 'tabledb-enabled';
+    void configure({ tableDbConfig: { enabled: on } }, on
+      ? '表格数据库已启用。每写好一楼，书房会在后台按需整理表格。'
+      : '表格数据库已关闭：不再读取、写入或注入表格，也不会派出填表任务。').then(() => {
+      if (!disposed && state.desk.tab === 'memory') loadTdb();
+    });
+  }
+
+  function pickLongTerm(mode) {
+    const picked = LONG_TERM_MODES.find((m) => m.id === mode);
+    if (!picked || !state.story || mode === longTermMode(state.story)) return;
+    focusNext = 'memory-long-term';
+    configure({ memoryLongTermMode: mode }, `长程记忆改为「${picked.label.replace('（默认）', '')}」，从下一楼起生效。`);
+  }
+
+  function fillTables(mode, sheetUid) {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return;
+    if (!directorReady()) {
+      deskError('酒馆导演就位之后才能整理表格。');
+      render();
+      return;
+    }
+    void act(async () => {
+      const params = { id: story.id, revision: story.revision, mode, ...(sheetUid ? { sheetUid } : {}) };
+      const { view: result, seq } = await call('tabledb.fillStart', params);
+      const view = viewIn(result);
+      if (view) applyView(view, seq);
+      upkeepChain = null;
+      if (result?.skipped) {
+        say(`这次没有整理表格：${str(result.reason) || '没有需要整理的新楼层。'}`);
+      } else {
+        say(`已开始${mode === 'full' ? '全量补齐' : sheetUid ? '整理这张表' : '整理新楼层'}。进度显示在底栏，完成后这里会自动刷新。`);
+      }
+      focusNext = sheetUid ? 'tdb-fill-sheet' : mode === 'full' ? 'tabledb-fill-full' : 'tabledb-fill';
+    }, { refresh: true, scope: 'desk' });
+  }
+
+  function importTemplate(file) {
+    const story = state.story;
+    if (!file || !story || held(story) || state.busy) return;
+    void act(async () => {
+      const picked = await readJsonFile(file, '表格模板', MAX_TEMPLATE_BYTES);
+      const params = { id: story.id, revision: story.revision, json: picked.text, ...(picked.base ? { name: picked.base } : {}) };
+      const { view: result, seq } = await call('tabledb.importTemplate', params);
+      if (result?.needsConfirm) {
+        // Keep the file's text for the confirmed call; nothing has been written yet.
+        state.desk.ask = {
+          kind: 'tdb-import', id: story.id, back: 'tabledb-import', json: picked.text, name: picked.base,
+          stats: objOf(result.stats), templateName: str(result.templateName) || picked.base, sheetCount: intOf(result.sheetCount, 0),
+        };
+        focusNext = 'desk-ask-cancel';
+        revealFocus = true;
+        return;
+      }
+      applyDetail('tabledb.importTemplate', result, seq, story.id);
+      say(`已导入表格模板「${str(result?.templateName) || picked.base || '未命名'}」。`);
+      focusNext = 'tabledb-import';
+    }, { refresh: true, scope: 'desk' });
+  }
+
+  function resetTables(useDefault, confirmed) {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return;
+    void act(async () => {
+      const params = { id: story.id, revision: story.revision, useDefault, ...(confirmed ? { confirmOverwrite: true } : {}) };
+      const { view: result, seq } = await call('tabledb.reset', params);
+      if (result?.needsConfirm) {
+        state.desk.ask = { kind: 'tdb-reset', id: story.id, back: 'tabledb-reset', stats: objOf(result.stats), useDefault };
+        focusNext = 'desk-ask-cancel';
+        revealFocus = true;
+        return;
+      }
+      state.desk.ask = null;
+      applyDetail('tabledb.reset', result, seq, story.id);
+      say(useDefault ? '已恢复内置默认模板，表格内容已清空。' : '表格数据库已清空，模板保持不变。');
+      focusNext = 'tabledb-reset';
+    }, { refresh: true, scope: 'desk' });
+  }
+
+  function exportTemplate() {
+    const story = state.story;
+    if (!story || state.busy) return;
+    void act(async () => {
+      const result = await invoke('tabledb.exportTemplate', { id: story.id });
+      const json = typeof result?.json === 'string' ? result.json : '';
+      if (!json.trim()) throw new Error('没有收到模板内容，请重试。');
+      const filename = str(result?.filename) || `${story.name}-表格模板.json`;
+      const url = win.URL.createObjectURL(new win.Blob([json], { type: 'application/json' }));
+      const link = h('a', { href: url, download: filename, class: 'ts-sr' });
+      root.append(link);
+      link.click();
+      link.remove();
+      win.setTimeout(() => win.URL.revokeObjectURL(url), 4000);
+      say(`已导出 ${filename}（${kib(Number.isFinite(result?.bytes) ? result.bytes : byteLength(json))}）。`);
+      focusNext = 'tabledb-export';
+    }, { scope: 'desk' });
+  }
+
+  function askDesk(ask, focus = 'desk-ask-cancel') {
+    if (!state.story || state.busy) return;
+    state.desk.ask = { id: state.story.id, ...ask };
+    focusNext = focus;
+    revealFocus = true;
+    render();
+  }
+
+  function cancelDeskAsk() {
+    const back = state.desk.ask?.back ?? null;
+    state.desk.ask = null;
+    focusNext = back;
+    render();
+  }
+
+  function confirmDeskAsk() {
+    const ask = state.desk.ask;
+    if (!ask || ask.id !== state.story?.id) return;
+    const done = () => { state.desk.ask = null; };
+    if (ask.kind === 'tdb-import') {
+      const story = state.story;
+      if (held(story) || state.busy) return;
+      void act(async () => {
+        const params = {
+          id: story.id, revision: story.revision, json: ask.json, confirmOverwrite: true, ...(ask.name ? { name: ask.name } : {}),
+        };
+        const { view: result, seq } = await call('tabledb.importTemplate', params);
+        done();
+        applyDetail('tabledb.importTemplate', result, seq, story.id);
+        say(`已导入表格模板「${str(result?.templateName) || ask.templateName || '未命名'}」，原有内容已覆盖。`);
+        focusNext = 'tabledb-import';
+      }, { refresh: true, scope: 'desk' });
+    } else if (ask.kind === 'tdb-reset') {
+      resetTables(Boolean(ask.useDefault), true);
+    } else if (ask.kind === 'tdb-rollback') {
+      deskWrite('tabledb.rollback', { ordinal: ask.ordinal }, {
+        message: `表格数据库已回滚到第 ${ask.ordinal} 楼的快照。`, focus: 'tdb-rollback', after: done,
+      });
+    } else if (ask.kind === 'tdb-row') {
+      deskWrite('tabledb.deleteRow', { sheetUid: ask.sheet, rowIndex: ask.row }, {
+        message: `已删除 ${ask.rowId}。`, focus: 'tdb-add', after: done,
+      });
+    } else if (ask.kind === 'ruby-entry') {
+      deskWrite('analyzer.deleteEntry', { uid: ask.uid }, {
+        message: `已删除档案条目「${ask.name}」。`, focus: 'ruby-import', after: () => { done(); state.desk.intel?.open.delete(String(ask.uid)); },
+      });
+    } else if (ask.kind === 'ruby-rollback') {
+      deskWrite('analyzer.rollback', { snapshotId: ask.snapshotId }, {
+        message: '周期档案已回滚到所选快照。', focus: 'ruby-rollback', after: done,
+      });
+    }
+  }
+
+  // ----- table cells, rows and locks
+
+  function openCell(sheetUid, row, col, text) {
+    const slot = state.desk.tdb;
+    if (!slot || !state.story || held(state.story) || state.busy) return;
+    slot.edit = { sheet: sheetUid, row, col, text, base: text };
+    slot.add = null;
+    state.desk.ask = null;
+    focusNext = 'tdb-cell-text';
+    render();
+  }
+
+  function cancelCell() {
+    const slot = state.desk.tdb;
+    const edit = slot?.edit;
+    if (!edit) return;
+    slot.edit = null;
+    focusNext = `tdb-cell-${edit.sheet}-${edit.row}-${edit.col}`;
+    render();
+  }
+
+  function saveCell() {
+    const slot = state.desk.tdb;
+    const edit = slot?.edit;
+    if (!edit) return;
+    if (edit.text === edit.base) { cancelCell(); return; }
+    deskWrite('tabledb.updateCell', { sheetUid: edit.sheet, rowIndex: edit.row, colIndex: edit.col, value: edit.text }, {
+      message: '单元格已保存。', focus: `tdb-cell-${edit.sheet}-${edit.row}-${edit.col}`, after: () => { slot.edit = null; },
+    });
+  }
+
+  function toggleRowLock(sheetUid, rowId, locked) {
+    deskWrite('tabledb.toggleRowLock', { sheetUid, rowId, locked }, {
+      message: locked ? `已锁定 ${rowId}：自动整理不会改动或删除这一行。` : `已解锁 ${rowId}。`,
+      focus: `tdb-lock-${sheetUid}-${rowId}`,
+    });
+  }
+
+  // first: the first field the reader can type in (a numbered code column comes first in 纪要表).
+  function openAddRow(sheetUid, width, first = 0) {
+    const slot = state.desk.tdb;
+    if (!slot || !state.story || held(state.story) || state.busy) return;
+    slot.add = { sheet: sheetUid, cells: Array.from({ length: width }, () => ''), first };
+    slot.edit = null;
+    focusNext = `tdb-add-${first}`;
+    render();
+  }
+
+  function cancelAddRow() {
+    const slot = state.desk.tdb;
+    if (!slot?.add) return;
+    slot.add = null;
+    focusNext = 'tdb-add';
+    render();
+  }
+
+  function saveAddRow() {
+    const slot = state.desk.tdb;
+    const add = slot?.add;
+    if (!add) return;
+    if (!add.cells.some((cell) => cell.trim())) {
+      deskError('至少填写一格，才能新增这一行。');
+      focusNext = `tdb-add-${add.first ?? 0}`;
+      render();
+      return;
+    }
+    deskWrite('tabledb.addRow', { sheetUid: add.sheet, cells: add.cells }, {
+      message: '已新增一行。', focus: 'tdb-add', after: () => { slot.add = null; },
+    });
+  }
+
+  // ----- plot planner settings
+
+  function qrfDraft(story) {
+    const config = qrfConfigOf(story);
+    return syncDraft('qrfCfg', story.id, {
+      contextTurns: String(config.contextTurns),
+      includeTableDbContext: config.includeTableDbContext,
+      enableChronicleRecall: config.enableChronicleRecall,
+      customPrompt: config.customPrompt,
+    });
+  }
+
+  function toggleQrf(on) {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return;
+    focusNext = 'qrf-enabled';
+    configure({ plotPlannerConfig: { enabled: on } }, on
+      ? '剧情规划已启用：每轮续写前，导演会先写一份细纲。'
+      : '剧情规划已关闭：发送后直接续写，不再先写细纲。');
+  }
+
+  function saveQrfConfig() {
+    const story = state.story;
+    const draft = state.desk.qrfCfg;
+    if (!story || !draft || draft.id !== story.id || held(story) || state.busy || !draftDirty(draft)) return;
+    if (!inRange(draft.values.contextTurns, QRF_TURNS_MIN, QRF_TURNS_MAX)) {
+      deskError(`读取近期轮数要填 ${QRF_TURNS_MIN} 到 ${QRF_TURNS_MAX} 之间的整数。`);
+      focusNext = 'qrf-turns';
+      render();
+      return;
+    }
+    const patch = {};
+    for (const key of Object.keys(draft.base)) {
+      if (draft.values[key] !== draft.base[key]) patch[key] = key === 'contextTurns' ? Number(draft.values[key]) : draft.values[key];
+    }
+    focusNext = 'qrf-save';
+    configure({ plotPlannerConfig: patch }, '规划设定已保存，从下一轮起生效。');
+  }
+
+  // ----- RUBY
+
+  function setRuby(patch, message, focus) {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return;
+    focusNext = focus;
+    void configure({ analyzerSettings: patch }, message).then(() => {
+      if (!disposed && state.desk.tab === 'intel') loadIntel();
+    });
+  }
+
+  function importRuby(file) {
+    const story = state.story;
+    if (!file || !story || held(story) || state.busy) return;
+    void act(async () => {
+      const picked = await readJsonFile(file, 'RUBY 配置');
+      const { view: result, seq } = await call('analyzer.importConfig', { id: story.id, revision: story.revision, json: picked.text });
+      applyDetail('analyzer.importConfig', result, seq, story.id);
+      say(`已导入 RUBY 配置「${picked.base || '未命名'}」。`);
+      focusNext = 'ruby-import';
+    }, { refresh: true, scope: 'desk' });
+  }
+
+  function runRuby(taskId) {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return;
+    if (!directorReady()) {
+      deskError('酒馆导演就位之后才能运行分析任务。');
+      render();
+      return;
+    }
+    void act(async () => {
+      const params = { id: story.id, revision: story.revision, ...(taskId == null ? {} : { taskId, force: true }) };
+      const { view: result, seq } = await call('analyzer.runStart', params);
+      const view = viewIn(result);
+      if (view) applyView(view, seq);
+      upkeepChain = null;
+      if (result?.skipped) say(`这次没有运行：${str(result.reason) || '当前没有到期任务。'}`);
+      else say('已开始整理周期档案。进度显示在底栏，完成后这里会自动刷新。');
+      focusNext = taskId == null ? 'ruby-run-due' : `ruby-run-${taskId}`;
+    }, { refresh: true, scope: 'desk' });
+  }
+
+  // Flips locally first, like lorebook entries, so the box does not flicker while the call runs.
+  function toggleRubyEntry(entry, on) {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return;
+    entry.enabled = on;
+    void act(async () => {
+      try {
+        const params = { id: story.id, revision: story.revision, uid: entry.uid, enabled: on };
+        const { view: result, seq } = await call('analyzer.toggleEntry', params);
+        applyDetail('analyzer.toggleEntry', result, seq, story.id);
+      } catch (error) {
+        entry.enabled = !on;
+        throw error;
+      }
+    }, { refresh: true, scope: 'desk' });
+  }
+
   root.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return;
     if (state.preview) {
@@ -2311,7 +3385,14 @@ export function mount(container, api, context) {
       if (event.target?.type === 'search' && event.target.value) return;
       event.stopPropagation();
       const confirm = state.desk.confirm;
-      if (confirm) cancelDelete(confirm.kind, confirm.id);
+      const focus = event.target?.getAttribute?.('data-focus') ?? '';
+      const cell = state.desk.tdb?.edit;
+      const add = state.desk.tdb?.add;
+      if (state.desk.ask) cancelDeskAsk();
+      else if (confirm) cancelDelete(confirm.kind, confirm.id);
+      // A changed cell or a half-filled new row is never thrown away by a stray Escape.
+      else if (cell && focus === 'tdb-cell-text') { if (cell.text === cell.base) cancelCell(); }
+      else if (add && focus.startsWith('tdb-add-')) { if (!add.cells.some((c) => c.trim())) cancelAddRow(); }
       else closeDesk();
     } else if (state.directorBindOpen && event.target?.getAttribute?.('data-focus') === 'director-thread') {
       event.stopPropagation();
@@ -2728,6 +3809,7 @@ export function mount(container, api, context) {
     const lines = edit.text.split('\n').length + Math.ceil(edit.text.length / 36);
     const hint = story.pending ? '等这一轮写完，才能保存修改。'
       : draftOf(story) ? '先处理正文末尾的草稿，才能保存修改。'
+      : jobOf(story) ? `等${jobInfo(jobOf(story)).name}结束，才能保存修改。`
       : boundDirect(story) ? '保存后，各后端的专用会话都会解除绑定，接着写之前要换一个新会话。'
         : '保存后，下一楼会按修改后的内容接着写。';
     const node = h('div', { class: 'ts-redact', role: 'group', 'aria-label': `修改第 ${n} 楼` },
@@ -3069,6 +4151,8 @@ export function mount(container, api, context) {
       // Director turns change stage and writer without a new revision; the mode rewords the confirmations.
       s.dispatchMode ?? null, s.pending?.stage ?? null, s.pending?.writerThread ?? null, s.pending?.model ?? null,
       s.pending?.directorMode ?? null,
+      // A background job holds the floor tools like a turn does, without touching the floors.
+      Boolean(jobOf(s)),
       state.writerRoles.length,
       Boolean(state.syncError), greetingAt(s), greetingTotal(s),
       isStage3(s) || !s.floors.length || draft ? state.busy : false, hasBindings(s),
@@ -3118,7 +4202,7 @@ export function mount(container, api, context) {
       : !story.pending ? '这份草稿的执笔者'
         : isRedraft(story.pending) ? '这次重抽的执笔者' : '这一楼的执笔者';
     const modes = locked ? null : modeSwitch(story);
-    const set = h('fieldset', { class: 'ts-hands', disabled: locked || state.busy },
+    const set = h('fieldset', { class: 'ts-hands', disabled: locked || state.busy || Boolean(jobOf(story)) },
       // With the mode switch beside it, the visible heading moves into that row; the legend still names the group.
       h('legend', { class: modes ? 'ts-sr' : null, text: heading }),
       h('div', { class: 'ts-hand-row' }, HANDS.map((x) => {
@@ -3176,7 +4260,7 @@ export function mount(container, api, context) {
     const option = (value, text, title, off) => h('label', { class: 'ts-mode', title },
       h('input', {
         type: 'radio', name, value, checked: mode === value, 'data-focus': `director-mode-${value}`,
-        disabled: state.busy || state.writerSaving || off,
+        disabled: state.busy || state.writerSaving || Boolean(jobOf(story)) || off,
         onchange: () => pickDirectorMode(value),
       }),
       h('span', { text }));
@@ -3264,15 +4348,21 @@ export function mount(container, api, context) {
     const total = lastIndex(story);
     const directed = isDirectorMode(story);
     const binding = directed ? null : story.bindings[hand];
+    const job = jobOf(story);
+    // A send waiting on its plan keeps the very action it was planned for.
+    const planning = state.autoSend?.storyId === story.id;
+    const qrf = qrfOn(story);
+    const plan = directed ? planOf(story) : null;
     draftBox.placeholder = `${story.player}接下来做什么？`;
-    draftBox.disabled = state.busy;
+    draftBox.disabled = state.busy || planning;
     sendBtn = h('button', {
       class: 'ts-primary', type: 'button', 'data-hand': hand, 'data-focus': 'send',
-      disabled: state.busy || state.writerSaving || !draftBox.value.trim() || (directed && !canDispatch(story, hand)),
+      disabled: sendHeld(story) || !draftBox.value.trim() || (directed && !canDispatch(story, hand)),
       onclick: () => { void send(); },
-      title: '⌘/Ctrl + Enter',
-      text: state.busy ? '正在发送…' : `交给 ${name} 续写`,
+      title: qrf && !plan ? '先规划本轮细纲，再交给导演续写（⌘/Ctrl + Enter）' : '⌘/Ctrl + Enter',
+      text: state.busy ? '正在发送…' : planning ? '细纲规划中…' : `交给 ${name} 续写`,
     });
+    planBtn = null;
     const undoText = directed
       ? `撤回第 ${total} 楼？下一楼会由导演派新的写手接着写。`
       : `撤回第 ${total} 楼？撤回后三个后端的专用会话都会解除绑定，之后要各换一个新会话。`;
@@ -3284,11 +4374,14 @@ export function mount(container, api, context) {
             class: 'ts-btn', type: 'button', 'data-focus': 'undo-cancel',
             onclick: () => { state.confirmUndo = false; focusNext = 'undo'; render(); }, text: '保留',
           }),
-          h('button', { class: 'ts-danger', type: 'button', 'data-focus': 'undo-confirm', disabled: state.busy, onclick: undo, text: `撤回第 ${total} 楼` })))
+          h('button', {
+            class: 'ts-danger', type: 'button', 'data-focus': 'undo-confirm', disabled: state.busy || Boolean(job),
+            onclick: undo, text: `撤回第 ${total} 楼`,
+          })))
       : h('div', { class: 'ts-row ts-actions' },
         h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'preview', disabled: state.busy, onclick: preview, text: '预览上下文' }),
         total ? h('button', {
-          class: 'ts-btn', type: 'button', 'data-focus': 'undo', disabled: state.busy || state.writerSaving,
+          class: 'ts-btn', type: 'button', 'data-focus': 'undo', disabled: sendHeld(story),
           onclick: () => { state.confirmUndo = true; focusNext = 'undo-cancel'; render(); }, text: '撤回上一楼',
         }) : null,
         redraftButton(story, hand),
@@ -3298,7 +4391,107 @@ export function mount(container, api, context) {
         h('span', { text: `写作会话 ${binding.thread.slice(0, 8)}` }),
         threadButton(binding.thread, '打开')),
       directed ? rolesTip() : null,
-      draftBox, noticeLine(), actions);
+      plan ? planSlip(story, plan) : null,
+      draftBox,
+      qrf ? qrfLine(story, plan, planning) : null,
+      noticeLine(), actions);
+  }
+
+  // QRF is on: a quiet mark under the input and a way to only write the plan.
+  function qrfLine(story, plan, planning) {
+    planBtn = h('button', {
+      class: 'ts-mini ts-qrf-only', type: 'button', 'data-focus': 'qrf-plan',
+      disabled: sendHeld(story) || !draftBox.value.trim(),
+      title: '只为输入框里的行动写一份细纲，不续写；满意后再点发送',
+      onclick: planOnly, text: '仅生成细纲',
+    });
+    return h('div', { class: 'ts-qrf-line' },
+      h('span', { class: 'ts-qrf-mark', text: 'QRF 规划已开' }),
+      h('span', {
+        class: 'ts-qrf-note',
+        text: planning ? '细纲写好后会自动续写' : plan ? '发送时带上方细纲' : '发送前先规划细纲',
+      }),
+      planBtn);
+  }
+
+  // The plan waiting for the next turn: a slip tucked between the pages, folded by default.
+  function planSlip(story, plan, scope = 'main') {
+    const codes = planCodes(plan);
+    const text = plan.planText.trim();
+    const gist = text.split('\n').map((line) => line.trim()).find(Boolean) ?? '';
+    const when = clockText(plan.createdAt);
+    const clear = h('button', {
+      class: 'ts-mini is-danger', type: 'button', 'data-focus': scope === 'desk' ? 'qrf-clear-desk' : 'qrf-clear',
+      disabled: state.busy || held(story), onclick: () => clearPlan(scope), text: '清除细纲',
+    });
+    const body = [
+      h('div', { class: 'ts-qrf-text', tabindex: '0', 'aria-label': '本轮剧情细纲全文', text }),
+      codes.length ? h('p', { class: 'ts-qrf-codes' },
+        h('span', { class: 'ts-qrf-codes-label', text: '召回纪要' }),
+        codes.map((code) => h('span', { class: 'ts-seal', text: code }))) : null,
+      h('div', { class: 'ts-row' },
+        h('span', { class: 'ts-hint', text: when ? `写于 ${when}，下一轮续写时使用。` : '下一轮续写时使用。' }),
+        clear),
+    ];
+    if (scope === 'desk') return h('div', { class: 'ts-qrf-card is-flat' }, h('p', { class: 'ts-qrf-title', text: '待用细纲' }), body);
+    return h('details', {
+      class: 'ts-qrf-card', open: state.qrfOpen,
+      ontoggle: (event) => { state.qrfOpen = event.currentTarget.open; },
+    },
+    h('summary', { 'data-focus': 'qrf-card' },
+      h('span', { class: 'ts-qrf-title', text: '本轮细纲' }),
+      h('span', { class: 'ts-qrf-gist', text: gist }),
+      codes.length ? h('span', { class: 'ts-qrf-count', text: `召回 ${codes.length}` }) : null),
+    h('div', { class: 'ts-qrf-body' }, body));
+  }
+
+  // Above the writer row while a background job runs: what it is doing and the ways out.
+  function jobBar(story, job) {
+    const asking = isAsking(job);
+    const meta = jobInfo(job);
+    const auto = job.kind === 'qrf_plan' && state.autoSend?.storyId === story.id;
+    const thread = str(job.writerThread) || str(job.directorThread);
+    const sessionLabel = str(job.writerThread) ? '打开分析会话' : '打开导演会话';
+    let lead;
+    let note;
+    if (state.bgError) {
+      lead = state.bgError;
+      note = '后台任务可能还在进行。可以重新读取，或停止它。';
+    } else if (asking) {
+      lead = '酒馆导演会话正在等待你的确认';
+      note = `${meta.name}暂停中。在会话里处理之后，书房会自动接着读取。`;
+    } else if (job.stopping) {
+      lead = `正在停止${meta.name}…`;
+      note = '停止结果尚未确认。可以重试停止，或直接放弃。';
+    } else {
+      lead = meta.doing;
+      const label = str(job.label);
+      note = [label && label !== meta.name ? label : '', auto ? '细纲写好后会自动交给导演续写这一轮。' : ''].filter(Boolean).join('。');
+    }
+    return h('section', {
+      class: `ts-bg-bar${asking ? ' is-asking' : ''}${state.bgError ? ' is-error' : ''}${job.stopping ? ' is-stopping' : ''}`,
+      'data-hand': HANDS.some((x) => x.id === job.harness) ? job.harness : 'card',
+      'aria-label': '后台任务',
+    },
+    h('div', { class: 'ts-bg-text' },
+      h('p', { class: 'ts-bg-lead', text: lead }),
+      note ? h('p', { class: 'ts-bg-note', text: note }) : null),
+    h('div', { class: 'ts-bg-actions' },
+      state.bgError ? h('button', {
+        class: 'ts-mini', type: 'button', 'data-focus': 'bg-retry', disabled: state.busy, onclick: retryBackground, text: '重新读取',
+      }) : null,
+      openThread && thread ? h('button', {
+        class: `ts-mini${asking ? ' is-lead' : ''}`, type: 'button', 'data-focus': 'bg-open',
+        title: `在 CodexHost 打开这个会话（${thread.slice(0, 8)}）`, onclick: () => openThread(thread), text: sessionLabel,
+      }) : null,
+      h('button', {
+        class: 'ts-mini', type: 'button', 'data-focus': 'bg-stop', disabled: state.busy, onclick: () => endJob('stop'),
+        text: job.stopping ? '重试停止' : '停止',
+      }),
+      h('button', {
+        class: 'ts-mini is-danger', type: 'button', 'data-focus': 'bg-discard', disabled: state.busy,
+        title: '不再等待这个后台任务，直接丢弃它的结果', onclick: () => endJob('discard'), text: '放弃',
+      })));
   }
 
   // Native-subagent mode: one tier select takes the place of model and thinking. An Antigravity
@@ -3309,7 +4502,7 @@ export function mount(container, api, context) {
     const select = h('select', {
       class: `ts-choice ts-writer-model ts-writer-tier${tiered ? '' : ' is-fixed'}`,
       'aria-label': '子代理模型档位', 'data-focus': 'subagent-tier',
-      disabled: state.busy || state.writerSaving || !tiered,
+      disabled: state.busy || state.writerSaving || Boolean(jobOf(story)) || !tiered,
       title: tiered
         ? 'Antigravity 原生子代理使用的模型档位；「继承导演」与导演用同一个模型'
         : `${handName(director?.harness)} 的原生子代理沿用导演自己的模型`,
@@ -3327,7 +4520,7 @@ export function mount(container, api, context) {
     const models = modelsOf(hand);
     const thinking = pick.meta?.thinkingOptions ?? [];
     const model = h('select', {
-      class: 'ts-choice ts-writer-model', 'aria-label': '写手模型', 'data-focus': 'writer-model', disabled: state.busy || state.writerSaving,
+      class: 'ts-choice ts-writer-model', 'aria-label': '写手模型', 'data-focus': 'writer-model', disabled: state.busy || state.writerSaving || Boolean(jobOf(story)),
       title: pick.model ? `${handName(hand)} 写手模型：${modelLabel(hand, pick.model)}` : `${handName(hand)} 写手使用后端默认模型`,
       onchange: (event) => pickWriter(hand, { model: event.target.value }),
     },
@@ -3342,7 +4535,7 @@ export function mount(container, api, context) {
     let depth = null;
     if (thinking.length) {
       depth = h('select', {
-        class: 'ts-choice ts-writer-think', 'aria-label': '思考深度', 'data-focus': 'writer-thinking', disabled: state.busy || state.writerSaving,
+        class: 'ts-choice ts-writer-think', 'aria-label': '思考深度', 'data-focus': 'writer-thinking', disabled: state.busy || state.writerSaving || Boolean(jobOf(story)),
         onchange: (event) => pickWriter(hand, { thinking: event.target.value }),
       },
       h('option', { value: '', text: '思考：默认' }),
@@ -3358,7 +4551,7 @@ export function mount(container, api, context) {
     const current = writerRole(story);
     const known = roles.find((r) => r.slug === current);
     const role = h('select', {
-      class: 'ts-choice ts-writer-role', 'aria-label': '写手子体', 'data-focus': 'writer-role', disabled: state.busy || state.writerSaving,
+      class: 'ts-choice ts-writer-role', 'aria-label': '写手子体', 'data-focus': 'writer-role', disabled: state.busy || state.writerSaving || Boolean(jobOf(story)),
       title: known?.description ? `写手子体：${known.description}` : '写手子体：每轮派出的写手按这个角色写作',
       onchange: (event) => pickRole(event.target.value),
     },
@@ -3445,7 +4638,7 @@ export function mount(container, api, context) {
     if (!isStage3(story) || !last) return null;
     const same = last.harness === hand;
     return h('button', {
-      class: 'ts-btn', type: 'button', 'data-focus': 'redraft', disabled: state.busy || state.writerSaving, onclick: regenerate,
+      class: 'ts-btn', type: 'button', 'data-focus': 'redraft', disabled: sendHeld(story), onclick: regenerate,
       title: `让 ${handName(hand)} 重写第 ${last.index} 楼，新稿和原稿并列保留`,
       text: same ? '重抽最后一楼' : `换 ${handName(hand)} 重抽`,
     });
@@ -3572,6 +4765,7 @@ export function mount(container, api, context) {
     const story = state.story;
     dock.hidden = state.loading || state.view !== 'reader' || !story;
     sendBtn = null;
+    planBtn = null;
     if (dock.hidden) { dock.replaceChildren(); return; }
     const hand = currentHand();
     const directed = isDirectorMode(story);
@@ -3584,7 +4778,10 @@ export function mount(container, api, context) {
     else if (!directed && !story.bindings?.[hand]) panel = bindPanel(hand);
     else panel = writePanel(story, hand);
     dock.dataset.hand = setup ? state.defaultDirector.harness : hand;
-    dock.replaceChildren(h('div', { class: 'ts-measure' }, setup ? null : handPicker(story, hand, held(story)), panel));
+    const job = jobOf(story);
+    dock.replaceChildren(h('div', { class: 'ts-measure' },
+      job ? jobBar(story, job) : null,
+      setup ? null : handPicker(story, hand, turnHeld(story)), panel));
   }
 
   // While a draft waits, the next action stays typed but cannot be sent; the draft card carries its own notices.
@@ -3649,10 +4846,10 @@ export function mount(container, api, context) {
       h('button', { class: 'ts-link', type: 'button', 'data-focus': `goto-${tab}`, onclick: () => jumpTo(tab), text: action }));
   }
 
-  function toggleRow({ focus, checked, title, tags = [], meta, onchange }) {
+  function toggleRow({ focus, checked, title, tags = [], meta, onchange, disabled = false }) {
     return h('label', { class: 'ts-entry' },
       h('input', {
-        type: 'checkbox', class: 'ts-check', checked: Boolean(checked), disabled: state.busy, 'data-focus': focus,
+        type: 'checkbox', class: 'ts-check', checked: Boolean(checked), disabled: state.busy || disabled, 'data-focus': focus,
         onchange: (event) => onchange(event.target.checked),
       }),
       h('span', { class: 'ts-entry-main' },
@@ -3936,6 +5133,11 @@ export function mount(container, api, context) {
   }
 
   function memoryPart(story) {
+    return part('长期记忆', memoryFields(story));
+  }
+
+  // The per-floor summary switch: in 本故事, and again under 记忆分层 in 记忆库; one draft serves both.
+  function memoryFields(story) {
     const draft = syncMemory(story);
     const numberId = `ts-full-${uid}`;
     const status = h('span', { class: 'ts-size is-over' });
@@ -3953,7 +5155,7 @@ export function mount(container, api, context) {
       save.disabled = state.busy || bad || !memoryChanged(draft);
     };
     const summarized = list(story.floors).filter((f) => typeof f.memorySummary === 'string' && f.memorySummary.trim()).length;
-    const node = part('长期记忆',
+    const nodes = [
       toggleRow({
         focus: 'memory-enabled', checked: draft.enabled, title: '启用记忆摘要',
         meta: '较早的楼层改用剧情摘要写进上下文，只有最近几楼保留全文，长故事也不容易超出篇幅。',
@@ -3964,9 +5166,9 @@ export function mount(container, api, context) {
         number,
         status),
       summarized ? h('p', { class: 'ts-hint', text: `已有 ${summarized} 楼写好了摘要，可以在正文里展开查看。` }) : null,
-      h('div', { class: 'ts-row ts-row-end' }, save));
+      h('div', { class: 'ts-row ts-row-end' }, save)];
     sync();
-    return node;
+    return nodes;
   }
 
   function archivePart(story) {
@@ -4023,12 +5225,17 @@ export function mount(container, api, context) {
           })));
   }
 
-  function storyPanel(story) {
-    const locked = held(story);
-    const stage3 = isStage3(story);
+  // Why the drawer's settings are read-only right now: a turn, a draft or a background job.
+  function lockedText(story) {
     const pending = story.pending;
+    const job = jobOf(story);
+    if (!pending && !draftOf(story) && job) {
+      return isAsking(job)
+        ? `${jobInfo(job).name}正在等待你在酒馆导演会话里确认。它结束之后，才能调整设定。`
+        : `${jobInfo(job).name}正在后台进行。等它结束，才能调整设定；正文照常可读。`;
+    }
     const writer = viaDirector(pending) ? `${handName(pending?.harness)} 写手` : handName(pending?.harness);
-    const lockedText = !pending
+    return !pending
       ? '正文末尾有一份待处理的草稿。提交或放弃之后，才能调整设定。'
       : isAsking(pending)
         ? viaDirector(pending)
@@ -4041,11 +5248,18 @@ export function mount(container, api, context) {
             : isRedraft(pending)
               ? `${writer} 正在重抽第 ${lastIndex(story)} 楼。等重抽结束，才能调整设定。`
               : `${writer} 正在执笔。等这一轮写完，才能调整设定。`;
+  }
+
+  function lockNote(story, idle = '选项改动会立即保存，从下一楼起生效。') {
+    const locked = held(story);
+    return h('p', { class: locked ? 'ts-notice' : 'ts-hint', text: locked ? lockedText(story) : idle });
+  }
+
+  function storyPanel(story) {
+    const locked = held(story);
+    const stage3 = isStage3(story);
     return h('div', { class: 'ts-panel' },
-      h('p', {
-        class: locked ? 'ts-notice' : 'ts-hint',
-        text: locked ? lockedText : '选项改动会立即保存，从下一楼起生效。',
-      }),
+      lockNote(story),
       h('fieldset', { class: 'ts-fields', disabled: locked || state.busy },
         h('legend', { class: 'ts-sr', text: `《${story.name}》的设定` }),
         dispatchPart(story),
@@ -4054,6 +5268,757 @@ export function mount(container, api, context) {
         templatePart(story),
         cardPart(story),
         stage3 ? archivePart(story) : null));
+  }
+
+  // ----- 记忆库: memory tiers, the TableDB switch and knobs, its tables, snapshots and log
+
+  function memoryPanel(story) {
+    const locked = held(story) || state.busy;
+    const config = tdbConfigOf(story);
+    return h('div', { class: 'ts-panel' },
+      lockNote(story, '这里的设定只对本故事生效，从下一楼起用上。'),
+      h('fieldset', { class: 'ts-fields', disabled: locked },
+        h('legend', { class: 'ts-sr', text: `《${story.name}》的记忆库` }),
+        layersPart(story, config),
+        tableDbPart(story, config)),
+      config.enabled ? tablesPart(story, locked) : null,
+      config.enabled ? tdbHistoryPart(story, locked) : null);
+  }
+
+  function layersPart(story, config) {
+    const mode = longTermMode(story);
+    const picked = LONG_TERM_MODES.find((m) => m.id === mode);
+    const selectId = `ts-longterm-${uid}`;
+    const select = h('select', {
+      id: selectId, class: 'ts-choice', 'data-focus': 'memory-long-term',
+      onchange: (event) => pickLongTerm(event.target.value),
+    }, LONG_TERM_MODES.map((m) => h('option', { value: m.id, text: m.label })));
+    select.value = mode;
+    return part('记忆分层',
+      h('label', { class: 'ts-label', for: selectId, text: '长程记忆模式' }),
+      select,
+      h('p', { class: 'ts-hint', text: picked.hint }),
+      mode !== 'light_summary' && !config.enabled
+        ? h('p', { class: 'ts-tip', text: '表格数据库还没有启用。在下方打开之后，这个模式才会用上表格。' })
+        : null,
+      isStage3(story) ? [h('p', { class: 'ts-sub', text: '每楼摘要' }), memoryFields(story)] : null);
+  }
+
+  function tableDbPart(story, config) {
+    const toggle = toggleRow({
+      focus: 'tabledb-enabled', checked: config.enabled, title: '启用结构化表格数据库（TableDB）',
+      meta: '把人物、物品、地点和大事纪要整理成表格，按需写进上下文；整理由酒馆导演在后台完成。',
+      onchange: (on) => {
+        story.tableDbConfig = { ...objOf(story.tableDbConfig), enabled: on };
+        toggleTableDb(on);
+      },
+    });
+    if (!config.enabled) {
+      return part('表格数据库', toggle,
+        h('p', { class: 'ts-hint', text: '关闭时不读取、不写入、不注入，也不会派出任何填表任务。' }));
+    }
+    const ask = state.desk.ask?.id === story.id && (state.desk.ask.kind === 'tdb-import' || state.desk.ask.kind === 'tdb-reset')
+      ? state.desk.ask : null;
+    return part('表格数据库', toggle, tdbFacts(story, config), tdbKnobs(story), tdbActions(),
+      ask ? overwriteAsk(ask, config) : null);
+  }
+
+  function ordinalLabel(story, ordinal) {
+    const n = intOf(ordinal, 0);
+    if (n <= 0) return '开局';
+    if (str(story?.opening)) return n === 1 ? '开场白' : `第 ${n - 1} 楼`;
+    return `第 ${n} 楼`;
+  }
+
+  function tdbFacts(story, config) {
+    const slot = state.desk.tdb?.id === story.id ? state.desk.tdb : null;
+    // Every view carries a fresh summary; the loaded tables only stand in for a backend without one.
+    const summary = objOf(story.tableDbSummary);
+    const stats = isPlainObject(story.tableDbSummary) ? {
+      sheetCount: intOf(summary.sheetCount, 0), totalRows: intOf(summary.totalRows, 0), lockedRows: intOf(summary.lockedRows, 0),
+      snapshotCount: intOf(summary.snapshotCount, 0), boundaryOrdinal: intOf(summary.boundaryOrdinal, 0),
+    } : slot?.data?.stats ?? { sheetCount: 0, totalRows: 0, lockedRows: 0, snapshotCount: 0, boundaryOrdinal: 0 };
+    const name = slot?.data?.templateName || str(summary.templateName) || config.customTemplateName || '内置默认模板';
+    const due = dueOf(story).tableDbDue === true;
+    const reach = stats.boundaryOrdinal > 0
+      ? `已整理到${ordinalLabel(story, stats.boundaryOrdinal)}${due ? '，新写的楼层等待整理' : ''}。`
+      : due ? '有楼层等待整理。' : '还没有整理过楼层。';
+    return h('div', { class: 'ts-db-card' },
+      h('p', { class: 'ts-db-name', text: name }),
+      h('p', {
+        class: 'ts-db-stats',
+        text: `${stats.sheetCount} 张表 · ${stats.totalRows} 行 · 已锁 ${stats.lockedRows} 行 · ${stats.snapshotCount} 个快照`,
+      }),
+      h('p', { class: 'ts-hint', text: reach }));
+  }
+
+  function tdbKnobs(story) {
+    const draft = tdbDraft(story);
+    const status = h('span', { class: 'ts-size is-over' });
+    const save = h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'tabledb-save', onclick: saveTdbConfig, text: '保存表格设定' });
+    const sync = () => {
+      const bad = knobProblem(draft);
+      status.textContent = bad ? `「${bad.label}」填 ${bad.min} 到 ${bad.max}` : '';
+      save.disabled = state.busy || Boolean(bad) || !draftDirty(draft);
+    };
+    const grid = h('div', { class: 'ts-knobs' }, TDB_KNOBS.map((knob) => {
+      const id = `ts-knob-${uid}-${knob.key}`;
+      return h('div', { class: 'ts-knob', title: knob.title },
+        h('label', { class: 'ts-knob-name', for: id, text: knob.label }),
+        h('span', { class: 'ts-knob-field' },
+          h('input', {
+            id, class: 'ts-field ts-number', type: 'number', min: String(knob.min), max: String(knob.max), step: '1',
+            inputmode: 'numeric', value: draft.values[knob.key], 'data-focus': `tdb-knob-${knob.key}`,
+            oninput: (event) => { draft.values[knob.key] = event.target.value; sync(); },
+            onkeydown: (event) => { if (event.key === 'Enter') saveTdbConfig(); },
+          }),
+          h('span', { class: 'ts-knob-unit', text: knob.unit })));
+    }));
+    const nodes = [
+      grid,
+      toggleRow({
+        focus: 'tdb-index-lock', checked: draft.values.specialIndexLockEnabled, title: '纪要编码锁（AM0001）',
+        meta: '大事纪要按 AM0001、AM0002 依次编号；自动整理不会改号、跳号或重复编号。',
+        onchange: (on) => { draft.values.specialIndexLockEnabled = on; sync(); },
+      }),
+      h('div', { class: 'ts-row' }, status, save),
+    ];
+    sync();
+    return nodes;
+  }
+
+  function tdbActions() {
+    const fileId = `ts-tdb-file-${uid}`;
+    const ready = directorReady();
+    const wait = ready ? null : '酒馆导演就位之后才能整理表格';
+    return h('div', { class: 'ts-db-actions' },
+      h('div', { class: 'ts-archive' },
+        h('button', {
+          class: 'ts-ghost', type: 'button', 'data-focus': 'tabledb-fill', disabled: !ready,
+          title: wait ?? '只整理还没整理过的新楼层', onclick: () => fillTables('due'), text: '立即填表（增量）',
+        }),
+        h('button', {
+          class: 'ts-ghost', type: 'button', 'data-focus': 'tabledb-fill-full', disabled: !ready,
+          title: wait ?? '从第一楼起把整个故事重新整理一遍，耗时较长', onclick: () => fillTables('full'), text: '全量补齐',
+        })),
+      h('div', { class: 'ts-archive' },
+        h('span', { class: 'ts-pick' },
+          h('input', {
+            type: 'file', id: fileId, class: 'ts-file', accept: '.json,application/json', 'data-focus': 'tabledb-import',
+            onchange: (event) => {
+              const file = event.target.files?.[0];
+              event.target.value = '';
+              importTemplate(file);
+            },
+          }),
+          h('label', { class: 'ts-ghost', for: fileId, text: '导入模板 JSON' })),
+        h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'tabledb-export', onclick: exportTemplate, text: '导出模板' }),
+        h('button', {
+          class: 'ts-btn is-danger ts-db-reset', type: 'button', 'data-focus': 'tabledb-reset',
+          onclick: () => resetTables(false, false), text: '重置数据库',
+        })),
+      h('p', {
+        class: 'ts-hint',
+        text: '模板沿用 SillyTavern 数据库插件的 JSON 格式，768 KiB 以内。库里已有内容时，导入和重置都会先请你确认。',
+      }));
+  }
+
+  // The overwrite question: what is in the library now, in numbers, before anything is replaced.
+  function overwriteAsk(ask, config) {
+    const stats = objOf(ask.stats);
+    const importing = ask.kind === 'tdb-import';
+    const title = importing
+      ? `导入表格模板「${ask.templateName || '未命名'}」${ask.sheetCount ? `（${ask.sheetCount} 张表）` : ''}？`
+      : '重置表格数据库？';
+    return h('div', { class: 'ts-confirm-box', role: 'group', 'aria-label': importing ? '确认导入并覆盖' : '确认重置' },
+      h('p', { class: 'ts-confirm-title', text: title }),
+      h('p', {
+        text: `当前库中共有 ${intOf(stats.totalRows, 0)} 条记录、${intOf(stats.lockedRows, 0)} 条锁定行、${intOf(stats.snapshotCount, 0)} 个楼层快照，继续将覆盖清空。`,
+      }),
+      !importing && config.customTemplateName ? toggleRow({
+        focus: 'tdb-reset-default', checked: ask.useDefault, title: '同时改回内置默认模板',
+        meta: `不勾选时保留当前模板「${config.customTemplateName}」，只清空内容。`,
+        onchange: (on) => { ask.useDefault = on; },
+      }) : null,
+      h('div', { class: 'ts-row ts-row-end' },
+        h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'desk-ask-cancel', onclick: cancelDeskAsk, text: '取消' }),
+        h('button', {
+          class: 'ts-danger', type: 'button', 'data-focus': 'desk-ask-confirm', disabled: state.busy,
+          onclick: confirmDeskAsk, text: '确认覆盖',
+        })));
+  }
+
+  function detailMissing(slot, what, retry) {
+    if (slot.loading || !slot.error) return h('p', { class: 'ts-hint', text: `正在读取${what}…` });
+    return h('p', { class: 'ts-hint' }, `没能读取${what}：${slot.error}`,
+      h('button', { class: 'ts-link', type: 'button', 'data-focus': `${what}-retry`, onclick: () => { retry(); render(); }, text: '重试' }));
+  }
+
+  function pickSheet(sheetUid) {
+    const slot = state.desk.tdb;
+    if (!slot || slot.sheet === sheetUid) return;
+    slot.sheet = sheetUid;
+    slot.edit = null;
+    slot.add = null;
+    slot.filter = '';
+    if (state.desk.ask?.kind === 'tdb-row') state.desk.ask = null;
+    focusNext = `tdb-sheet-${sheetUid}`;
+    render();
+  }
+
+  function tablesPart(story, locked) {
+    const slot = tdbSlot(story);
+    const data = slot.data;
+    if (!data) return part('表格内容', detailMissing(slot, '表格', loadTdb));
+    if (!data.order.length) {
+      return part('表格内容', h('p', { class: 'ts-hint', text: '数据库里还没有表。导入一个模板，或重置为内置默认模板。' }));
+    }
+    const current = data.sheets.has(slot.sheet) ? slot.sheet : data.order[0];
+    slot.sheet = current;
+    return part('表格内容',
+      h('div', { class: 'ts-db-tabs', role: 'group', 'aria-label': '选择表格' }, data.order.map((sheetUid) => {
+        const sheet = data.sheets.get(sheetUid);
+        return h('button', {
+          class: 'ts-db-tab', type: 'button', 'aria-pressed': String(sheetUid === current), 'data-focus': `tdb-sheet-${sheetUid}`,
+          onclick: () => pickSheet(sheetUid), text: `${sheet.name} (${sheet.rows.length})`,
+        });
+      })),
+      sheetView(data, data.sheets.get(current), locked, tdbConfigOf(story).specialIndexLockEnabled));
+  }
+
+  function sheetView(data, sheet, locked, indexLock) {
+    const slot = state.desk.tdb;
+    const headers = sheet.head.slice(1);
+    // Under the code lock the chronicle's AM column is the backend's to number.
+    const codeCol = indexLock ? codeColumn(sheet) : -1;
+    const lockedIds = data.locked.get(sheet.uid) ?? new Set();
+    const edit = slot.edit?.sheet === sheet.uid && slot.edit.row <= sheet.rows.length && slot.edit.col <= headers.length ? slot.edit : null;
+    const ask = state.desk.ask?.kind === 'tdb-row' && state.desk.ask.sheet === sheet.uid ? state.desk.ask : null;
+    const shown = sheet.rows.slice(0, TABLE_ROWS);
+    const lockedCount = sheet.rows.filter((row) => lockedIds.has(String(row[0] ?? ''))).length;
+    const rows = shown.map((row, i) => {
+      const rowIndex = i + 1;
+      const rawId = String(row[0] ?? '').trim();
+      const rowId = rawId || `第 ${rowIndex} 行`;
+      const isLocked = Boolean(rawId) && lockedIds.has(rawId);
+      const tr = h('tr', { class: `${isLocked ? 'is-locked' : ''}${ask?.row === rowIndex ? ' is-asking' : ''}`.trim() || null },
+        h('th', { scope: 'row', class: 'ts-db-key' },
+          h('span', { class: 'ts-db-id', text: rowId }),
+          h('span', { class: 'ts-db-ops' },
+            h('button', {
+              class: `ts-mini ts-db-lock${isLocked ? ' is-on' : ''}`, type: 'button', 'aria-pressed': String(isLocked),
+              'data-focus': `tdb-lock-${sheet.uid}-${rowId}`, disabled: locked || !rawId,
+              title: isLocked ? '已锁定：自动整理不会改动或删除这一行。点一下解锁' : '锁定后，自动整理不会改动或删除这一行',
+              onclick: () => toggleRowLock(sheet.uid, rawId, !isLocked), text: isLocked ? '已锁' : '锁定',
+            }),
+            h('button', {
+              class: 'ts-mini is-danger', type: 'button', 'data-focus': `tdb-del-${sheet.uid}-${rowIndex}`, disabled: locked || isLocked,
+              title: isLocked ? '已锁定的行不能删除，先解锁' : '删除这一行',
+              onclick: () => askDesk({ kind: 'tdb-row', sheet: sheet.uid, row: rowIndex, rowId, back: `tdb-del-${sheet.uid}-${rowIndex}` }),
+              text: '删除',
+            }))),
+        headers.map((name, k) => {
+          const col = k + 1;
+          const value = row[col] ?? '';
+          if (edit && edit.row === rowIndex && edit.col === col && col !== codeCol) {
+            return h('td', { class: 'ts-db-cell is-editing' }, cellEditor(edit, name || `第 ${col} 列`));
+          }
+          if (col === codeCol) {
+            return h('td', { class: 'ts-db-cell is-code', title: '纪要编码已锁定，由书房按顺序编号' },
+              value ? h('span', { class: 'ts-seal', text: value }) : h('span', { class: 'ts-cell-text', text: '' }));
+          }
+          // The text sits in a span: a line clamp on the button itself is not honoured everywhere.
+          return h('td', { class: 'ts-db-cell' }, h('button', {
+            class: 'ts-cell', type: 'button', 'data-focus': `tdb-cell-${sheet.uid}-${rowIndex}-${col}`, disabled: locked,
+            title: locked ? null : '点按编辑', 'aria-label': value ? null : `「${name || `第 ${col} 列`}」为空，点按填写`,
+            onclick: () => openCell(sheet.uid, rowIndex, col, value),
+          }, h('span', { class: 'ts-cell-text', text: value })));
+        }));
+      return [tr, row.join(' ').toLowerCase()];
+    });
+    const table = h('table', { class: 'ts-db-table' },
+      h('caption', { class: 'ts-sr', text: `${sheet.name}，${sheet.rows.length} 行` }),
+      h('thead', {}, h('tr', {},
+        h('th', { scope: 'col', class: 'ts-db-key', text: '编码' }),
+        headers.map((name, k) => h('th', { scope: 'col', text: name || `第 ${k + 1} 列` })))),
+      h('tbody', {}, rows.length ? rows.map(([tr]) => tr)
+        : h('tr', {}, h('td', { class: 'ts-db-empty', colspan: String(headers.length + 1), text: '这张表还没有内容。' }))));
+    const kids = [
+      h('div', { class: 'ts-db-bar' },
+        h('span', { class: 'ts-hint', text: `${sheet.rows.length} 行${lockedCount ? `，已锁 ${lockedCount} 行` : ''}` }),
+        h('button', {
+          class: 'ts-mini', type: 'button', 'data-focus': 'tdb-fill-sheet', disabled: locked || !directorReady(),
+          title: '只为这一张表整理新楼层', onclick: () => fillTables('due', sheet.uid), text: '只整理这张表',
+        })),
+    ];
+    if (sheet.rows.length > ROW_FILTER_AT) {
+      // Filtering hides rows in place, so typing never rebuilds the drawer.
+      const count = h('span', { class: 'ts-hint' });
+      const apply = (query) => {
+        let hits = 0;
+        for (const [tr, text] of rows) {
+          const hit = !query || text.includes(query);
+          tr.hidden = !hit;
+          if (hit) hits += 1;
+        }
+        count.textContent = query ? `${hits} / ${rows.length} 行` : `共 ${rows.length} 行`;
+      };
+      kids.push(h('div', { class: 'ts-filter' },
+        h('input', {
+          class: 'ts-field', type: 'search', value: slot.filter, placeholder: '按编码或内容筛选', 'aria-label': '筛选表格行',
+          'data-focus': `tdb-filter-${sheet.uid}`,
+          oninput: (event) => { slot.filter = event.target.value; apply(event.target.value.trim().toLowerCase()); },
+        }),
+        count));
+      apply(slot.filter.trim().toLowerCase());
+    }
+    kids.push(h('div', {
+      class: 'ts-table-wrap', tabindex: '0', role: 'region', 'aria-label': `${sheet.name}，表格可左右滚动`,
+    }, table));
+    if (sheet.rows.length > shown.length) {
+      kids.push(h('p', { class: 'ts-hint', text: `另有 ${sheet.rows.length - shown.length} 行没有列出，可以用筛选找到它们之前的内容。` }));
+    }
+    if (ask) {
+      kids.push(h('div', { class: 'ts-confirm', role: 'group', 'aria-label': `确认删除 ${ask.rowId}` },
+        h('p', { text: `删除「${sheet.name}」里的 ${ask.rowId}？之后只能通过回滚楼层快照找回。` }),
+        h('div', { class: 'ts-row ts-row-end' },
+          h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'desk-ask-cancel', onclick: cancelDeskAsk, text: '保留' }),
+          h('button', {
+            class: 'ts-danger', type: 'button', 'data-focus': 'desk-ask-confirm', disabled: locked,
+            onclick: confirmDeskAsk, text: '删除这一行',
+          }))));
+    }
+    kids.push(slot.add?.sheet === sheet.uid ? addRowForm(sheet, headers, locked, codeCol) : h('button', {
+      class: 'ts-ghost ts-db-add', type: 'button', 'data-focus': 'tdb-add', disabled: locked || !headers.length,
+      onclick: () => openAddRow(sheet.uid, headers.length, codeCol === 1 && headers.length > 1 ? 1 : 0), text: '+ 新增一行',
+    }));
+    return kids;
+  }
+
+  function cellEditor(edit, name) {
+    const lines = edit.text.split('\n').length + Math.ceil(edit.text.length / 24);
+    return h('div', { class: 'ts-cell-edit', role: 'group', 'aria-label': `编辑「${name}」` },
+      h('textarea', {
+        class: 'ts-field ts-cell-input', rows: String(Math.min(10, Math.max(2, lines))), value: edit.text,
+        'aria-label': `「${name}」的内容`, 'data-focus': 'tdb-cell-text',
+        oninput: (event) => { edit.text = event.target.value; },
+        onkeydown: (event) => {
+          if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
+            saveCell();
+          }
+        },
+      }),
+      h('div', { class: 'ts-row ts-row-end' },
+        h('button', { class: 'ts-mini', type: 'button', 'data-focus': 'tdb-cell-cancel', onclick: cancelCell, text: '取消' }),
+        h('button', {
+          class: 'ts-mini is-lead', type: 'button', 'data-focus': 'tdb-cell-save', disabled: state.busy, onclick: saveCell, text: '保存',
+        })));
+  }
+
+  function addRowForm(sheet, headers, locked, codeCol) {
+    const add = state.desk.tdb.add;
+    if (add.cells.length !== headers.length) add.cells = headers.map((_, k) => add.cells[k] ?? '');
+    return h('div', { class: 'ts-form ts-db-form', role: 'group', 'aria-label': `为「${sheet.name}」新增一行` },
+      headers.map((name, k) => {
+        const id = `ts-add-${uid}-${k}`;
+        const numbered = k + 1 === codeCol;
+        return [
+          h('label', { class: 'ts-label', for: id, text: name || `第 ${k + 1} 列` }),
+          h('textarea', {
+            id, class: 'ts-field ts-db-input', rows: '1', value: numbered ? '' : add.cells[k], 'data-focus': `tdb-add-${k}`,
+            disabled: numbered, placeholder: numbered ? '自动编号' : null,
+            oninput: (event) => { add.cells[k] = event.target.value; },
+            onkeydown: (event) => {
+              if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+                event.preventDefault();
+                saveAddRow();
+              }
+            },
+          }),
+        ];
+      }),
+      h('p', { class: 'ts-hint', text: '编码由书房自动分配。' }),
+      h('div', { class: 'ts-row ts-row-end' },
+        h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'tdb-add-cancel', onclick: cancelAddRow, text: '取消' }),
+        h('button', {
+          class: 'ts-ghost', type: 'button', 'data-focus': 'tdb-add-save', disabled: locked, onclick: saveAddRow, text: '添加这一行',
+        })));
+  }
+
+  const stampOf = (at) => {
+    const n = typeof at === 'number' ? at : Date.parse(String(at ?? ''));
+    return Number.isFinite(n) ? n : 0;
+  };
+
+  // Newest first; the open/closed state survives rebuilds.
+  function logList(items, slot, describe) {
+    if (!items.length) return h('p', { class: 'ts-hint', text: '还没有执行记录。' });
+    const recent = [...items].sort((a, b) => stampOf(b.at) - stampOf(a.at)).slice(0, LOG_ROWS);
+    return h('details', {
+      class: 'ts-log', open: slot.logOpen,
+      ontoggle: (event) => { slot.logOpen = event.currentTarget.open; },
+    },
+    h('summary', { text: `最近执行日志（${recent.length} 条）` }),
+    h('ol', { class: 'ts-log-list' }, recent.map(describe)));
+  }
+
+  function logItem({ ok, time, label, facts, why }) {
+    return h('li', { class: `ts-log-item${ok ? '' : ' is-fail'}` },
+      h('span', { class: 'ts-log-time', text: time || '时间不详' }),
+      h('span', { class: 'ts-log-main' },
+        h('span', { class: 'ts-log-label', text: label }),
+        h('span', { class: 'ts-log-meta', text: facts.filter(Boolean).join('，') }),
+        why ? h('span', { class: 'ts-log-why', text: why }) : null));
+  }
+
+  function tdbHistoryPart(story, locked) {
+    const slot = tdbSlot(story);
+    const data = slot.data;
+    if (!data) return null;
+    const snaps = data.snapshots;
+    const kids = [];
+    if (snaps.length) {
+      const selected = snaps.some((s) => s.ordinal === slot.snapshot) ? slot.snapshot : snaps[0].ordinal;
+      slot.snapshot = selected;
+      const selectId = `ts-tdb-snap-${uid}`;
+      const select = h('select', {
+        id: selectId, class: 'ts-choice', 'data-focus': 'tdb-snapshot',
+        onchange: (event) => { slot.snapshot = Number(event.target.value); },
+      }, snaps.map((s) => h('option', { value: String(s.ordinal), text: `${ordinalLabel(story, s.ordinal)} · ${s.totalRows} 行` })));
+      select.value = String(selected);
+      const ask = state.desk.ask?.kind === 'tdb-rollback' && state.desk.ask.id === story.id ? state.desk.ask : null;
+      kids.push(
+        h('label', { class: 'ts-label', for: selectId, text: '楼层快照' }),
+        h('div', { class: 'ts-inline' }, select, h('button', {
+          class: 'ts-ghost', type: 'button', 'data-focus': 'tdb-rollback', disabled: locked,
+          onclick: () => askDesk({ kind: 'tdb-rollback', ordinal: slot.snapshot, back: 'tdb-rollback' }), text: '回滚到此快照',
+        })),
+        ask ? h('div', { class: 'ts-confirm', role: 'group', 'aria-label': '确认回滚表格数据库' },
+          h('p', { text: `把表格数据库回滚到${ordinalLabel(story, ask.ordinal)}的快照？在那之后整理出的行和手动改动都会被覆盖。` }),
+          h('div', { class: 'ts-row ts-row-end' },
+            h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'desk-ask-cancel', onclick: cancelDeskAsk, text: '保留' }),
+            h('button', {
+              class: 'ts-danger', type: 'button', 'data-focus': 'desk-ask-confirm', disabled: locked,
+              onclick: confirmDeskAsk, text: `回滚到${ordinalLabel(story, ask.ordinal)}`,
+            }))) : null);
+    } else {
+      kids.push(h('p', { class: 'ts-hint', text: '还没有楼层快照。每整理一次表格，书房都会按楼层留一份快照。' }));
+    }
+    kids.push(logList(data.logs, slot, (log) => logItem({
+      ok: log.ok !== false,
+      time: clockText(log.at),
+      label: str(log.label) || (log.kind === 'plot_plan' ? '剧情规划' : '整理表格'),
+      facts: [
+        log.ok === false ? '失败' : '完成',
+        log.ok !== false && Number.isFinite(Number(log.appliedOps)) ? `${Number(log.appliedOps)} 项变更` : '',
+        str(log.floorsRead) ? `读取 ${str(log.floorsRead)}` : '',
+        EXECUTORS.get(log.executor) ?? '',
+      ],
+      why: log.ok === false ? str(log.reason) : '',
+    })));
+    return part('快照与日志', kids);
+  }
+
+  // ----- 规划与分析: QRF before a turn, RUBY after it
+
+  function intelPanel(story) {
+    const locked = held(story) || state.busy;
+    const hasQrf = isPlainObject(story.plotPlannerConfig);
+    const hasRuby = isPlainObject(story.analyzerSettings) || isPlainObject(story.analyzerSummary);
+    return h('div', { class: 'ts-panel' },
+      lockNote(story, '这里的设定只对本故事生效，从下一轮起用上。'),
+      h('fieldset', { class: 'ts-fields', disabled: locked },
+        h('legend', { class: 'ts-sr', text: `《${story.name}》的规划与分析` }),
+        hasQrf ? qrfPart(story) : null,
+        hasRuby ? rubyPart(story) : null),
+      hasRuby && rubySettingsOf(story).enabled ? rubyArchivePart(story, locked) : null,
+      hasQrf || hasRuby ? null : h('p', { class: 'ts-hint', text: '当前后端还没有提供剧情规划与周期分析。' }));
+  }
+
+  function qrfPart(story) {
+    const config = qrfConfigOf(story);
+    const directed = isDirectorMode(story);
+    const plan = planOf(story);
+    const kids = [toggleRow({
+      focus: 'qrf-enabled', checked: config.enabled, disabled: !directed && !config.enabled,
+      title: '启用生成前剧情规划（QRF）', tags: directed ? [] : ['需开启导演调度模式'],
+      meta: '每轮续写之前，导演先按近期剧情和你的行动写一份细纲，再让写手照着写。',
+      onchange: (on) => {
+        story.plotPlannerConfig = { ...objOf(story.plotPlannerConfig), enabled: on };
+        toggleQrf(on);
+      },
+    })];
+    if (!directed) kids.push(goLink('需开启导演调度模式：剧情细纲由酒馆导演来写。', 'story', '去「本故事」切换'));
+    if (config.enabled) kids.push(qrfForm(story));
+    else kids.push(h('p', { class: 'ts-hint', text: '关闭时不规划、不召回，也不会多派任何任务。' }));
+    if (plan) kids.push(planSlip(story, plan, 'desk'));
+    return part('生成前剧情规划（QRF）', kids);
+  }
+
+  function qrfForm(story) {
+    const draft = qrfDraft(story);
+    const turnsId = `ts-qrf-turns-${uid}`;
+    const promptId = `ts-qrf-prompt-${uid}`;
+    const status = h('span', { class: 'ts-size is-over' });
+    const save = h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'qrf-save', onclick: saveQrfConfig, text: '保存规划设定' });
+    const sync = () => {
+      const bad = !inRange(draft.values.contextTurns, QRF_TURNS_MIN, QRF_TURNS_MAX);
+      status.textContent = bad ? `填 ${QRF_TURNS_MIN} 到 ${QRF_TURNS_MAX} 之间的整数` : '';
+      save.disabled = state.busy || bad || !draftDirty(draft);
+    };
+    const tdbOn = tdbConfigOf(story).enabled;
+    const nodes = [
+      h('div', { class: 'ts-memory-row' },
+        h('label', { class: 'ts-label', for: turnsId, text: '读取近期轮数' }),
+        h('input', {
+          id: turnsId, class: 'ts-field ts-number', type: 'number', min: String(QRF_TURNS_MIN), max: String(QRF_TURNS_MAX),
+          step: '1', inputmode: 'numeric', value: draft.values.contextTurns, 'data-focus': 'qrf-turns',
+          oninput: (event) => { draft.values.contextTurns = event.target.value; sync(); },
+          onkeydown: (event) => { if (event.key === 'Enter') saveQrfConfig(); },
+        }),
+        status),
+      h('div', { class: 'ts-entries' },
+        toggleRow({
+          focus: 'qrf-tabledb', checked: draft.values.includeTableDbContext, title: '引入表格数据库视图',
+          tags: tdbOn ? [] : ['表格数据库未启用'],
+          meta: '规划时参考人物、物品和大事纪要等表格的摘要。',
+          onchange: (on) => { draft.values.includeTableDbContext = on; sync(); },
+        }),
+        toggleRow({
+          focus: 'qrf-recall', checked: draft.values.enableChronicleRecall, title: '自动召回纪要编码',
+          meta: '细纲里提到的 AM 编码，会在这一轮临时点亮对应的大事纪要。',
+          onchange: (on) => { draft.values.enableChronicleRecall = on; sync(); },
+        })),
+      h('label', { class: 'ts-label', for: promptId, text: '自定义规划提示词' }),
+      h('textarea', {
+        id: promptId, class: 'ts-field ts-note-box', rows: '4', value: draft.values.customPrompt, 'data-focus': 'qrf-prompt',
+        placeholder: '留空使用内置洁净默认提示词。',
+        oninput: (event) => { draft.values.customPrompt = event.target.value; sync(); },
+      }),
+      h('div', { class: 'ts-row ts-row-end' }, save),
+    ];
+    sync();
+    return nodes;
+  }
+
+  function rubyPart(story) {
+    const settings = rubySettingsOf(story);
+    const title = '周期档案分析器（RUBY）';
+    const toggle = toggleRow({
+      focus: 'ruby-enabled', checked: settings.enabled, title: '启用周期档案分析器（RUBY）',
+      meta: '按配置里的周期，定期把剧情整理成动态档案条目，写进本故事的世界书。',
+      onchange: (on) => {
+        story.analyzerSettings = { ...objOf(story.analyzerSettings), enabled: on };
+        setRuby({ enabled: on }, on ? '周期档案分析器已启用。' : '周期档案分析器已关闭：不再分析，也不注入档案条目。', 'ruby-enabled');
+      },
+    });
+    if (!settings.enabled) {
+      return part(title, toggle, h('p', { class: 'ts-hint', text: '关闭时不分析、不注入，也不会派出任何任务。' }));
+    }
+    const summary = objOf(story.analyzerSummary);
+    const slot = intelSlot(story);
+    const data = slot.data;
+    const source = [summary.source, data?.source].find((s) => RUBY_SOURCES.has(s)) ?? (data?.configured ? 'card' : 'none');
+    const presets = data?.presets.length ? data.presets
+      : list(summary.presets).filter(isPlainObject).map((p) => ({ id: str(p.id), name: str(p.name) || str(p.id), description: '' })).filter((p) => p.id);
+    const activeId = [settings.activePresetId, str(summary.activePresetId), data?.activePresetId]
+      .find((id) => id && presets.some((p) => p.id === id)) ?? presets[0]?.id ?? '';
+    const active = presets.find((p) => p.id === activeId) ?? null;
+    const due = dueOf(story);
+    const dueNames = list(due.rubyDueNames).map(String).filter(Boolean);
+    const fileId = `ts-ruby-file-${uid}`;
+    const facts = [
+      ['配置来源', RUBY_SOURCES.get(source)],
+      ['当前方案', active?.name || str(summary.activePresetName) || '未选择'],
+      ['档案条目', `${data ? data.entries.length : intOf(summary.archiveEntryCount, 0)} 条`],
+      ['已分析到', (data?.lastProcessedOrdinal || intOf(summary.lastProcessedOrdinal, 0)) ? ordinalLabel(story, data?.lastProcessedOrdinal || intOf(summary.lastProcessedOrdinal, 0)) : '尚未分析'],
+      ['到期任务', dueNames.length ? dueNames.join('、') : intOf(due.rubyDueCount, 0) ? `${intOf(due.rubyDueCount, 0)} 个` : '暂无'],
+    ];
+    const sourceHint = source === 'imported' ? '正在使用手动导入的配置；清除之后，恢复角色卡内置的配置（如果有）。'
+      : source === 'card' ? '正在使用角色卡内置的分析配置；导入的配置会优先使用。'
+        : '这张角色卡没有内置分析配置。导入一份 RUBY 配置 JSON（512 KiB 以内）之后才能分析。';
+    let presetField = null;
+    if (presets.length > 1) {
+      const selectId = `ts-ruby-preset-${uid}`;
+      const select = h('select', {
+        id: selectId, class: 'ts-choice', 'data-focus': 'ruby-preset',
+        onchange: (event) => {
+          const picked = presets.find((p) => p.id === event.target.value);
+          if (picked) setRuby({ activePresetId: picked.id }, `已改用分析方案「${picked.name}」。`, 'ruby-preset');
+        },
+      }, presets.map((p) => h('option', { value: p.id, text: p.name })));
+      select.value = activeId;
+      presetField = [h('label', { class: 'ts-label', for: selectId, text: '分析方案' }), select];
+    }
+    return part(title,
+      toggle,
+      toggleRow({
+        focus: 'ruby-auto', checked: settings.autoTrigger, title: '每轮后自动触发到期任务',
+        meta: '一楼写好之后，如果有到期的任务，会在后台自动整理，不打断阅读。',
+        onchange: (on) => {
+          story.analyzerSettings = { ...objOf(story.analyzerSettings), autoTrigger: on };
+          setRuby({ autoTrigger: on }, on ? '到期任务会在每楼写好后自动运行。' : '到期任务改为手动运行。', 'ruby-auto');
+        },
+      }),
+      h('dl', { class: 'ts-facts' }, facts.map(([key, value]) => [h('dt', { text: key }), h('dd', { text: value })])),
+      h('p', { class: 'ts-hint', text: sourceHint }),
+      h('div', { class: 'ts-archive' },
+        h('span', { class: 'ts-pick' },
+          h('input', {
+            type: 'file', id: fileId, class: 'ts-file', accept: '.json,application/json', 'data-focus': 'ruby-import',
+            onchange: (event) => {
+              const file = event.target.files?.[0];
+              event.target.value = '';
+              importRuby(file);
+            },
+          }),
+          h('label', { class: 'ts-ghost', for: fileId, text: '导入 RUBY 配置 JSON' })),
+        source === 'imported' ? h('button', {
+          class: 'ts-btn is-danger', type: 'button', 'data-focus': 'ruby-clear',
+          onclick: () => deskWrite('analyzer.clearConfig', {}, { message: '已清除导入的 RUBY 配置。', focus: 'ruby-import' }),
+          text: '清除导入配置',
+        }) : null),
+      presetField,
+      active?.description ? h('p', { class: 'ts-hint', text: active.description }) : null,
+      data ? taskList(data, activeId, dueNames) : detailMissing(slot, '分析配置', loadIntel));
+  }
+
+  function taskList(data, activeId, dueNames) {
+    const preset = data.presets.find((p) => p.id === activeId) ?? data.presets[0];
+    if (!preset) return h('p', { class: 'ts-hint', text: '当前配置里还没有可以运行的任务。' });
+    const cycle = rubyCycle(preset);
+    const ready = directorReady();
+    const wait = ready ? null : '酒馆导演就位之后才能运行';
+    const tasks = [preset.startup, ...preset.tasks].filter(Boolean);
+    return [
+      h('div', { class: 'ts-row ts-task-head' },
+        h('span', { class: 'ts-label', text: cycle ? `任务清单：每 ${cycle} 楼一个周期` : '任务清单' }),
+        h('button', {
+          class: 'ts-ghost', type: 'button', 'data-focus': 'ruby-run-due', disabled: !ready, title: wait,
+          onclick: () => runRuby(null), text: '运行到期任务',
+        })),
+      h('ul', { class: 'ts-task-list' }, tasks.map((task) => {
+        const when = task.startup ? `开局任务，第 ${(task.positions.length ? task.positions : [1]).join('、')} 楼运行`
+          : task.manualOnly ? '只在手动时运行'
+            : task.positions.length ? `每个周期的第 ${task.positions.join('、')} 楼运行` : '没有设定触发楼层';
+        const isDue = task.enabled && dueNames.includes(task.name);
+        return h('li', { class: `ts-task${task.enabled ? '' : ' is-off'}` },
+          h('span', { class: 'ts-task-main' },
+            h('span', { class: 'ts-entry-head' },
+              h('span', { class: 'ts-entry-name', text: task.name }),
+              isDue ? h('span', { class: 'ts-tag is-ink', text: '到期' }) : null,
+              task.enabled ? null : h('span', { class: 'ts-tag', text: '已停用' })),
+            h('span', { class: 'ts-entry-meta', text: when })),
+          h('button', {
+            class: 'ts-mini', type: 'button', 'data-focus': `ruby-run-${task.id}`, disabled: !ready, title: wait ?? '不论是否到期，现在就运行这一项',
+            onclick: () => runRuby(task.id), text: '立即运行',
+          }));
+      })),
+    ];
+  }
+
+  function toggleRubyOpen(key) {
+    const slot = state.desk.intel;
+    if (!slot) return;
+    if (slot.open.has(key)) slot.open.delete(key);
+    else slot.open.add(key);
+    focusNext = `ruby-open-${key}`;
+    render();
+  }
+
+  function rubyArchivePart(story, locked) {
+    const slot = intelSlot(story);
+    const data = slot.data;
+    if (!data) return null;
+    const ask = state.desk.ask?.id === story.id ? state.desk.ask : null;
+    const entries = data.entries.map((entry, index) => {
+      const key = String(entry.uid);
+      const open = slot.open.has(key);
+      const keys = list(entry.keys).map(String).filter(Boolean);
+      const name = str(entry.comment) || keys[0] || `条目 ${key}`;
+      const bodyId = `ts-ruby-${uid}-${index}`;
+      return h('li', { class: `ts-shelf-item${open ? ' is-open' : ''}` },
+        h('div', { class: 'ts-shelf-row ts-ruby-row' },
+          toggleRow({
+            focus: `ruby-entry-${key}`, checked: entry.enabled !== false, disabled: locked, title: name,
+            tags: [entry.constant ? '蓝灯' : '绿灯', lorePosition(entry.position, entry.depth)],
+            meta: entry.constant ? '常驻上下文，不需要关键词。' : keys.length ? `关键词：${keys.join('、')}` : '没有关键词。',
+            onchange: (on) => toggleRubyEntry(entry, on),
+          }),
+          h('button', {
+            class: 'ts-btn', type: 'button', 'aria-expanded': String(open), 'aria-controls': open ? bodyId : null,
+            'data-focus': `ruby-open-${key}`, onclick: () => toggleRubyOpen(key), text: open ? '收起' : '全文',
+          }),
+          h('button', {
+            class: 'ts-btn', type: 'button', 'data-focus': `ruby-del-${key}`, disabled: locked,
+            onclick: () => askDesk({ kind: 'ruby-entry', uid: entry.uid, name, back: `ruby-del-${key}` }), text: '删除',
+          })),
+        ask?.kind === 'ruby-entry' && String(ask.uid) === key ? h('div', { class: 'ts-confirm', role: 'group', 'aria-label': `确认删除档案条目「${name}」` },
+          h('p', { text: `删除档案条目「${name}」？之后只能通过回滚周期快照找回。` }),
+          h('div', { class: 'ts-row ts-row-end' },
+            h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'desk-ask-cancel', onclick: cancelDeskAsk, text: '保留' }),
+            h('button', {
+              class: 'ts-danger', type: 'button', 'data-focus': 'desk-ask-confirm', disabled: locked, onclick: confirmDeskAsk, text: '删除条目',
+            }))) : null,
+        open ? h('div', {
+          class: 'ts-ruby-text', id: bodyId, tabindex: '0', 'aria-label': `「${name}」全文`,
+          text: String(entry.content ?? '').trim() || '这个条目没有内容。',
+        }) : null);
+    });
+    const snaps = data.snapshots;
+    const history = [];
+    if (snaps.length) {
+      const ids = snaps.map((s) => String(s.id));
+      const selected = ids.includes(String(slot.snapshot)) ? String(slot.snapshot) : ids[0];
+      slot.snapshot = selected;
+      const selectId = `ts-ruby-snap-${uid}`;
+      const select = h('select', {
+        id: selectId, class: 'ts-choice', 'data-focus': 'ruby-snapshot',
+        onchange: (event) => { slot.snapshot = event.target.value; },
+      }, snaps.map((s) => {
+        const when = clockText(s.createdAt);
+        const floor = intOf(s.floorOrdinal, 0);
+        return h('option', {
+          value: String(s.id),
+          text: `${ordinalLabel(story, floor)} · ${str(s.taskName) || '分析'}${when ? `（${when}）` : ''}`,
+        });
+      }));
+      select.value = selected;
+      history.push(
+        h('label', { class: 'ts-label', for: selectId, text: '周期快照' }),
+        h('div', { class: 'ts-inline' }, select, h('button', {
+          class: 'ts-ghost', type: 'button', 'data-focus': 'ruby-rollback', disabled: locked,
+          onclick: () => askDesk({ kind: 'ruby-rollback', snapshotId: snaps[ids.indexOf(slot.snapshot)]?.id ?? slot.snapshot, back: 'ruby-rollback' }),
+          text: '回滚到此快照',
+        })),
+        ask?.kind === 'ruby-rollback' ? h('div', { class: 'ts-confirm', role: 'group', 'aria-label': '确认回滚周期档案' },
+          h('p', { text: '把周期档案回滚到所选快照？在那之后生成或改动的档案条目都会被覆盖。' }),
+          h('div', { class: 'ts-row ts-row-end' },
+            h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'desk-ask-cancel', onclick: cancelDeskAsk, text: '保留' }),
+            h('button', {
+              class: 'ts-danger', type: 'button', 'data-focus': 'desk-ask-confirm', disabled: locked, onclick: confirmDeskAsk, text: '回滚档案',
+            }))) : null);
+    } else {
+      history.push(h('p', { class: 'ts-hint', text: '还没有周期快照。每运行一次任务，书房都会先留一份快照。' }));
+    }
+    history.push(logList(data.logs, slot, (log) => logItem({
+      ok: log.ok !== false,
+      time: clockText(log.at),
+      label: str(log.taskName) || str(log.displayName) || '分析任务',
+      facts: [
+        log.ok === false ? '失败' : '完成',
+        str(log.floorsRead) ? `读取 ${str(log.floorsRead)}` : (intOf(log.floorOrdinal, 0) ? ordinalLabel(story, intOf(log.floorOrdinal, 0)) : ''),
+        EXECUTORS.get(log.executor) ?? '',
+      ],
+      why: log.ok === false ? (str(log.error) || str(log.reason)) : (str(log.summary) || str(log.sanitizedSummary) || (str(log.outputKey) ? `写入「${str(log.outputKey)}」` : '')),
+    })));
+    return [
+      part('动态档案条目',
+        entries.length ? h('ul', { class: 'ts-shelf', 'aria-label': '动态档案条目' }, entries)
+          : h('p', { class: 'ts-hint', text: '还没有生成档案条目。任务运行之后，条目会出现在这里。' })),
+      part('快照与日志', history),
+    ];
   }
 
   function importBar(kind, label, hint) {
@@ -4323,15 +6288,21 @@ export function mount(container, api, context) {
     deskTabs.replaceChildren(...tabs.map((tab) => h('button', {
       class: 'ts-tab', type: 'button', role: 'tab', id: `ts-tab-${uid}-${tab.id}`,
       'aria-selected': String(tab.id === desk.tab), 'aria-controls': deskBody.id,
-      tabindex: tab.id === desk.tab ? '0' : '-1', 'data-focus': `tab-${tab.id}`,
+      tabindex: tab.id === desk.tab ? '0' : '-1', 'data-focus': tabFocus(tab.id),
       onclick: () => switchTab(tab.id), text: tab.name,
     })));
+    revealTab();
     deskBody.setAttribute('aria-labelledby', `ts-tab-${uid}-${desk.tab}`);
+    // A story opened while one of its detail tabs is showing reads that story's details.
+    if (desk.tab === 'memory' && state.desk.tdb?.id !== state.story?.id) loadTdb();
+    if (desk.tab === 'intel' && state.desk.intel?.id !== state.story?.id) loadIntel();
     const panel = desk.tab === 'story' ? storyPanel(state.story)
-      : desk.tab === 'presets' ? presetsPanel()
-        : desk.tab === 'lorebooks' ? lorebooksPanel()
-          : desk.tab === 'personas' ? personasPanel()
-            : regexPanel();
+      : desk.tab === 'memory' ? memoryPanel(state.story)
+        : desk.tab === 'intel' ? intelPanel(state.story)
+          : desk.tab === 'presets' ? presetsPanel()
+            : desk.tab === 'lorebooks' ? lorebooksPanel()
+              : desk.tab === 'personas' ? personasPanel()
+                : regexPanel();
     deskBody.replaceChildren(panel);
     deskBody.scrollTop = deskScrollReset ? 0 : top;
     deskScrollReset = false;
@@ -4339,6 +6310,27 @@ export function mount(container, api, context) {
     deskStatus.hidden = !notice;
     if (notice) deskStatus.replaceChildren(h('p', { class: `ts-notice is-${notice.tone}`, text: notice.text }));
     else deskStatus.replaceChildren();
+  }
+
+  // Seven tabs do not fit a 360px sidebar: the strip scrolls sideways, keeps the chosen tab in
+  // view, and fades whichever edge has more tabs beyond it.
+  function revealTab() {
+    const tab = deskTabs.querySelector('[aria-selected="true"]');
+    if (tab) {
+      const start = tab.offsetLeft - 16;
+      const end = tab.offsetLeft + tab.offsetWidth + 16;
+      if (start < deskTabs.scrollLeft) deskTabs.scrollLeft = Math.max(0, start);
+      else if (end > deskTabs.scrollLeft + deskTabs.clientWidth) deskTabs.scrollLeft = end - deskTabs.clientWidth;
+    }
+    markTabEdges();
+  }
+
+  function markTabEdges() {
+    const max = deskTabs.scrollWidth - deskTabs.clientWidth;
+    const before = deskTabs.scrollLeft > 2;
+    const after = deskTabs.scrollLeft < max - 2;
+    const fade = before && after ? 'both' : before ? 'start' : after ? 'end' : '';
+    if ((deskTabs.dataset.fade ?? '') !== fade) deskTabs.dataset.fade = fade;
   }
 
   // ---------- focus bookkeeping across rebuilds
@@ -4394,11 +6386,13 @@ export function mount(container, api, context) {
       }
     }
     const pending = state.story?.pending;
+    const job = jobOf(state.story);
     context?.setTitle?.(pending
       ? isAsking(pending) ? '酒馆书房（等待确认）'
         : viaDirector(pending) && pending.stage !== 'writing' ? '酒馆书房（派发中）'
           : isRedraft(pending) ? '酒馆书房（重抽中）' : '酒馆书房（执笔中）'
-      : draftOf(state.story) ? '酒馆书房（草稿待处理）' : null);
+      : draftOf(state.story) ? '酒馆书房（草稿待处理）'
+        : job ? isAsking(job) ? '酒馆书房（等待确认）' : '酒馆书房（后台整理中）' : null);
   }
 
   // ---------- lifecycle
@@ -4409,6 +6403,10 @@ export function mount(container, api, context) {
     win.clearTimeout(pollTimer);
     win.clearTimeout(copyTimer);
     win.clearTimeout(libTimer);
+    win.clearTimeout(bgTimer);
+    win.clearTimeout(upkeepTimer);
+    win.clearTimeout(followTimer);
+    state.autoSend = null;
     themeObserver.disconnect();
     schemeQuery?.removeEventListener?.('change', syncInk);
     doc.removeEventListener('visibilitychange', onVisibility);

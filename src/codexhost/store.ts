@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, constants, copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, constants, copyFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { CharacterCard, Lorebook, Preset, RegexScript } from '../core/types.js';
+import { extractCardAnalyzerConfig, type NormalizedCardAnalyzerConfig } from '../core/analyzer-config.js';
+import { DEFAULT_TABLE_DATABASE_CONFIG, DEFAULT_PLOT_PLANNER_CONFIG, resolveTableDatabaseConfig, resolvePlotPlannerConfig,
+  type MemoryLongTermMode, type TableDatabaseConfig, type PlotPlannerConfig, type PendingPlotPlan } from '../core/table-db-types.js';
 import type { SubagentTier } from './roles.js';
 
 export const harnesses = ['claude-code', 'antigravity', 'codex'] as const;
@@ -59,13 +62,30 @@ export function activateCandidate(floor: Floor, candidates: Candidate[], index: 
 }
 export type Card = Pick<CharacterCard, 'name' | 'description' | 'personality' | 'scenario' |
   'firstMessage' | 'alternateGreetings' | 'systemPrompt' | 'postHistoryInstructions' |
-  'messageExample' | 'embeddedLorebook' | 'regexScripts'>;
+  'messageExample' | 'embeddedLorebook' | 'regexScripts'> & { analyzerConfig?: NormalizedCardAnalyzerConfig };
+
+export type HostAnalyzerSettings = { enabled: boolean; activePresetId: string; autoTrigger: boolean };
+export type BackgroundJobKind = 'table_fill' | 'qrf_plan' | 'ruby_analyze';
+export type BackgroundJob = {
+  key: string; kind: BackgroundJobKind; label: string; stage: 'dispatching' | 'writing';
+  directorMode: DirectorMode; harness: Harness; directorThread: string; directorTurnId?: string;
+  writerThread?: string; writerTurnId?: string; writerTaskName?: string; handoffFile?: string; outputFile?: string;
+  startedAt: number; stopping?: boolean; blockedReason?: 'approval'; targetOrdinal?: number; sheetUids?: string[];
+  inputHash?: string; taskId?: number; presetId?: string;
+};
 
 export type Story = {
   dispatchMode: 'director' | 'direct'; writerRole: string;
   directorMode: DirectorMode; subagentTier: SubagentTier;
   writerModels: Partial<Record<Harness, WriterConfig>>;
   cardId: string; playthroughName: string; preferredHarness: Harness | null;
+  memoryLongTermMode: MemoryLongTermMode;
+  tableDbConfig: TableDatabaseConfig;
+  plotPlannerConfig: PlotPlannerConfig;
+  analyzerSettings: HostAnalyzerSettings;
+  customAnalyzerConfig?: NormalizedCardAnalyzerConfig;
+  pendingPlotPlan?: PendingPlotPlan;
+  backgroundJob?: BackgroundJob;
   memoryEnabled: boolean; recentFullFloors: number;
   ejsEnabled: boolean; richDisplayEnabled: boolean;
   id: string; revision: number; card: Card; player: string; floors: Floor[];
@@ -89,11 +109,15 @@ export type Library = {
 
 export function writeJson(file: string, data: unknown) {
   const tmp = file + '.' + randomUUID() + '.tmp';
-  writeFileSync(tmp, JSON.stringify(data), { mode: 0o600, flag: 'wx' });
-  renameSync(tmp, file);
+  try {
+    writeFileSync(tmp, JSON.stringify(data), { mode: 0o600, flag: 'wx' });
+    renameSync(tmp, file);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
 }
 
-function readJson<T>(file: string, warnings: string[], fallback: T, valid: (value: T) => boolean): T {
+export function readJson<T extends object>(file: string, warnings: string[], fallback: T | (() => T), valid: (value: T) => boolean): T {
   if (existsSync(file)) {
     // A filesystem read error is not evidence of corruption.
     const raw = readFileSync(file, 'utf8');
@@ -113,8 +137,9 @@ function readJson<T>(file: string, warnings: string[], fallback: T, valid: (valu
     }
     warnings.push(`检测到 ${basename(file)} 损坏，已自动备份为 ${basename(backup)} 并恢复空白启动。`);
   }
-  writeJson(file, fallback);
-  return fallback;
+  const initial = typeof fallback === 'function' ? fallback() : fallback;
+  writeJson(file, initial);
+  return initial;
 }
 
 export function readLibrary(file: string, warnings: string[] = []): Library {
@@ -142,6 +167,10 @@ export function storyDefaults() {
     dispatchMode: 'director' as const, writerRole: 'story-writer', writerModels: {},
     directorMode: 'thread' as const, subagentTier: 'inherit' as const,
     playthroughName: '周目 1', preferredHarness: null, memoryEnabled: false, recentFullFloors: 10,
+    memoryLongTermMode: 'light_summary' as const,
+    tableDbConfig: { ...DEFAULT_TABLE_DATABASE_CONFIG },
+    plotPlannerConfig: { ...DEFAULT_PLOT_PLANNER_CONFIG },
+    analyzerSettings: { enabled: false, activePresetId: '', autoTrigger: true },
     ejsEnabled: true, richDisplayEnabled: false,
     greetingIndex: 0, presetId: null, lorebookIds: [], embeddedLorebookEnabled: true,
     personaId: null, authorsNote: '', authorsNoteEnabled: false, initState: {},
@@ -152,6 +181,9 @@ export function readStories(file: string, warnings: string[] = []): Story[] {
   const stories = readJson<Story[]>(file, warnings, [], Array.isArray);
   return stories.map(s => ({
     ...storyDefaults(), ...s, cardId: s.cardId || s.id,
+    tableDbConfig: resolveTableDatabaseConfig(s.tableDbConfig),
+    plotPlannerConfig: resolvePlotPlannerConfig(s.plotPlannerConfig),
+    analyzerSettings: { ...storyDefaults().analyzerSettings, ...s.analyzerSettings },
     recentFullFloors: Number.isInteger(s.recentFullFloors)
       ? Math.max(1, Math.min(50, s.recentFullFloors)) : 10,
     card: { ...s.card, systemPrompt: s.card.systemPrompt ?? '',
@@ -168,7 +200,8 @@ export function storeCard(parsed: CharacterCard): Card {
     systemPrompt, postHistoryInstructions, messageExample, embeddedLorebook, regexScripts } = parsed;
   if (!name || !(description || firstMessage || personality || scenario || alternateGreetings?.length))
     throw Error('角色卡缺少人物或开场信息。');
-  const card = { name, description, personality, scenario, firstMessage, alternateGreetings,
+  const analyzerConfig = extractCardAnalyzerConfig(parsed);
+  const card = { ...(analyzerConfig && { analyzerConfig }), name, description, personality, scenario, firstMessage, alternateGreetings,
     systemPrompt, postHistoryInstructions, messageExample, embeddedLorebook, regexScripts };
   checkSize(card, '卡片文本');
   return card;

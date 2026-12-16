@@ -614,10 +614,10 @@ function ordered(text: string, parts: string[]) {
   }
 }
 
-it('exposes exactly the 39 existing and 2 director RPCs and initializes private JSON files', async () => {
+it('exposes the 41 existing and 22 memory and analysis RPCs and initializes private JSON files', async () => {
   const { dir } = fixture();
   const { names, call } = api(dir);
-  expect(names).toHaveLength(41);
+  expect(names).toHaveLength(63);
   expect(names.sort()).toEqual([
     'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
     'catalog', 'previewDetail', 'story.configure', 'preset.import', 'preset.get', 'preset.togglePrompt',
@@ -626,6 +626,11 @@ it('exposes exactly the 39 existing and 2 director RPCs and initializes private 
     'story.branch', 'story.delete', 'story.rollback', 'floor.edit', 'regenerate', 'floor.selectCandidate',
     'state.patch', 'story.importChat', 'story.export', 'draft.commit', 'draft.discard',
     'director.status', 'director.setup',
+    'tabledb.get', 'tabledb.addRow', 'tabledb.updateCell', 'tabledb.deleteRow', 'tabledb.toggleRowLock',
+    'tabledb.exportTemplate', 'tabledb.importTemplate', 'tabledb.reset', 'tabledb.rollback', 'tabledb.fillStart',
+    'qrf.planStart', 'qrf.clear', 'analyzer.get', 'analyzer.importConfig', 'analyzer.clearConfig',
+    'analyzer.toggleEntry', 'analyzer.deleteEntry', 'analyzer.rollback', 'analyzer.runStart',
+    'bg.sync', 'bg.stop', 'bg.discard',
   ].sort());
   expect(await call('library')).toMatchObject({
     stories: [{ name: '青禾', count: 0, presetId: null }], setup: SETUP,
@@ -1520,6 +1525,7 @@ it('installs only the three private native roles, refreshes them and lists valid
       expect(source).toContain('--parent-thread "$CODEXHOST_THREAD_ID" --watch true --task-file');
       expect(source).toContain('[TAVERN_DISPATCHED]');
       expect(source).toContain('[TAVERN_SUBAGENT_DISPATCH]');
+      expect(source).toContain('2. 严格按 <taskFile> 中的角色与任务要求产出完整结果（续写正文、剧情细纲、表格编辑或档案分析），禁止调用终端或读写任何其他文件。');
       expect(source).toContain('invoke_subagent');
       expect(source).toContain('manage_subagents');
       expect(source).toContain('Action="kill"');
@@ -2066,4 +2072,492 @@ it('keeps native and thread candidates distinct when regenerating and switching 
   expect(studio.view(original).floors[0]).toMatchObject({ writerThread: 'cc-writer', model: 'opus', thinking: 'high' });
   const native = studio.selectCandidate({ ...original, floorIndex: 1, candidateIndex: 1 });
   expect(studio.view(native).floors[0]).toStrictEqual(floor);
+});
+
+const sheetUid = 'sheet_global_state';
+const tableInsert = '<tableEdit><!--\ninsertRow(0, {"0":"雨夜","1":"{{char}}的渡船"})\n--></tableEdit>';
+function nativeResult(f: ReturnType<typeof directorFixture>, key: string, raw: string) {
+  writeFileSync(join(f.handoff, key + '.out.md'), raw);
+  f.finish(directorThread, '[TAVERN_SUBAGENT_DONE] turnKey=' + key + ' status=completed');
+}
+
+it('keeps all addons dormant for new stories and legacy stories with no addon keys', async () => {
+  const { dir, studio, cc, sent } = fixture();
+  const file = join(dir, 'stories-v1.json');
+  const [legacy] = JSON.parse(readFileSync(file, 'utf8'));
+  for (const k of ['tableDbConfig', 'plotPlannerConfig', 'analyzerSettings', 'memoryLongTermMode']) delete legacy[k];
+  writeFileSync(file, JSON.stringify([legacy]));
+  const { call } = api(dir);
+  const view = await call('get', cc);
+  for (const item of [view, studio.view(studio.get(cc))]) {
+    expect(item).toMatchObject({ memoryLongTermMode: 'light_summary', tableDbConfig: { enabled: false },
+      plotPlannerConfig: { enabled: false }, analyzerSettings: { enabled: false, activePresetId: '', autoTrigger: true },
+      dueBackground: { tableDbDue: false, tableDbGroupCount: 0, rubyDueCount: 0, rubyDueNames: [] } });
+    expect(item).not.toHaveProperty('backgroundJob');
+    expect(item).not.toHaveProperty('pendingPlotPlan');
+    expect(item.tableDbConfig).not.toHaveProperty('customTemplateJson');
+  }
+  expect(await call('preview', cc)).not.toMatch(/TableDB|RUBY|QRF|memory_summary/);
+  for (const method of ['tabledb.fillStart', 'qrf.planStart', 'analyzer.runStart'])
+    await expect(call(method, cc)).rejects.toThrow(/启用/);
+  for (const patch of [{ tableDbConfig: { enabled: 1 } }, { tableDbConfig: { updateBatchSize: 0 } },
+    { plotPlannerConfig: { contextTurns: 31 } }, { memoryLongTermMode: 'bad' }, { analyzerSettings: { autoTrigger: 'yes' } }])
+    await expect(call('story.configure', { ...cc, ...patch })).rejects.toThrow();
+  expect(readdirSync(dir).sort()).toEqual(['library-v1.json', 'stories-v1.json']);
+  expect(sent).toHaveLength(0);
+});
+
+it('edits TableDB cells and monotonic IDs, protects locks, and round-trips an explicitly confirmed template', async () => {
+  const { dir, cc } = fixture();
+  const { call } = api(dir);
+  const initial = await call('tabledb.get', cc);
+  expect(initial.state.sheetOrder).toHaveLength(8);
+  const p = { ...cc, sheetUid };
+  const first = await call('tabledb.addRow', p);
+  expect(first.rowId).toBe('1');
+  const row = { ...p, revision: first.view.revision, rowId: '1', colIndex: 1, value: '钟楼' };
+  const changed = await call('tabledb.updateCell', row);
+  expect(changed.tabledb.state.sheets[sheetUid].content[1][1]).toBe('钟楼');
+  await expect(call('tabledb.updateCell', row)).rejects.toThrow(/已更新/);
+  row.revision = changed.view.revision;
+  await expect(call('tabledb.updateCell', { ...row, colIndex: 0 })).rejects.toThrow();
+  await expect(call('tabledb.addRow', { ...row, sheetUid: '__proto__' })).rejects.toThrow();
+  row.revision = (await call('tabledb.toggleRowLock', row)).view.revision;
+  await expect(call('tabledb.deleteRow', row)).rejects.toThrow(/锁定/);
+  const { json } = await call('tabledb.exportTemplate', { ...p, includeDataRows: true });
+  expect(JSON.parse(json)[sheetUid].content[1][1]).toBe('钟楼');
+  for (const method of ['tabledb.importTemplate', 'tabledb.reset']) {
+    expect(await call(method, { ...row, json, confirmOverwrite: 1 })).toMatchObject({
+      needsConfirm: true, stats: { totalRows: 1, lockedRows: 1, snapshotCount: 0 } });
+  }
+  const imported = await call('tabledb.importTemplate', { ...row, json, name: '钟表', confirmOverwrite: true });
+  expect(imported.tabledb.stats).toMatchObject({ sheetCount: 8, totalRows: 1, lockedRows: 0, templateName: '钟表' });
+  const view = await call('story.configure', { ...imported.view, tableDbConfig: { enabled: true } });
+  expect(view.tableDbConfig.customTemplateName).toBe('钟表');
+  expect(view.tableDbConfig).not.toHaveProperty('customTemplateJson');
+  expect(JSON.parse(readFileSync(join(dir, 'stories-v1.json'), 'utf8'))[0].tableDbConfig.customTemplateJson).not.toContain('钟楼');
+  const deleted = await call('tabledb.deleteRow', { ...row, revision: view.revision });
+  const added = await call('tabledb.addRow', { ...p, revision: deleted.view.revision });
+  expect(added.rowId).toBe('2');
+  const reset = await call('tabledb.reset', { ...added.view, confirmOverwrite: true });
+  expect(reset.tabledb.stats).toMatchObject({ sheetCount: 8, totalRows: 0, lockedRows: 0, snapshotCount: 0 });
+  expect(statSync(join(dir, 'table-db')).mode & 0o777).toBe(0o700);
+  expect(statSync(join(dir, 'table-db', cc.id + '.json')).mode & 0o777).toBe(0o600);
+});
+
+it.each(['thread', 'subagent'] as const)('applies %s analysis once across restart, projects lore and exposes only snapshot metadata', async directorMode => {
+  const f = directorFixture(), { studio, dir, selection, sent, handoff, run, host } = f;
+  await f.setup();
+  const s = studio.configure({ ...selection, directorMode, tableDbConfig: { enabled: true } });
+  expect(studio.view(s).dueBackground.tableDbDue).toBe(true);
+  const job = (await studio.fillStart(s)).backgroundJob!;
+  expect(job).toMatchObject({ targetOrdinal: 1, kind: 'table_fill' });
+  const task = readFileSync(join(handoff, job.handoffFile!), 'utf8');
+  expect(task).toContain('青禾望向水面');
+  if (directorMode === 'thread') {
+    expect(sent[0]).toContain('role=story-analyzer harness=antigravity model=gemini-4-carbon thinking=low taskName=酒馆分析-');
+    f.finish(directorThread, '[TAVERN_DISPATCHED] turnKey=' + job.key + ' writerThread=ag-child writerTurn=child1');
+    f.replies.set('ag-child', { turn: { turnId: 'child1' } });
+    f.finish('ag-child', tableInsert);
+  } else {
+    expect(sent[0]).toContain('tier=flash');
+    expect(task.startsWith(readRoleInstructions('story-analyzer', host))).toBe(true);
+    nativeResult(f, job.key, tableInsert);
+  }
+  const resumed = new Studio(dir, run, host);
+  const results = await Promise.all([resumed.syncBackground(selection), resumed.syncBackground(selection)]);
+  expect(results.filter(r => r.completed)).toMatchObject([{ completed: { kind: 'table_fill', appliedOps: 1 } }]);
+  const next = resumed.get(s), view = resumed.view(next);
+  expect(view.dueBackground.tableDbDue).toBe(false);
+  expect(view.tableDbSummary).toMatchObject({ totalRows: 1, boundaryOrdinal: 1, snapshotCount: 1 });
+  expect(readdirSync(handoff)).toEqual([]);
+  expect(readFileSync(join(dir, 'stories-v1.json'), 'utf8')).not.toContain('雨夜');
+  const { call } = api(dir);
+  const db = await call('tabledb.get', s);
+  expect(db.state.floorSnapshots).toEqual({});
+  expect(db.snapshots).toMatchObject([{ ordinal: 1, totalRows: 1 }]);
+  expect(Buffer.byteLength(JSON.stringify(db))).toBeLessThan(1024 * 1024);
+  expect(db).toStrictEqual(JSON.parse(JSON.stringify(db)));
+  const preview = await call('previewDetail', { ...view, input: '渡河' });
+  expect(preview.prompt).toContain('青禾的渡船');
+  expect(preview.matchedLore).toContainEqual(expect.objectContaining({ bookName: '结构化表格数据库（TableDB）' }));
+  expect((await call('tabledb.reset', view)).stats.snapshotCount).toBe(1);
+  expect((await call('tabledb.rollback', { ...view, ordinal: 0 })).tabledb.stats.totalRows).toBe(0);
+});
+
+it('uses the opening offset for takeover, leaves a summary gap and restores hybrid and empty-table fallback', async () => {
+  const f = directorFixture(), { studio, selection, cc } = f;
+  await f.setup();
+  let s = studio.configure({ ...selection, directorMode: 'subagent', memoryEnabled: true, recentFullFloors: 1,
+    memoryLongTermMode: 'table_db_takeover', tableDbConfig: { enabled: true } });
+  const params = () => ({ ...cc, revision: s.revision });
+  await studio.bind(params());
+  expect(studio.preview(params())).toContain('<memory_summary>');
+  for (let i = 1; i <= 3; i++) {
+    await studio.start(params());
+    f.finish(cc.thread, '正文' + i + '<memory_summary>摘要' + i + '</memory_summary>');
+    s = await studio.sync(cc);
+    if (i === 1) {
+      const job = (await studio.fillStart(s)).backgroundJob!;
+      expect(job.targetOrdinal).toBe(2);
+      nativeResult(f, job.key, tableInsert);
+      await studio.syncBackground(s);
+      s = studio.get(cc);
+    }
+  }
+  expect(studio.preview(params())).not.toMatch(/摘要1|memory_summary/);
+  expect(studio.preview(params())).toMatch(/摘要2[\s\S]*正文3[\s\S]*雨夜/);
+  s = studio.configure({ ...params(), memoryLongTermMode: 'hybrid_both' });
+  expect(studio.preview(params())).toMatch(/摘要1[\s\S]*摘要2[\s\S]*雨夜[\s\S]*memory_summary/);
+});
+
+it('binds QRF and temporary chronicle recall to the trimmed action, clears on commit or explicit request', async () => {
+  const f = directorFixture(), { studio, selection, cc } = f;
+  await f.setup();
+  const s = studio.configure({ ...selection, directorMode: 'subagent', plotPlannerConfig: { enabled: true },
+    tableDbConfig: { enabled: true, recentChronicleBlueLightCount: 0 } });
+  const row = studio.editTable({ ...s, sheetUid: 'sheet_chronicle', values: ['昨夜', '渡口', '暗号是红梅', '接头'] }, 'addRow');
+  expect(row.tabledb.state.sheets.sheet_chronicle.content[1].at(-1)).toBe('AM0001');
+  const plan = async () => {
+    const job = (await studio.planStart({ ...studio.get(cc), input: '  查看船票 ' })).backgroundJob!;
+    expect(readFileSync(join(f.handoff, job.handoffFile!), 'utf8')).toContain('AM0001');
+    nativeResult(f, job.key, '<plot>让船夫试探来客</plot><recall>AM0001</recall>');
+    const { view, completed } = await studio.syncBackground(cc);
+    expect(completed).toMatchObject({ recalledCodes: ['AM0001'] });
+    expect(view.pendingPlotPlan).toMatchObject({ planText: '让船夫试探来客', recalledCodes: ['AM0001'] });
+    return { ...cc, revision: view.revision };
+  };
+  const p = await plan();
+  expect(studio.preview({ ...p, input: '走开' })).not.toMatch(/QRF|暗号是红梅/);
+  ordered(studio.preview(p), ['暗号是红梅', '【本轮剧情细纲（QRF）】', '让船夫试探来客', '【玩家行动】']);
+  await studio.bind(p);
+  await studio.start(p);
+  expect(f.sent.at(-1)).toContain('让船夫试探来客');
+  f.finish(cc.thread, '船夫招手。');
+  expect((await studio.sync(p)).pendingPlotPlan).toBeUndefined();
+  expect(studio.clearPlan(await plan()).pendingPlotPlan).toBeUndefined();
+});
+
+const rubyTask = { id: 1, enabled: true, displayName: '行踪', cyclePositions: [1],
+  promptKey: '船票', outputKey: '航程档案', outputConstant: true };
+
+it.each(['RubyAnalyzer', 'rubyAnalyzer', 'periodicAnalyzer'])('extracts %s and supports independent RUBY override and fallback', async key => {
+  const { dir } = fixture(), { call } = api(dir);
+  const s = await call('create', { json: JSON.stringify({ data: { ...card.data, extensions: {
+    [key]: { tasks: [rubyTask] } } } }) });
+  expect(s.analyzerSummary).toMatchObject({ source: 'card', taskCount: 1 });
+  expect(s.dueBackground.rubyDueCount).toBe(0);
+  const imported = await call('analyzer.importConfig', { ...s, json: JSON.stringify({
+    presets: [{ id: 'custom', tasks: [rubyTask] }] }) });
+  expect(imported.view.analyzerSummary).toMatchObject({ source: 'imported', activePresetId: 'custom' });
+  const cleared = await call('analyzer.clearConfig', imported.view);
+  expect(cleared.view.analyzerSummary.source).toBe('card');
+  expect((await call('analyzer.get', s)).config.presets[0].tasks[0].id).toBe(1);
+});
+
+it('runs multiple due RUBY tasks, sanitizes, projects, toggles, deletes and restores archive snapshots', async () => {
+  const f = directorFixture(), { studio, selection, dir } = f;
+  await f.setup();
+  let story = studio.analyzerConfig({ ...selection, json: JSON.stringify({ tasks: [rubyTask, {
+    ...rubyTask, id: 2, displayName: '同行者', outputKey: '同行者档案' }] }) }, false);
+  story = studio.configure({ ...story, directorMode: 'subagent', analyzerSettings: { enabled: true } });
+  expect(studio.view(story).dueBackground.rubyDueNames).toEqual(['行踪', '同行者']);
+  for (const id of [1, 2]) {
+    const job = (await studio.runStart(story)).backgroundJob!;
+    expect(job.taskId).toBe(id);
+    expect(readFileSync(join(f.handoff, job.handoffFile!), 'utf8')).toContain('铜色船票只能用一次');
+    nativeResult(f, job.key, id === 1 ? '似乎已抵达南岸。' : '只身一人。');
+    const { completed, view } = await studio.syncBackground(selection);
+    expect(completed).toMatchObject({ kind: 'ruby_analyze', sanitizedCount: id === 1 ? 1 : 0 });
+    expect(view.dueBackground.rubyDueCount).toBe(2 - id);
+    story = studio.get(selection);
+  }
+  const p = { ...selection, revision: story.revision };
+  expect(studio.preview(p)).toContain('已抵达南岸');
+  expect(studio.preview(p)).not.toContain('似乎');
+  expect(studio.previewDetail(p).matchedLore.some(l => l.bookName === '周期档案（RUBY）')).toBe(true);
+  expect(readFileSync(join(dir, 'stories-v1.json'), 'utf8')).not.toContain('已抵达南岸');
+  expect(statSync(join(dir, 'analyzer', p.id + '.json')).mode & 0o777).toBe(0o600);
+  const { call } = api(dir);
+  const data = await call('analyzer.get', p);
+  expect(data).toStrictEqual(JSON.parse(JSON.stringify(data)));
+  expect(data.summary.archiveEntryCount).toBe(2);
+  expect(data.summary.presets[0].id).toBe(data.state.activePresetId);
+  expect(data.state.entries).toHaveLength(2);
+  expect(data.state.snapshots).toHaveLength(2);
+  const uid = data.state.entries[0].uid;
+  const toggled = await call('analyzer.toggleEntry', { ...p, uid, enabled: false });
+  expect(await call('preview', { ...p, revision: toggled.view.revision })).not.toContain('已抵达南岸');
+  const deleted = await call('analyzer.deleteEntry', { ...toggled.view, uid });
+  expect(deleted.analyzer.state.entries).toHaveLength(1);
+  const restored = await call('analyzer.rollback', { ...deleted.view, snapshotId: data.state.snapshots[0].id });
+  expect(restored.analyzer.state.entries[0].content).toContain('已抵达南岸');
+  expect((await call('analyzer.rollback', { ...restored.view, ordinal: 0 })).analyzer.state.entries).toEqual([]);
+});
+
+it('isolates branches, invalidates edited floors and removes both files on story deletion', async () => {
+  const f = directorFixture(), { studio, cc, selection, dir } = f;
+  await f.setup();
+  const config = studio.analyzerConfig({ ...selection, json: JSON.stringify({ tasks: [rubyTask] }) }, false);
+  let s = studio.configure({ ...config, directorMode: 'subagent', tableDbConfig: { enabled: true },
+    analyzerSettings: { enabled: true } });
+  await studio.bind({ ...cc, revision: s.revision });
+  for (const ordinal of [1, 2, 3]) {
+    if (ordinal > 1) {
+      await studio.start({ ...cc, revision: s.revision });
+      f.finish(cc.thread, '出航' + ordinal);
+      s = await studio.sync(s);
+    }
+    for (const kind of ['fillStart', 'runStart'] as const) {
+      const job = (await studio[kind](s)).backgroundJob!;
+      nativeResult(f, job.key, kind === 'fillStart' ? tableInsert : '到达第' + ordinal + '站');
+      await studio.syncBackground(s);
+      s = studio.get(s);
+    }
+  }
+  const branch = studio.branch({ ...s, fromFloor: 1 }).story;
+  expect(branch.tableDbSummary.totalRows).toBe(2);
+  expect(branch.analyzerSummary.lastProcessedOrdinal).toBe(2);
+  const edited = studio.editFloor({ ...branch, floorIndex: 1, input: '改道', text: '折返' });
+  expect(studio.getTableDb(edited).stats.totalRows).toBe(1);
+  expect(studio.getAnalyzer(edited).state.entries[0].content).toBe('到达第1站');
+  expect(studio.getTableDb(s).stats.totalRows).toBe(3);
+  const undo = studio.undo({ ...cc, revision: s.revision });
+  expect(studio.getTableDb(undo).stats.snapshotCount).toBe(2);
+  expect(studio.getAnalyzer(undo).state.entries[0].content).toBe('到达第2站');
+  const rolled = studio.rollback({ ...undo, keepFloors: 0 });
+  expect(studio.getTableDb(rolled).stats.totalRows).toBe(1);
+  expect(studio.getAnalyzer(rolled).state.entries[0].content).toBe('到达第1站');
+  studio.deleteStory(edited);
+  for (const folder of ['table-db', 'analyzer']) expect(readdirSync(join(dir, folder))).toEqual([cc.id + '.json']);
+});
+
+it('fences generation, approvals and stale receipts, and cleans both files on stop and discard', async () => {
+  const f = directorFixture(), { studio, selection, cc, handoff } = f;
+  await f.setup();
+  const s = studio.configure({ ...selection, directorMode: 'subagent', tableDbConfig: { enabled: true } });
+  const p = { ...cc, revision: s.revision };
+  await studio.bind(p);
+  const job = (await studio.fillStart(s)).backgroundJob!;
+  await expect(studio.start(p)).rejects.toThrow(/后台分析/);
+  await expect(studio.regenerate(p)).rejects.toThrow(/后台分析/);
+  await expect(studio.fillStart(s)).rejects.toThrow(/后台分析/);
+  f.replies.get(directorThread).pendingQuestions = [{}];
+  expect((await studio.syncBackground(p)).view.backgroundJob?.blockedReason).toBe('approval');
+  f.replies.get(directorThread).pendingQuestions = [];
+  writeFileSync(join(handoff, job.outputFile!), tableInsert);
+  await expect(studio.stopBackground({ ...p, key: 'stale' })).rejects.toThrow();
+  await studio.stopBackground({ ...p, key: job.key });
+  expect(readdirSync(handoff)).toEqual([]);
+  expect(f.run.mock.calls.some(([args]) => args[1] === 'cancel' && args[2] === directorThread)).toBe(true);
+  f.finish(directorThread, '结束');
+  const second = (await studio.fillStart(s)).backgroundJob!;
+  nativeResult(f, second.key, tableInsert);
+  f.finish(directorThread, '[TAVERN_SUBAGENT_DONE] turnKey=wrong status=completed');
+  await expect(studio.syncBackground(p)).rejects.toThrow(/未完成/);
+  await studio.discardBackground({ ...p, key: second.key });
+  expect(readdirSync(handoff)).toEqual([]);
+  await studio.start(p);
+  await expect(studio.fillStart(s)).rejects.toThrow(/正在生成/);
+  f.finish(cc.thread, '搁浅<update>bad');
+  const draft = await studio.sync(cc);
+  await expect(studio.fillStart(draft)).rejects.toThrow(/草稿/);
+});
+
+it('retains handoff files on a failed story save and retries without duplicate inserts', async () => {
+  const f = directorFixture(), { studio, selection, handoff } = f;
+  await f.setup();
+  const s = studio.configure({ ...selection, directorMode: 'subagent', tableDbConfig: { enabled: true } });
+  const job = (await studio.fillStart(s)).backgroundJob!;
+  nativeResult(f, job.key, tableInsert);
+  vi.mocked(renameSync).mockImplementationOnce(vi.mocked(renameSync).getMockImplementation()!)
+    .mockImplementationOnce(() => { throw Error('story save failed'); });
+  await expect(studio.syncBackground(selection)).rejects.toThrow('story save failed');
+  expect(readdirSync(handoff)).toHaveLength(2);
+  expect((await studio.syncBackground(selection)).view.tableDbSummary.totalRows).toBe(1);
+  expect(readdirSync(handoff)).toHaveLength(0);
+});
+
+it('backs up corrupted sidecars privately, rejects traversal and refuses linked native analysis output', async () => {
+  const f = directorFixture(), { studio, dir, selection } = f;
+  await f.setup();
+  const s = studio.configure({ ...selection, directorMode: 'subagent', tableDbConfig: { enabled: true } });
+  const addons = await import('../src/codexhost/memory-addons.js');
+  expect(() => addons.deleteTableDbState(dir, '../outside')).toThrow(/ID/);
+  expect(() => addons.deleteAnalyzerState(dir, 'bad/name')).toThrow(/ID/);
+  addons.writeTableDbState(dir, addons.readTableDbState(dir, s));
+  addons.writeAnalyzerState(dir, addons.readAnalyzerState(dir, s));
+  for (const name of ['table-db', 'analyzer']) {
+    const path = join(dir, name, s.id + '.json');
+    writeFileSync(path, '{');
+    chmodSync(path, 0o644);
+    if (name === 'table-db') expect(studio.getTableDb(s).stats.totalRows).toBe(0);
+    else expect(studio.getAnalyzer(s).state.entries).toEqual([]);
+    const backup = readdirSync(join(dir, name)).find(n => n.includes('.corrupt-'))!;
+    expect(statSync(join(dir, name, backup)).mode & 0o777).toBe(0o600);
+  }
+  const job = (await studio.fillStart(s)).backgroundJob!;
+  symlinkSync(join(dir, 'stories-v1.json'), join(f.handoff, job.outputFile!));
+  f.finish(directorThread, '[TAVERN_SUBAGENT_DONE] turnKey=' + job.key + ' status=completed');
+  await expect(studio.syncBackground(s)).rejects.toThrow(/符号链接/);
+});
+
+it('honors batch eligibility, manually targets a single sheet and cancels a receipt-only analysis child', async () => {
+  const f = directorFixture(), { studio, selection } = f;
+  await f.setup();
+  const s = studio.configure({ ...selection, tableDbConfig: { enabled: true, autoUpdateFrequency: 5 } });
+  const { call } = api(f.dir);
+  expect(await call('tabledb.fillStart', { id: s.id, revision: s.revision, mode: 'due' }))
+    .toMatchObject({ skipped: true, view: { id: s.id } });
+  expect(f.sent).toHaveLength(0);
+  const job = (await studio.fillStart({ ...s, mode: 'full', sheetUid })).backgroundJob!;
+  expect(job.sheetUids).toEqual([sheetUid]);
+  f.finish(directorThread, '[TAVERN_DISPATCHED] turnKey=' + job.key + ' writerThread=ag-only writerTurn=child1');
+  f.replies.set('ag-only', { status: 'running', turn: { turnId: 'child1', status: 'running' } });
+  await studio.stopBackground({ ...selection, key: job.key });
+  expect(f.run.mock.calls.filter(([args]) => args[1] === 'cancel').map(([args]) => args[2])).toEqual(['ag-only']);
+  expect(readdirSync(f.handoff)).toEqual([]);
+});
+
+it('uses the director model for other harnesses and shares one deadline across background preflight and send', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+  const f = directorFixture();
+  await f.studio.setupDirector({ mode: 'bind', thread: '019codex', model: 'gpt-test', thinking: 'high' });
+  const budgets: number[] = [];
+  const studio = new Studio(f.dir, async (args, input, timeout) => {
+    budgets.push(timeout!);
+    if (args[1] === 'read') vi.advanceTimersByTime(2500);
+    return f.run(args, input);
+  }, f.host);
+  const s = studio.configure({ ...f.selection, plotPlannerConfig: { enabled: true } });
+  const job = (await studio.planStart({ ...s, input: '行动' })).backgroundJob!;
+  expect(budgets).toEqual([8000, 5500]);
+  expect(f.sent[0]).toContain('role=story-analyzer harness=codex model=gpt-test thinking=high');
+  await studio.discardBackground({ ...f.selection, key: job.key });
+  f.finish('019codex', '结束');
+  const native = studio.configure({ ...s, directorMode: 'subagent' });
+  await studio.planStart({ ...native, input: '另一次行动' });
+  expect(f.sent[1]).toContain('tier=inherit');
+});
+
+it('projects sandboxed table EJS only when enabled, and rejects malformed or over-expanded templates without writes', async () => {
+  const { dir, cc } = fixture();
+  const { call } = api(dir);
+  for (const json of [JSON.stringify({ sheets: [{ uid: '__proto__' }] }),
+    JSON.stringify({ sheet_bad: { content: [Array(2000).fill('x'), ...Array(2000).fill(['1'])] } })])
+    await expect(call('tabledb.importTemplate', { ...cc, json })).rejects.toThrow();
+  expect(readdirSync(dir)).not.toContain('table-db');
+  const { view } = await call('tabledb.addRow', { ...cc, sheetUid, values: ['<%= char %>守夜'] });
+  expect(await call('preview', { ...cc, revision: view.revision })).not.toContain('青禾守夜');
+  const enabled = await call('story.configure', { ...view, tableDbConfig: { enabled: true } });
+  expect(enabled.cardMeta.hasEjs).toBe(true);
+  expect(await call('preview', { ...cc, revision: enabled.revision })).toContain('青禾守夜');
+});
+
+it('preserves a locked row during AI fill, rejects an invalid table index and accepts an explicit empty edit', async () => {
+  const f = directorFixture(), { studio, selection } = f;
+  await f.setup();
+  const s = studio.configure({ ...selection, directorMode: 'subagent', tableDbConfig: { enabled: true } });
+  const row = studio.editTable({ ...s, sheetUid, values: ['日出'] }, 'addRow');
+  const locked = studio.editTable({ ...row.view, sheetUid, rowId: row.rowId }, 'toggleRowLock');
+  const job = (await studio.fillStart(locked.view)).backgroundJob!;
+  nativeResult(f, job.key, '<tableEdit>insertRow(123, {"0":"越界"})</tableEdit>');
+  await expect(studio.syncBackground(s)).rejects.toThrow();
+  expect(studio.getTableDb(s).stats.snapshotCount).toBe(0);
+  nativeResult(f, job.key, '<tableEdit>updateRow(0,0,{"0":"深夜"})\ndeleteRow(0,0)</tableEdit>');
+  expect((await studio.syncBackground(s)).completed).toMatchObject({ appliedOps: 0 });
+  expect(studio.getTableDb(s).state.sheets[sheetUid].content[1][1]).toBe('日出');
+  const next = (await studio.fillStart({ ...studio.get(s), mode: 'full' })).backgroundJob!;
+  nativeResult(f, next.key, '<tableEdit><!-- --></tableEdit>');
+  expect((await studio.syncBackground(s)).completed).toMatchObject({ appliedOps: 0 });
+});
+
+it('accepts reader cell arrays, differentiates clear from factory reset and protects snapshot-only state', async () => {
+  const { dir, cc } = fixture();
+  const { call } = api(dir);
+  const json = JSON.stringify({ sheet_trip: { name: '航线', content: [['row_id', '地点', '时间']] } });
+  const custom = await call('tabledb.importTemplate', { ...cc, name: '游记', json });
+  expect(custom).toMatchObject({ templateName: '游记', sheetCount: 1 });
+  const added = await call('tabledb.addRow', { ...custom.view, sheetUid: 'sheet_trip', cells: ['南岸', '清晨'] });
+  expect(added.tabledb.state.sheets.sheet_trip.content[1]).toEqual(['1', '南岸', '清晨']);
+  const request = { ...added.view, useDefault: false };
+  const preview = await call('tabledb.importTemplate', { ...added.view, json, name: '新航线' });
+  expect(preview).toMatchObject({ needsConfirm: true, templateName: '新航线', sheetCount: 1, stats: { totalRows: 1 } });
+  const cleared = await call('tabledb.reset', { ...request, confirmOverwrite: true });
+  expect(cleared.tabledb.stats).toMatchObject({ sheetCount: 1, templateName: '游记', totalRows: 0 });
+  const reset = await call('tabledb.reset', { ...cleared.view, useDefault: true });
+  expect(reset.tabledb.stats.sheetCount).toBe(8);
+  const addons = await import('../src/codexhost/memory-addons.js');
+  const db = addons.readTableDbState(dir, new Studio(dir).get(cc));
+  addons.applyTableFillOutput(db, '<tableEdit><!-- --></tableEdit>', 1, [sheetUid], 'thread');
+  addons.writeTableDbState(dir, db);
+  expect(await call('tabledb.reset', reset.view)).toMatchObject({ needsConfirm: true,
+    stats: { totalRows: 0, lockedRows: 0, snapshotCount: 1 } });
+});
+
+it.each(['thread', 'subagent'] as const)('removes the managed writer summary request from %s takeover handoffs', async directorMode => {
+  const f = directorFixture(), { studio, selection } = f;
+  await f.setup();
+  const s = studio.configure({ ...selection, directorMode, memoryEnabled: true,
+    memoryLongTermMode: 'table_db_takeover', tableDbConfig: { enabled: true } });
+  const { view } = studio.editTable({ ...s, sheetUid, cells: ['雨天'] }, 'addRow');
+  const { pending } = await studio.start({ ...selection, revision: view.revision, harness: 'antigravity' });
+  const text = readFileSync(join(f.handoff, pending!.handoffFile!), 'utf8');
+  expect(text).not.toContain('<memory_summary>');
+  expect(text).toContain('雨天');
+  expect(text).toContain('只续写一楼');
+  if (directorMode === 'thread') expect(f.sent.at(-1)).toContain('role=none harness=antigravity');
+  expect(studio.get(s).writerRole).toBe('story-writer');
+});
+
+it('aligns mid-story RUBY activation with the current ordinal and scopes bookmarks to the selected preset', async () => {
+  const f = directorFixture(), { studio, selection, cc } = f;
+  await f.setup();
+  await studio.bind(cc);
+  await studio.start(cc);
+  f.finish(cc.thread, '雾中靠岸');
+  const saved = await studio.sync(cc);
+  const config = studio.analyzerConfig({ ...saved, json: JSON.stringify({ presets: [
+    { id: 'first', tasks: [rubyTask, { ...rubyTask, id: 2, cyclePositions: [2], displayName: '双数楼层' }] },
+    { id: 'second', tasks: [rubyTask] },
+  ] }) }, false);
+  const s = studio.configure({ ...selection, revision: config.revision, directorMode: 'subagent', analyzerSettings: { enabled: true } });
+  expect(studio.view(s).dueBackground.rubyDueNames).toEqual(['双数楼层']);
+  const job = (await studio.runStart(s)).backgroundJob!;
+  expect(job.targetOrdinal).toBe(2);
+  nativeResult(f, job.key, '已抵达旧港。');
+  await studio.syncBackground(selection);
+  expect(studio.view(studio.get(s)).dueBackground.rubyDueCount).toBe(0);
+  const next = studio.configure({ ...selection, revision: studio.get(s).revision, analyzerSettings: { activePresetId: 'second' } });
+  expect(studio.view(next).dueBackground.rubyDueNames).toEqual(['行踪']);
+  const manual = studio.configure({ ...selection, revision: next.revision, analyzerSettings: { autoTrigger: false } });
+  expect(studio.view(manual).dueBackground.rubyDueCount).toBe(0);
+  expect((await studio.runStart({ ...manual, taskId: 1, force: true })).backgroundJob?.taskId).toBe(1);
+});
+
+it('uses reader content coordinates and protects header row zero and row ID column zero', async () => {
+  const { dir, cc } = fixture(), { call } = api(dir);
+  const first = await call('tabledb.addRow', { ...cc, sheetUid, cells: ['北岸'] });
+  const second = await call('tabledb.addRow', { ...first.view, sheetUid, cells: ['南岸'] });
+  const cell = { ...second.view, sheetUid, rowIndex: 2, colIndex: 1, value: '东岸' };
+  await expect(call('tabledb.updateCell', { ...cell, colIndex: 0 })).rejects.toThrow(/单元格/);
+  await expect(call('tabledb.deleteRow', { ...cell, rowIndex: 0 })).rejects.toThrow(/数据行/);
+  const edited = await call('tabledb.updateCell', cell);
+  const rows = edited.tabledb.state.sheets[sheetUid].content.slice(1);
+  expect(rows.map((r: string[]) => r.slice(0, 2))).toEqual([['1', '北岸'], ['2', '东岸']]);
+  const deleted = await call('tabledb.deleteRow', { ...edited.view, sheetUid, rowIndex: 1 });
+  expect(deleted.tabledb.state.sheets[sheetUid].content.slice(1)).toEqual([rows[1]]);
+});
+
+it('filters keyword misses from both due counts and automatic RUBY dispatch', async () => {
+  const { dir, cc, sent } = fixture(), { call } = api(dir);
+  const task = { ...rubyTask, keywordScanEnabled: true, keywordScanKeywords: ['不存在的关键词'] };
+  const imported = await call('analyzer.importConfig', { ...cc, json: JSON.stringify({ tasks: [task] }) });
+  const s = await call('story.configure', { ...imported.view, analyzerSettings: { enabled: true } });
+  expect(s.dueBackground.rubyDueCount).toBe(0);
+  expect(await call('analyzer.runStart', s)).toMatchObject({ skipped: true });
+  const match = await call('analyzer.importConfig', { ...s, json: JSON.stringify({ tasks: [
+    { ...task, keywordScanKeywords: ['望向水面'] }] }) });
+  expect(match.view.dueBackground.rubyDueNames).toEqual(['行踪']);
+  expect(sent).toHaveLength(0);
 });
