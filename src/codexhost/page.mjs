@@ -138,6 +138,7 @@ const JOBS = new Map([
   ['qrf_plan', { doing: '正在规划本轮剧情细纲（QRF）…', api: '正在通过外部 API 规划剧情细纲…', name: '剧情细纲规划' }],
   ['ruby_analyze', { doing: '正在整理周期档案（RUBY）…', api: '正在通过外部 API 整理周期档案…', name: '周期档案整理' }],
   ['image_gen', { doing: '配图助手正在作画…', name: '配图' }],
+  ['helper_gen', { doing: '酒馆助手脚本正在请求生成…', api: '正在通过外部 API 为酒馆助手生成…', name: '酒馆助手生成' }],
 ]);
 // Image agents: a light model on a harness whose own image tool draws the picture.
 const IMAGE_HANDS = [['antigravity', 'Antigravity（generate_image）'], ['codex', 'Codex（image_gen）']];
@@ -1037,7 +1038,11 @@ const SANDBOX_READY = 'ts-sandbox-ready'; // shell -> reader: the shell is up an
 const BRIDGE_SYNC = 'ts:bridge-sync'; // reader -> shell: the read-only snapshot, with the token
 const BRIDGE_ACT = 'ts:bridge-act'; // card -> shell: an action request
 const CARD_SYNC = 'tavern:statSync'; // shell -> card: the snapshot, never the token
-const BRIDGE_ACTIONS = new Set(['setInput', 'selectGreeting', 'updateStat', 'setVar', 'review']);
+const BRIDGE_ACTIONS = new Set(['setInput', 'selectGreeting', 'updateStat', 'setVar', 'review', 'rpc']);
+// A helper's call to the reader (generation, persisted variables, messages, worldbooks, presets, events).
+// No user activation: the reader checks each call against the story's own helper switches.
+const BRIDGE_RPC_CHARS = 1024 * 1024;
+const BRIDGE_DOWN = ['ts:rpc-result', 'ts:call', 'ts:event', 'ts:gen-result', 'ts:vars'];
 const BRIDGE_INPUT_CHARS = 4000;
 const BRIDGE_VALUE_CHARS = 64 * 1024; // one action's JSON, checked in the shell and again in the reader
 const BRIDGE_PATCH_OPS = 200;
@@ -1045,6 +1050,7 @@ const BRIDGE_BLOCKED = '安全边界禁止自动发送';
 const FILL_FLASH_MS = 1600;
 
 const bridgeOn = (story) => richOn(story) && story?.richBridgeEnabled === true;
+const accessOf = (story) => (isPlainObject(story?.helperAccess) ? story.helperAccess : {});
 
 // JSON for an inline <script>: nothing in it can close the element or open an HTML comment.
 const scriptJson = (value) => JSON.stringify(value ?? null)
@@ -1067,10 +1073,19 @@ function randomToken() {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-function sandboxPolicy(scripts) {
-  return "default-src 'none'; style-src 'unsafe-inline'; "
-    + `script-src ${scripts}; img-src data:; font-src data:; connect-src 'none'; `
+export function sandboxPolicy(scripts, hosts = []) {
+  // Opt-in per story: https hosts the story listed may serve scripts, styles, fonts, pictures and fetches.
+  const net = hosts.map((host) => ` https://${host}`).join('');
+  return `default-src 'none'; style-src 'unsafe-inline'${net}; `
+    + `script-src ${scripts}${net}; img-src data:${net}; font-src data:${net}; connect-src ${net ? net.trim() : "'none'"}; `
     + "frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
+}
+
+// Hostnames as the backend validated them: letters, digits, dots and hyphens, with an optional leading *.
+const NET_HOST = /^(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+export function networkHosts(snapshot) {
+  const access = objOf(snapshot?.helperAccess);
+  return access.network === true ? list(access.networkHosts).filter((h) => typeof h === 'string' && NET_HOST.test(h)).slice(0, 32) : [];
 }
 
 // The CSP is always the first element in <head>, ahead of anything else in the document.
@@ -1165,7 +1180,9 @@ function sandboxBridgeRelay() {
     + 'function touched(){var u=navigator.userActivation;return !u||u.isActive===true;}'
     + `function clean(v){try{var s=JSON.stringify(v);if(typeof s!=="string"||s.length>${BRIDGE_VALUE_CHARS})return;return JSON.parse(s);}catch(e){}}`
     + 'function text(v,n){return String(v==null?"":v).slice(0,n);}'
+    + `function big(v){try{var s=JSON.stringify(v);if(typeof s!=="string"||s.length>${BRIDGE_RPC_CHARS})return;return JSON.parse(s);}catch(e){}}`
     + 'function pack(a,d){var v;'
+    + 'if(a==="rpc"){v=big({id:d.id,method:d.method,params:d.params});return v&&typeof v.method==="string"&&typeof v.id==="number"?v:null;}'
     + 'if(a==="review")return clean({kind:d.kind,value:d.value,request:d.request,revision:d.revision});'
     + `if(a==="setInput")return{text:text(d.text,${BRIDGE_INPUT_CHARS * 2})};`
     + 'if(a==="selectGreeting"){v=Number(d.index);return v>=0&&v<1000&&Math.floor(v)===v?{index:v}:null;}'
@@ -1179,10 +1196,11 @@ function sandboxBridgeRelay() {
     + 'if(e.source===parent){if(d.token!==t||!f)return;'
     + 'if(d.type==="ts:compose")f.contentWindow.postMessage({type:d.type,payload:d.payload},"*");'
     + 'if(d.type==="ts:review-result")f.contentWindow.postMessage({type:d.type,request:d.request,error:d.error},"*");'
+    + `if(${j(BRIDGE_DOWN)}.indexOf(d.type)>=0)f.contentWindow.postMessage({type:d.type,payload:d.payload},"*");`
     + `if(d.type===${j(BRIDGE_SYNC)}&&d.payload&&typeof d.payload==="object"){snap=d.payload;down();}return;}`
     + 'if(!f||e.source!==f.contentWindow)return;'
     + `if(d.type===${j(BRIDGE_ACT)}){a=d.action;d=d.payload;}else a=typeof d.type==="string"&&own(legacy,d.type)?legacy[d.type]:"";`
-    + 'if(typeof a!=="string"||!own(acts,a)||!d||typeof d!=="object"||(a!=="review"&&!touched()))return;'
+    + 'if(typeof a!=="string"||!own(acts,a)||!d||typeof d!=="object"||(a!=="review"&&a!=="rpc"&&!touched()))return;'
     + `p=pack(a,d);if(p)parent.postMessage({type:${j(SANDBOX_BRIDGE)},token:t,action:a,payload:p},"*");});`
     + 'if(f)f.addEventListener("load",down);'
     + `parent.postMessage({type:${j(SANDBOX_READY)},token:t},"*");`;
@@ -1245,8 +1263,28 @@ function sandboxBridgeShim(snapshot) {
 // plus an async wrapper so a thrown error or a rejected top-level await never stops the card.
 // "</script" and "<!--" are the only sequences that can end or derail a script element; inside
 // strings, templates, regexes and comments the escaped forms mean the same characters.
+// Tavern Helper scripts are ES modules; here they run inside an async function, where a static import is a
+// syntax error. Each top-level import of an absolute https URL becomes the same binding from await import().
+// Whether the URL loads depends on the story's network switch (and on the page hosting the reader).
+export function dynamicImports(code) {
+  const url = '[\'"](https:\\/\\/[^\'"\\s]+)[\'"]';
+  const binds = (spec) => spec.trim().replace(/\s+as\s+/g, ': ');
+  let n = 0;
+  return code.replace(new RegExp(`^[ \\t]*import\\s+([^'";]+?)\\s+from\\s+${url}[ \\t]*;?`, 'gm'), (all, clause, href) => {
+    const m = /^(?:([\w$]+)\s*,?\s*)?(?:\*\s+as\s+([\w$]+)|\{([^}]*)\})?$/.exec(clause.trim());
+    if (!m) return all;
+    const mod = `(await import(${JSON.stringify(href)}))`;
+    const ref = `__tsImport${n++}`;
+    const parts = [`const ${ref}=${mod};`];
+    if (m[1]) parts.push(`const ${m[1]}=${ref}.default;`);
+    if (m[2]) parts.push(`const ${m[2]}=${ref};`);
+    if (m[3] && m[3].trim()) parts.push(`const {${binds(m[3])}}=${ref};`);
+    return parts.join('');
+  }).replace(new RegExp(`^[ \\t]*import\\s*${url}[ \\t]*;?`, 'gm'), (_all, href) => `await import(${JSON.stringify(href)});`);
+}
+
 function helperScriptTag(script, nonceAttr, index) {
-  const code = String(script?.content ?? '').replace(/<\/(script)/gi, '<\\/$1').replace(/<!--/g, '<\\!--');
+  const code = dynamicImports(String(script?.content ?? '')).replace(/<\/(script)/gi, '<\\/$1').replace(/<!--/g, '<\\!--');
   const label = scriptJson(str(script?.name) || str(script?.id) || '助手脚本');
   // A lexical scope keeps each script's identity across awaits and later callbacks.
   const scope = HELPER_RUNTIME ? `const {TavernHelper,getScriptId,getScriptName,getScriptInfo,replaceScriptInfo,getButtonEvent,
@@ -1280,7 +1318,9 @@ function buildSandboxDoc(rawHtml, { token, allowCardScripts, ink, bridge = null 
   const tone = ink === 'light' ? 'light' : 'dark';
   const markup = String(rawHtml ?? '').replace(/<base\b[^>]*>/gi, '');
   const nonce = allowCardScripts ? '' : randomToken();
-  const policy = sandboxPolicy(allowCardScripts ? "'unsafe-inline'" : `'nonce-${nonce}'`);
+  // Only frames that run scripts with the bridge on may reach the hosts a story allowed.
+  const hosts = allowCardScripts && bridge ? networkHosts(bridge.snapshot) : [];
+  const policy = sandboxPolicy(allowCardScripts ? "'unsafe-inline'" : `'nonce-${nonce}'`, hosts);
   const nonceAttr = nonce ? ` nonce="${nonce}"` : '';
   const helpers = bridge
     ? `<script${nonceAttr}>${sandboxBridgeShim(bridge.snapshot)}</script>`
@@ -1490,6 +1530,14 @@ export function mount(container, api, context) {
   const helperStage = h('div', {});
   helperPanel.append(helperTitle, helperActions, helperReview, helperStage);
   let resident = null, proposal = null;
+  // Helper calls into the reader: the resident's answers to the reader's own calls, globals it shared,
+  // generation requests waiting for their job, and the persisted variable scopes plates start from.
+  const helperCalls = new Map();
+  const helperGlobals = new Set();
+  const helperGens = new Map();
+  let helperCallSeq = 0;
+  let helperVars = null;
+  let helperQueue = Promise.resolve();
   root.append(header, scroller, helperPanel, dock, sheet, deskLayer, live);
   container.replaceChildren(root);
   let reading = { ...READING_DEFAULT };
@@ -2056,7 +2104,13 @@ export function mount(container, api, context) {
     const failed = completed?.ok === false || Boolean(str(completed?.error));
     let text = '';
     let tone = 'info';
-    if (job.kind === 'qrf_plan') {
+    if (job.kind === 'helper_gen') {
+      helperGenEnded(job, view, completed);
+      if (!ours && (completed?.ok === false || str(completed?.error))) {
+        tone = 'error';
+        text = `酒馆助手的生成没有完成：${str(completed?.error) || '请在执行日志里查看原因。'}`;
+      }
+    } else if (job.kind === 'qrf_plan') {
       state.qrfAsk = null;
       const plan = planOf(view);
       // A plan written by this job, whether bg.sync or another read noticed the end first.
@@ -2232,6 +2286,7 @@ export function mount(container, api, context) {
   // attach to a different story, script set or grant.
   function stopAssistant() {
     proposal?.finish('助手已关闭。');
+    for (const [id, waiting] of helperCalls) if (waiting.token === resident?.token) { helperCalls.delete(id); waiting.reject('助手已关闭。'); }
     if (resident) {
       sandboxFrames.delete(resident.token);
       bridgeFrames.delete(resident.token);
@@ -2244,18 +2299,22 @@ export function mount(container, api, context) {
 
   function assistantKey(story) {
     return JSON.stringify([story.id, story.helperKey, story.cardId, story.presetId, story.personaId,
-      story.player, story.name, story.lorebookIds, story.embeddedLorebook?.enabled]);
+      story.player, story.name, story.lorebookIds, story.embeddedLorebook?.enabled, story.helperAccess ?? null]);
   }
 
   function syncAssistant() {
     const story = state.story;
     if (proposal && !proposal.saving && (proposal.revision !== story?.revision ||
         !sandboxFrames.has(proposal.token))) proposal.finish('周目已更新。');
-    if (!story || state.loading || state.view !== 'reader' || !bridgeOn(story) ||
-        !story.helperKey || !story.helperScriptSummary?.enabledCount) {
+    const away = state.view !== 'reader';
+    if (!story || state.loading || (away && !(accessOf(story).keepAlive && resident?.storyId === story.id)) ||
+        !bridgeOn(story) || !story.helperKey || !story.helperScriptSummary?.enabledCount) {
       if (resident) stopAssistant();
       return;
     }
+    // Kept alive while another view is open: out of sight, scripts and timers still running.
+    helperPanel.hidden = away;
+    if (away) return;
     if (resident?.key !== assistantKey(story)) {
       helperPanel.open = false;
       startAssistant(false);
@@ -2265,7 +2324,7 @@ export function mount(container, api, context) {
   function startAssistant(expanded) {
     stopAssistant();
     const story = state.story;
-    const slot = resident = { token: randomToken(), key: assistantKey(story), expanded, revision: story.revision };
+    const slot = resident = { token: randomToken(), key: assistantKey(story), expanded, revision: story.revision, storyId: story.id };
     helperPanel.hidden = false;
     helperTitle.textContent = '酒馆助手 · 正在加载…';
     helperActions.append(
@@ -2300,6 +2359,8 @@ export function mount(container, api, context) {
     } while (offset < bytes.length);
     const { scripts, ...resources } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
     if (scripts.length !== story.helperScriptSummary.enabledCount) throw Error('助手清单已更新。');
+    helperVars = isPlainObject(resources.variables) ? resources.variables : null;
+    helperGlobals.clear();
     const { token } = slot, floorIndex = lastIndex(state.story);
     const snapshot = { ...bridgeBase(state.story).base, floorIndex };
     const frame = h('iframe', { class: 'ts-sandbox-frame', title: '酒馆助手脚本', sandbox: 'allow-scripts',
@@ -2407,6 +2468,8 @@ export function mount(container, api, context) {
         userName: str(story.player),
         greetingIndex: greetingAt(story),
         greetingCount: greetingTotal(story),
+        helperAccess: objOf(story.helperAccess),
+        jsonKeys: list(story.helperJsonKeys),
       };
       hit = { base, key: JSON.stringify(base) };
       snapshots.set(story, hit);
@@ -2471,7 +2534,8 @@ export function mount(container, api, context) {
       return;
     }
     if (!BRIDGE_ACTIONS.has(data.action) || !isPlainObject(data.payload)) return;
-    if (data.action === 'review') reviewRequest(data, frame, story);
+    if (data.action === 'rpc') void helperRpc(data, frame, slot);
+    else if (data.action === 'review') reviewRequest(data, frame, story);
     else if (data.action === 'setInput') bridgeInput(story, data.payload);
     else if (data.action === 'selectGreeting') bridgeGreeting(story, data.payload);
     else if (data.action === 'updateStat') bridgeStat(story, data.payload);
@@ -2608,6 +2672,244 @@ export function mount(container, api, context) {
     } finally {
       bridgeBusy = false;
       if (!disposed) render();
+    }
+  }
+
+  // ---------- helper calls (rpc): every call is checked against the story's own helper switches
+
+  const SCOPE_NAMES = { chat: '聊天', message: '消息', preset: '预设' };
+
+  function postFrame(frame, token, type, payload) {
+    try { frame?.contentWindow?.postMessage({ type, token, payload }, '*'); } catch { /* the frame is on its way out */ }
+  }
+
+  function broadcastHelpers(type, payload, except) {
+    for (const [token, slot] of bridgeFrames) {
+      if (token !== except && slot.storyId === state.story?.id) postFrame(sandboxFrames.get(token), token, type, payload);
+    }
+  }
+
+  // The reader's own call into the resident: the request hook and calls on its shared globals.
+  function callResident(method, params, timeout = 4000) {
+    const slot = resident;
+    if (!slot?.frame) return Promise.reject(Error('常驻助手没有载入。'));
+    const id = ++helperCallSeq;
+    return new Promise((resolve, reject) => {
+      const timer = win.setTimeout(() => { helperCalls.delete(id); reject(Error('常驻助手没有及时回应。')); }, timeout);
+      helperCalls.set(id, { token: slot.token,
+        resolve: (value) => { win.clearTimeout(timer); resolve(value); },
+        reject: (error) => { win.clearTimeout(timer); reject(Error(error)); } });
+      postFrame(slot.frame, slot.token, 'ts:call', { id, method, params });
+    });
+  }
+
+  // One write at a time, each against the story as it is when its turn comes.
+  function helperSerial(fn) {
+    const run = helperQueue.then(fn, fn);
+    helperQueue = run.catch(() => {});
+    return run;
+  }
+
+  function helperSave(method, extra) {
+    return helperSerial(async () => {
+      const story = state.story;
+      if (!story || !bridgeOn(story)) throw Error('本故事没有启用酒馆助手。');
+      if (held(story) || state.busy || state.stateEdit) throw Error('书房正忙，脚本的改动没有保存。');
+      const base = quietRevision?.id === story.id && quietRevision.to === story.revision ? quietRevision.from : story.revision;
+      const before = displayKey(story);
+      bridgeBusy = true;
+      try {
+        const { view: result, seq } = await call(method, { id: story.id, revision: story.revision, ...extra });
+        const view = viewIn(result);
+        if (view && !disposed && state.story?.id === story.id) {
+          const quiet = displayKey(view) === before;
+          if (applyView(view, seq) && quiet) quietRevision = { id: view.id, from: base, to: view.revision };
+        }
+        return result;
+      } finally {
+        bridgeBusy = false;
+        if (!disposed) render();
+      }
+    });
+  }
+
+  // A write the story did not allow directly waits for the reader's own confirmation in the assistant panel.
+  function helperConfirm(token, title, detail) {
+    if (resident?.token !== token) return Promise.reject(Error('请在「酒馆助手权限」里允许脚本直接写入，或从常驻助手提交。'));
+    if (proposal) return Promise.reject(Error('已有一项修改等待确认。'));
+    return new Promise((resolve, reject) => {
+      const item = proposal = { revision: state.story.revision, token, saving: false, previous: helperTitle.textContent,
+        finish(error) {
+          if (proposal !== item) return;
+          win.clearTimeout(item.timer);
+          proposal = null;
+          helperReview.replaceChildren();
+          helperTitle.textContent = item.previous;
+          if (error) reject(Error(error));
+          else resolve(true);
+        } };
+      item.timer = win.setTimeout(() => item.finish('修改已过期。'), 110000);
+      helperTitle.textContent = '酒馆助手 · 待确认 · ' + title;
+      helperPanel.open = true;
+      helperReview.replaceChildren(h('strong', { text: title }), h('pre', { text: [...detail].slice(0, 20000).join('') }),
+        h('button', { type: 'button', class: 'ts-mini', text: '拒绝修改', onclick: () => item.finish('已拒绝修改。') }),
+        h('button', { type: 'button', class: 'ts-mini', text: '确认写入', onclick: () => item.finish() }));
+    });
+  }
+
+  const reviewedUnless = async (token, title, detail) =>
+    accessOf(state.story).directWrite ? {} : (await helperConfirm(token, title, detail), { reviewed: true });
+
+  function messageTitle(change) {
+    const c = objOf(change);
+    if (c.op === 'delete') return `删除 ${list(c.ids).length} 条消息`;
+    if (c.op === 'create') return `新建 ${list(c.messages).length} 条消息`;
+    return `修改第 ${intOf(c.id, 0)} 条消息`;
+  }
+
+  async function helperRpc({ token, payload }, frame, slot) {
+    const { id, method, params } = payload;
+    if (method === 'callResult') {
+      const waiting = helperCalls.get(params?.id);
+      if (waiting && waiting.token === token) {
+        helperCalls.delete(params.id);
+        if (params.error) waiting.reject(String(params.error));
+        else waiting.resolve(params.result);
+      }
+      return;
+    }
+    if (byteLength(JSON.stringify(payload)) > BRIDGE_RPC_CHARS) return;
+    let result, error;
+    try {
+      result = await helperDo(String(method), objOf(params), token, slot);
+    } catch (failure) {
+      error = errorText(failure);
+    }
+    if (Number.isSafeInteger(id) && id > 0) postFrame(frame, token, 'ts:rpc-result', { id, result, error });
+  }
+
+  async function helperDo(method, p, token, slot) {
+    const story = state.story;
+    const access = accessOf(story);
+    switch (method) {
+      case 'emit':
+        if (typeof p.name === 'string' && p.name.length <= 200) broadcastHelpers('ts:event', { name: p.name, args: list(p.args) }, token);
+        return true;
+      case 'global':
+        if (slot.resident && typeof p.name === 'string' && p.name.length <= 120) {
+          helperGlobals.add(p.name);
+          broadcastHelpers('ts:event', { global: p.name }, token);
+        }
+        return true;
+      case 'globalReady':
+        return !slot.resident && helperGlobals.has(p.name);
+      case 'resident':
+        if (slot.resident || !helperGlobals.has(p.name)) throw Error('常驻助手没有提供这个全局对象。');
+        return callResident('global', { name: p.name, path: list(p.path), args: list(p.args) }, 15000);
+      case 'request': {
+        if (!access.requestHook && !access.generate) throw Error('本故事没有允许脚本读取请求。');
+        const params = isDirectorMode(story) ? directorParams(story, currentHand(), {}) : selection({});
+        return invoke('helper.request', { ...params, input: str(p.input) });
+      }
+      case 'generate': {
+        if (!access.generate) throw Error('本故事没有允许脚本发起生成。');
+        if (held(story) || state.busy) throw Error('书房正忙，稍后再试。');
+        if (jobOf(story)) throw Error('已有后台任务在运行，稍后再试。');
+        const result = await helperSave('helper.generate', { messages: p.messages, request: str(p.request) });
+        const job = jobOf(viewIn(result));
+        if (job) {
+          helperGens.set(job.key, { token, request: str(p.request) });
+          scheduleBgPoll(400);
+        }
+        return { key: job?.key ?? '' };
+      }
+      case 'stopGenerate': {
+        const job = jobOf(story);
+        if (!job || job.kind !== 'helper_gen' || (p.request && job.helperRequest !== p.request)) return false;
+        const { view: result, seq } = await call('bg.stop', { id: story.id, key: job.key });
+        const view = viewIn(result);
+        if (view) applyView(view, seq);
+        render();
+        return true;
+      }
+      case 'store': {
+        const scope = str(p.scope);
+        const library = ['global', 'character', 'script', 'extension'].includes(scope);
+        if (!library && !SCOPE_NAMES[scope]) throw Error('变量作用域无效。');
+        const extra = library ? {} : await reviewedUnless(token, `写入${SCOPE_NAMES[scope]}变量`, JSON.stringify(p.value, null, 2));
+        await helperSave('helper.store', { scope, scopeId: p.scopeId, messageId: p.messageId, value: p.value, ...extra });
+        const key = scope === 'message' ? `message:${intOf(p.messageId, -1)}`
+          : scope === 'script' || scope === 'extension' ? `${scope}:${str(p.scopeId)}` : scope;
+        if (library || scope === 'message') {
+          const value = objOf(p.value);
+          if (scope === 'message') delete value.stat_data;
+          if (helperVars) {
+            const [name, sub] = key.split(/:(.*)/s);
+            helperVars = sub === undefined ? { ...helperVars, [name]: value }
+              : { ...helperVars, [name]: { ...objOf(helperVars[name]), [sub]: value } };
+          }
+          broadcastHelpers('ts:vars', { key, value }, token);
+        }
+        return true;
+      }
+      case 'messages': {
+        const extra = await reviewedUnless(token, messageTitle(p.change), JSON.stringify(p.change, null, 2));
+        await helperSave('helper.messages', { change: p.change, ...extra });
+        return true;
+      }
+      case 'worldbook': {
+        const op = str(p.op);
+        const title = op === 'bind' ? '更换本故事绑定的世界书' : op === 'delete' ? `删除世界书「${str(p.name)}」`
+          : `${op === 'create' ? '新建' : '改写'}世界书「${str(p.name)}」`;
+        const extra = await reviewedUnless(token, title, JSON.stringify(op === 'bind' ? { primary: p.primary, additional: p.additional }
+          : list(p.entries).map((e) => ({ name: objOf(e).name, keys: objOf(objOf(e).strategy).keys, content: objOf(e).content })), null, 2));
+        await helperSave('helper.worldbook', { ...p, ...extra });
+        return true;
+      }
+      case 'preset': {
+        const op = str(p.op);
+        const title = op === 'load' ? `改用预设「${str(p.name)}」` : op === 'delete' ? `删除预设「${str(p.name)}」`
+          : `${op === 'create' ? '新建' : '改写'}预设「${str(p.name)}」`;
+        const extra = await reviewedUnless(token, title, JSON.stringify(p.preset ?? { name: p.name }, null, 2));
+        await helperSave('helper.preset', { ...p, ...extra });
+        return true;
+      }
+      default:
+        throw Error('不支持的助手调用。');
+    }
+  }
+
+  // A finished generation goes back to the frame that asked for it (or the resident, if that frame is gone).
+  function helperGenEnded(job, view, completed) {
+    const asked = helperGens.get(job.key);
+    helperGens.delete(job.key);
+    const token = asked && sandboxFrames.has(asked.token) ? asked.token : resident?.token;
+    const request = asked?.request ?? str(job.helperRequest);
+    if (!token || !request) return;
+    const send = (text, error) => postFrame(sandboxFrames.get(token), token, 'ts:gen-result', { request, text, error });
+    const failed = completed?.ok === false || Boolean(str(completed?.error));
+    if (failed || job.stopping) {
+      send(undefined, str(completed?.error) || (job.stopping ? '生成已停止。' : '生成没有完成。'));
+      return;
+    }
+    invoke('helper.generateResult', { id: view.id, key: job.key })
+      .then((answer) => send(str(answer?.text)), (error) => send(undefined, errorText(error)));
+  }
+
+  // Before a turn is sent: the resident's hooks see the real request and may rewrite it. Any failure or a
+  // slow script sends the request as it was, and says so.
+  async function hookedParams(story, params, regenerate) {
+    if (!accessOf(story).requestHook || !resident?.frame || !bridgeOn(story)) return params;
+    try {
+      const request = await invoke('helper.request', { ...params, ...(regenerate ? { regenerate: true } : {}) });
+      const parts = await callResident('hookRequest', { parts: request.parts, regenerate }, 5000);
+      if (!Array.isArray(parts) || !parts.length) return params;
+      const same = parts.length === request.parts.length
+        && parts.every((part, i) => part?.role === request.parts[i].role && part?.content === request.parts[i].content);
+      return same ? params : { ...params, promptParts: parts };
+    } catch (error) {
+      announce('酒馆助手没有改写这次请求：' + errorText(error));
+      return params;
     }
   }
 
@@ -2872,7 +3174,8 @@ export function mount(container, api, context) {
     const directed = isDirectorMode(story);
     const planned = directed && planOf(story) ? '，带着本轮细纲' : '';
     return act(async () => {
-      const params = directed ? directorParams(story, hand, { input: text }) : selection({ input: text });
+      const plain = directed ? directorParams(story, hand, { input: text }) : selection({ input: text });
+      const params = await hookedParams(story, plain, false);
       const { view, seq } = await call('start', params);
       draftBox.value = '';
       state.drafts.delete(story.id);
@@ -3123,6 +3426,7 @@ export function mount(container, api, context) {
         const { id, revision, harness, thread } = selection();
         params = { id, revision, harness, thread };
       }
+      params = await hookedParams(story, params, true);
       const { view, seq } = await call('regenerate', params);
       applyView(view, seq);
       pendingScroll = 'bottom';
@@ -5812,6 +6116,7 @@ export function mount(container, api, context) {
         bridge: bridge ? {
           snapshot: { ...bridgeBase(bridge.story).base, floorIndex },
           scripts: bridge.story.helperKey ? [] : activeHelpers(bridge.story),
+          resources: helperVars ? { variables: helperVars } : {},
         } : null,
       }),
     });
@@ -8332,7 +8637,45 @@ export function mount(container, api, context) {
         }))),
         h('p', { class: 'ts-hint', text: on ? '启用的脚本会在每个美化面板载入前依次运行，单条出错不影响面板显示。' : '开启受限交互桥接之后，勾选的脚本才会在美化面板里运行。' }),
       ] : null,
-      counts ? h('p', { class: 'ts-hint', text: counts }) : null);
+      counts ? h('p', { class: 'ts-hint', text: counts }) : null,
+      on && isPlainObject(story.helperAccess) ? accessPart(story) : null);
+  }
+
+  // Per-story switches that bring the helper closer to the original Tavern Helper. Each is off until chosen.
+  const ACCESS_ROWS = [
+    ['generate', '允许脚本发起生成', '脚本的 generate() / generateRaw() 会作为后台任务交给本故事的后台执行方（导演或外部 API），结果交还脚本，不写入楼层。'],
+    ['requestHook', '允许脚本改写发送前的请求', '每次续写或重抽前，常驻助手的钩子会拿到真实请求并可增删改；5 秒内没有回应就按原样发送。'],
+    ['directWrite', '允许脚本直接写入', '聊天变量、消息变量、消息增删改、世界书和预设的写入不再逐条弹出确认。全局、角色和脚本变量总是直接保存。'],
+    ['toolCalls', '允许脚本注册的工具被调用', '脚本发起的生成里，模型可以按文本协议调用脚本注册的函数工具，最多 5 轮。主线续写不经过工具。'],
+    ['keepAlive', '离开书房时保持常驻助手运行', '切到其他页面时不关闭常驻助手；整个阅读器关闭后脚本仍会停止。'],
+    ['hostDom', '仿照原版酒馆的页面结构', '在脚本的页面里放一份只读的 #chat .mes 结构和 #send_textarea，供按原版选择器查找的脚本使用。'],
+    ['network', '允许从下列网址加载模块和资源', '脚本可以从列出的 https 网址加载 ES 模块、样式、字体、图片并发起请求。宿主页面自身的安全策略仍可能拦截。'],
+  ];
+
+  function accessPart(story) {
+    const access = { generate: false, directWrite: false, requestHook: false, toolCalls: false, network: false,
+      networkHosts: [], hostDom: false, keepAlive: false, ...story.helperAccess };
+    const save = (patch, message, focus) => {
+      if (state.busy) return;
+      story.helperAccess = { ...access, ...patch };
+      focusNext = focus;
+      configure({ helperAccess: story.helperAccess }, message);
+    };
+    const hosts = h('input', { type: 'text', class: 'ts-field', maxlength: '2000', 'data-focus': 'helper-hosts',
+      'aria-label': '允许的网址', placeholder: 'cdn.jsdelivr.net, esm.sh, *.example.com',
+      value: list(access.networkHosts).join(', ') });
+    return h('div', { class: 'ts-subdesk', role: 'group', 'aria-label': '酒馆助手权限' },
+      h('p', { class: 'ts-sub', text: '酒馆助手权限（每项默认关闭，只对本故事生效）' }),
+      h('div', { class: 'ts-entries' }, ACCESS_ROWS.map(([key, title, meta]) => toggleRow({
+        focus: `helper-access-${key}`, checked: access[key] === true, title, meta,
+        tags: [access[key] === true ? '已开启' : null],
+        onchange: (next) => save({ [key]: next }, `已${next ? '开启' : '关闭'}「${title}」，常驻助手会重新载入。`, `helper-access-${key}`),
+      }))),
+      access.network ? h('div', { class: 'ts-row' }, hosts,
+        h('button', { type: 'button', class: 'ts-mini', text: '保存网址', onclick: () => {
+          const list = hosts.value.split(/[\s,，]+/).map((x) => x.trim()).filter(Boolean);
+          save({ networkHosts: list }, list.length ? `已允许 ${list.length} 个网址。` : '已清空允许的网址。', 'helper-hosts');
+        } })) : null);
   }
 
   // Flips locally first, like lorebook entries, so the box does not flicker while the call runs.
