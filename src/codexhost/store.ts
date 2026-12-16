@@ -9,7 +9,7 @@ import { DEFAULT_TABLE_DATABASE_CONFIG, DEFAULT_PLOT_PLANNER_CONFIG, resolveTabl
   type MemoryLongTermMode, type TableDatabaseConfig, type PlotPlannerConfig, type PendingPlotPlan } from '../core/table-db-types.js';
 import { withHelperScriptIds } from '../core/helper-scripts.js';
 import { DEFAULT_EXTERNAL_API, normalizeExternalApi, type BackgroundExecutor, type ExternalApiSettings } from './external-api.js';
-import { ROLE_SLUG, type SubagentTier } from './roles.js';
+import { ROLE_SLUG, SUBAGENT_TIERS, type SubagentTier } from './roles.js';
 import { IMAGE_ID } from './images.js';
 
 export const harnesses = ['claude-code', 'antigravity', 'codex'] as const;
@@ -203,7 +203,20 @@ export type Library = {
   newStoryDefaults: NewStoryDefaults;
   writerDefaults: Partial<Record<Harness, WriterConfig>>;
   directorDefault?: WriterConfig & { harness: Harness };
+  // v0.9.3: the model background jobs (planning, tables, archive analysis) run on, per director harness.
+  backgroundModels: Partial<Record<Harness, WriterConfig>>;
+  /** The native subagent tier for background jobs when the director runs on Antigravity. */
+  backgroundTier?: SubagentTier;
 };
+
+/** Built-in background model where the director's own model is not used. Other harnesses reuse the director's. */
+export const BACKGROUND_DEFAULTS: Partial<Record<Harness, WriterConfig>> = {
+  antigravity: { model: 'gemini-4-carbon', thinking: 'low' },
+};
+export const BACKGROUND_TIER_DEFAULT: SubagentTier = 'flash';
+export function normalizeBackgroundTier(raw: unknown): SubagentTier | undefined {
+  return SUBAGENT_TIERS.includes(raw as SubagentTier) ? raw as SubagentTier : undefined;
+}
 
 // The per-story settings that can also be set once for every new story.
 export const STORY_DEFAULT_KEYS = [
@@ -304,7 +317,7 @@ export function readJson<T extends object>(file: string, warnings: string[], fal
 export function readLibrary(file: string, warnings: string[] = []): Library {
   const library = readJson<Library>(file, warnings, {
     externalApi: { ...DEFAULT_EXTERNAL_API }, helperScripts: [], imageGen: normalizeImageSettings(undefined),
-    newStoryDefaults: {}, writerDefaults: {},
+    newStoryDefaults: {}, writerDefaults: {}, backgroundModels: {},
     presets: [], lorebooks: [], regexScripts: [],
     personas: [{ id: 'default', name: '旅人', description: '' }], activePersonaId: 'default',
   }, data => !!data && Array.isArray(data.personas) && data.personas.length > 0 &&
@@ -321,6 +334,9 @@ export function readLibrary(file: string, warnings: string[] = []): Library {
   library.writerDefaults = normalizeWriterDefaults(library.writerDefaults);
   library.directorDefault = normalizeDirectorDefault(library.directorDefault);
   if (!library.directorDefault) delete library.directorDefault;
+  library.backgroundModels = normalizeWriterDefaults(library.backgroundModels);
+  library.backgroundTier = normalizeBackgroundTier(library.backgroundTier);
+  if (!library.backgroundTier) delete library.backgroundTier;
   for (const persona of library.personas) if (persona.avatar !== undefined && !IMAGE_ID.test(persona.avatar)) delete persona.avatar;
   try { library.externalApi = normalizeExternalApi(DEFAULT_EXTERNAL_API, library.externalApi ?? {}); }
   catch {

@@ -6487,7 +6487,7 @@ export function mount(container, api, context) {
       h('div', { class: 'ts-row-tools' },
         imageReady() ? h('button', {
           class: 'ts-ghost', type: 'button', 'data-focus': `${focus}-gen`, disabled: locked || !state.director,
-          title: state.director ? '派一个轻量子会话，用它自带的生图工具来画' : '要先在「调度」里启动酒馆导演',
+          title: state.director ? '另开一个子会话，用它自带的生图工具来画' : '要先在「调度」里启动酒馆导演',
           onclick: () => startImage(target), text: id ? '重新生成' : '生成头像',
         }) : null,
         h('span', { class: 'ts-pick' },
@@ -6542,7 +6542,7 @@ export function mount(container, api, context) {
     const sync = () => { save.disabled = state.busy || !dirty(); };
     const models = list(state.models.get(v.harness)).filter(isPlainObject);
     return part('配图与头像',
-      h('p', { class: 'ts-hint', text: '头像和楼层插画由酒馆导演派出的轻量子会话来画，它用所选后端自带的生图工具作图。作画期间这个故事暂停续写。' }),
+      h('p', { class: 'ts-hint', text: '头像和楼层插画由酒馆导演另开一个子会话来画，它用所选后端自带的生图工具作图。作画期间这个故事暂停续写。' }),
       fieldRow('作画后端', id('hand'), choice(id('hand'), 'image-hand', IMAGE_HANDS, v.harness, (value) => {
         const fallback = objOf(objOf(cfg.defaults)[value]);
         v.harness = value;
@@ -6550,11 +6550,11 @@ export function mount(container, api, context) {
         v.thinking = str(fallback.thinking);
         render();
       })),
-      fieldRow('轻量模型', id('model'), h('input', {
+      fieldRow('作画模型', id('model'), h('input', {
         id: id('model'), class: 'ts-field', value: v.model, autocomplete: 'off', 'data-focus': 'image-model',
-        list: models.length ? id('models') : null, placeholder: '留空用默认的轻量模型',
+        list: models.length ? id('models') : null, placeholder: `留空用内置默认 ${str(objOf(objOf(cfg.defaults)[v.harness]).model) || '模型'}`,
         oninput: (event) => { v.model = event.target.value; sync(); },
-      }), 'Antigravity 默认 gemini-4-carbon（低思考），Codex 默认 gpt-6-luna。'),
+      }), '没填时 Antigravity 用 gemini-4-carbon（低思考），Codex 用 gpt-6-luna。想换更省的模型，从列表里选或直接填模型 ID。'),
       models.length ? h('datalist', { id: id('models') }, models.map((m) => h('option', { value: str(m.id), text: str(m.label) || str(m.id) }))) : null,
       fieldRow('思考强度', id('thinking'), h('input', {
         id: id('thinking'), class: 'ts-field', value: v.thinking, autocomplete: 'off', 'data-focus': 'image-thinking',
@@ -8280,6 +8280,7 @@ export function mount(container, api, context) {
         : '当前后端还不支持在这里设定模型和新故事默认值，请更新酒馆书房后重新加载页面。' }),
       d ? writerDefaultsPart(d) : null,
       d ? directorDefaultsPart(d) : null,
+      d && isPlainObject(d.builtInBackground) ? backgroundPart(d) : null,
       d ? newStoryPart(d) : null,
       imagePart(),
       hasExternal ? h('section', { class: 'ts-part ts-exec' },
@@ -8290,12 +8291,14 @@ export function mount(container, api, context) {
   }
 
   // A model picker for one engine: the catalog's models, plus the saved one if the catalog lacks it.
-  function modelSelect(hand, value, focus, label, onchange) {
+  // fallback names what an empty choice means: { model, text } where model is the one it resolves to, if known.
+  function modelSelect(hand, value, focus, label, onchange, fallback) {
     const models = modelsOf(hand);
+    const builtIn = fallback ?? (hand === 'antigravity' ? { model: DEFAULT_DIRECTOR.model } : { text: '后端默认模型' });
     if (!models.length) {
       return h('input', {
         class: 'ts-field', value, autocomplete: 'off', spellcheck: 'false', 'aria-label': label, 'data-focus': focus,
-        placeholder: hand === 'antigravity' ? `留空用 ${DEFAULT_DIRECTOR.model}` : '留空用后端默认模型', disabled: state.busy,
+        placeholder: builtIn.model ? `留空用 ${builtIn.model}` : `留空用${builtIn.text}`, disabled: state.busy,
         onchange: (event) => onchange(event.target.value.trim()),
       });
     }
@@ -8303,15 +8306,16 @@ export function mount(container, api, context) {
       class: 'ts-choice', 'aria-label': label, 'data-focus': focus, disabled: state.busy,
       onchange: (event) => onchange(event.target.value),
     },
-    h('option', { value: '', text: hand === 'antigravity' ? `内置默认（${modelLabel(hand, DEFAULT_DIRECTOR.model)}）` : '后端默认模型' }),
+    h('option', { value: '', text: builtIn.model ? `内置默认（${modelLabel(hand, builtIn.model)}）` : builtIn.text }),
     models.map((m) => h('option', { value: m.id, text: m.label })),
     value && !findModel(hand, value) ? h('option', { value, text: `${shortModel(value)}（不在模型目录中）` }) : null);
     select.value = findModel(hand, value)?.id ?? value;
     return select;
   }
 
-  function thinkingSelect(hand, model, value, focus, onchange) {
-    const options = findModel(hand, model || (hand === 'antigravity' ? DEFAULT_DIRECTOR.model : ''))?.thinkingOptions ?? [];
+  function thinkingSelect(hand, model, value, focus, onchange, fallbackModel) {
+    const empty = fallbackModel ?? (hand === 'antigravity' ? DEFAULT_DIRECTOR.model : '');
+    const options = findModel(hand, model || empty)?.thinkingOptions ?? [];
     if (!options.length) return null;
     const select = h('select', {
       class: 'ts-choice', 'aria-label': '思考深度', 'data-focus': focus, disabled: state.busy,
@@ -8383,6 +8387,40 @@ export function mount(container, api, context) {
           onclick: () => saveDefaults({ director: null }, '默认导演配置已恢复内置值。', 'default-director-hand'),
           text: '恢复内置导演配置',
         }) : null));
+  }
+
+  // Background jobs (planning, table filling, archive analysis) run on the director's harness.
+  function backgroundPart(d) {
+    const saved = isPlainObject(d.background) ? d.background : {};
+    const builtIn = isPlainObject(d.builtInBackground) ? d.builtInBackground : {};
+    const rows = HANDS.map(({ id: hand, name }) => {
+      const mine = isPlainObject(saved[hand]) ? saved[hand] : {};
+      const model = str(mine.model);
+      const thinking = str(mine.thinking);
+      const fallbackModel = str(objOf(builtIn[hand]).model);
+      const fallback = fallbackModel ? { model: fallbackModel } : { text: '沿用导演的模型' };
+      const save = (next, message) => saveDefaults({ background: { [hand]: next } }, message, `background-model-${hand}`);
+      return h('div', { class: 'ts-slip-field' },
+        h('span', { class: 'ts-label', text: `导演在 ${name} 时` }),
+        h('div', { class: 'ts-inline' },
+          modelSelect(hand, model, `background-model-${hand}`, `${name} 后台任务模型`, (value) => {
+            const keeps = findModel(hand, value)?.thinkingOptions?.includes(thinking);
+            save({ model: value, thinking: keeps ? thinking : '' },
+              `${name} 后台任务改用${value ? ` ${modelLabel(hand, value)}` : fallbackModel ? `内置默认 ${modelLabel(hand, fallbackModel)}` : '导演的模型'}。`);
+          }, fallback),
+          thinkingSelect(hand, model, thinking, `background-thinking-${hand}`, (value) => save({ model, thinking: value },
+            `${name} 后台任务思考深度改为${value ? thinkingName(value) : '默认'}。`), fallbackModel)));
+    });
+    const tier = SUBAGENT_TIERS.some((t) => t.id === d.backgroundTier) ? d.backgroundTier : str(d.builtInBackgroundTier);
+    const tierPick = choice(`ts-bg-tier-${uid}`, 'background-tier', SUBAGENT_TIERS.map((t) => [t.id, t.id === d.builtInBackgroundTier ? `${t.short}（内置默认）` : t.short]), tier, (value) => {
+      saveDefaults({ backgroundTier: value }, `后台原生子代理档位改为${SUBAGENT_TIERS.find((t) => t.id === value)?.short ?? value}。`, 'background-tier');
+    });
+    tierPick.disabled = state.busy;
+    return part('后台任务模型',
+      h('p', { class: 'ts-hint', text: '剧情规划、填表、档案分析这些后台任务由导演另开会话去跑，用这里的模型。按导演所在的后端分别设定。' }),
+      rows,
+      fieldRow('Antigravity 原生子代理档位', `ts-bg-tier-${uid}`, tierPick,
+        '故事选了「原生子代理」方式、导演又在 Antigravity 上时，后台任务用这个档位。'));
   }
 
   function newStoryPart(d) {

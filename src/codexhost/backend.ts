@@ -33,7 +33,8 @@ import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrar
   MODEL_OPTION, resources, storeCard, storyDefaults, THREAD_ID, writeJson, writerMetadata,
   IMAGE_DEFAULTS, IMAGE_HARNESSES, normalizeImageSettings, type ImageTarget,
   type Card, type Candidate, type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig,
-  CONTEXT_LIMITS, SUMMARY_PROMPT_BYTES, UNKNOWN_TAG_MODES, STORY_DEFAULT_KEYS, type NewStoryDefaults } from './store.js';
+  CONTEXT_LIMITS, SUMMARY_PROMPT_BYTES, UNKNOWN_TAG_MODES, STORY_DEFAULT_KEYS, type NewStoryDefaults,
+  BACKGROUND_DEFAULTS, BACKGROUND_TIER_DEFAULT } from './store.js';
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
   readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
@@ -651,6 +652,20 @@ export class Studio {
         changes.directorDefault = { harness: target(d.harness), ...picked(d) };
       }
     }
+    if (v.background !== undefined) {
+      const background = { ...this.data.backgroundModels };
+      for (const [h, config] of Object.entries(record(v.background))) {
+        const key = target(h);
+        const next = config === null ? {} : picked(config);
+        if (next.model || next.thinking) background[key] = next;
+        else delete background[key];
+      }
+      changes.backgroundModels = background;
+    }
+    if (v.backgroundTier !== undefined) {
+      if (v.backgroundTier === null) changes.backgroundTier = undefined;
+      else changes.backgroundTier = subagentTier(v.backgroundTier as Story['subagentTier']);
+    }
     this.updateLibrary(changes);
     return this.defaultsView();
   }
@@ -660,7 +675,14 @@ export class Studio {
       story: Object.fromEntries(STORY_DEFAULT_KEYS.map(key => [key, this.data.newStoryDefaults[key] ?? builtIn[key]])),
       builtIn: Object.fromEntries(STORY_DEFAULT_KEYS.map(key => [key, builtIn[key]])),
       writers: this.data.writerDefaults, director: this.directorDefault(), builtInDirector: DEFAULT_DIRECTOR,
+      background: this.data.backgroundModels, builtInBackground: BACKGROUND_DEFAULTS,
+      backgroundTier: this.data.backgroundTier ?? BACKGROUND_TIER_DEFAULT, builtInBackgroundTier: BACKGROUND_TIER_DEFAULT,
     } };
+  }
+  // Background jobs: the model set in 通用设定, else the built-in one, else the director's own.
+  private backgroundModel(harness: Harness, director: { model?: string; thinking?: string }) {
+    const saved = this.data.backgroundModels[harness], builtIn = BACKGROUND_DEFAULTS[harness];
+    return { model: saved?.model ?? builtIn?.model ?? director.model, thinking: saved?.thinking ?? builtIn?.thinking ?? director.thinking };
   }
   async setupDirector(p: DirectorSetup) {
     const run = rpcRunner(this.run);
@@ -1496,7 +1518,8 @@ export class Studio {
       job.outputFile = key + '.out.md';
       const outFile = join(this.handoffDir, job.outputFile);
       if (lstatSync(outFile, { throwIfNoEntry: false })) throw Error('原生子代理输出文件已存在，拒绝覆盖。');
-      directive = `[TAVERN_SUBAGENT_DISPATCH] turnKey=${key} tier=${ag ? 'flash' : 'inherit'} taskFile=${taskFile} outFile=${outFile}\n` +
+      const tier = ag ? this.data.backgroundTier ?? BACKGROUND_TIER_DEFAULT : 'inherit';
+      directive = `[TAVERN_SUBAGENT_DISPATCH] turnKey=${key} tier=${tier} taskFile=${taskFile} outFile=${outFile}\n` +
         '请按 story-director 原生子代理模式派发分析子代理并写完立刻销毁，不要读取 taskFile 或 outFile，不要自行产出结果。';
     } else if (delegate) {
       job.writerTaskName = '酒馆配图-' + key.slice(0, 8);
@@ -1506,8 +1529,9 @@ export class Studio {
         '请按 story-director 规则直接派发该配图子会话，不要读取 taskFile，不要自行产出结果。';
     } else {
       job.writerTaskName = '酒馆分析-' + key.slice(0, 8);
+      const bg = this.backgroundModel(harness, director);
       directive = `[TAVERN_DISPATCH] turnKey=${key} role=story-analyzer harness=${harness}` +
-        ` model=${ag ? 'gemini-4-carbon' : director.model ?? 'default'} thinking=${ag ? 'low' : director.thinking ?? 'default'}` +
+        ` model=${bg.model ?? 'default'} thinking=${bg.thinking ?? 'default'}` +
         ` taskName=${job.writerTaskName} cwd=${this.workspaceDir} taskFile=${taskFile}\n` +
         '请按 story-director 规则直接派发该分析子会话，不要读取 taskFile，不要自行产出结果。';
     }
