@@ -1274,6 +1274,25 @@ function buildSandboxDoc(rawHtml, { token, allowCardScripts, ink, bridge = null 
     + `<script${nonceAttr}>${sandboxRelay(token, Boolean(bridge))}</script></body></html>`;
 }
 
+// Recovery is a separate RPC with its own time budget. A retry must never
+// dispatch a second task or attach an unrelated thread with the same title.
+export async function requestDirectorSetup(invoke, mode, extra, previousThread) {
+  if (mode !== 'create') return invoke('director.setup', { mode, ...extra });
+  const launch = { ...extra, launchId: randomToken(), previousThread };
+  try {
+    const result = await invoke('director.setup', { ...launch, mode });
+    if (result?.director) return result;
+  } catch { /* Host can hide the underlying CLI error behind a generic failure. */ }
+  for (const delay of [0, 1000, 2500]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    try {
+      const result = await invoke('director.setup', { ...launch, mode: 'recover' });
+      if (result?.director && result.director.thread !== previousThread) return result;
+    } catch { break; }
+  }
+  throw new Error('未能确认导演会话。若已收到「导演就绪」，请点「绑定已有导演会话」粘贴链接或 ID，无需重复启动。否则请检查导演后端与模型设置。');
+}
+
 export function mount(container, api, context) {
   const doc = container.ownerDocument ?? document;
   const win = doc.defaultView ?? globalThis;
@@ -3239,7 +3258,7 @@ export function mount(container, api, context) {
     if (state.busy || disposed) return;
     state.directorBusy = mode;
     void act(async () => {
-      const result = await invoke('director.setup', { mode, ...extra });
+      const result = await requestDirectorSetup(invoke, mode, extra, state.director?.thread);
       applyDirector(result);
       const director = state.director;
       if ((mode === 'create' || mode === 'bind') && !director) throw new Error('没有收到导演会话，请稍后再试。');
@@ -3270,24 +3289,26 @@ export function mount(container, api, context) {
     }, scope);
   }
 
-  function toggleDirectorBind() {
+  function toggleDirectorBind(scope = 'main') {
     state.directorBindOpen = !state.directorBindOpen;
-    state.notice = null;
-    focusNext = state.directorBindOpen ? 'director-thread' : 'director-bind-toggle';
+    setNotice(scope, null);
+    const prefix = scope === 'desk' ? 'desk-' : '';
+    focusNext = prefix + (state.directorBindOpen ? 'director-thread' : 'director-bind-toggle');
     render();
   }
 
-  function bindDirector() {
+  function bindDirector(scope) {
     // Sent as pasted, like a writer binding: the backend parses links and rejects other hosts.
     const thread = state.directorBindDraft.trim();
     if (!thread) {
-      state.notice = { tone: 'error', text: '请粘贴导演会话的链接或 ID。' };
-      announce(state.notice.text);
-      focusNext = 'director-thread';
+      const text = '请粘贴导演会话的链接或 ID。';
+      setNotice(scope, { tone: 'error', text });
+      announce(text);
+      focusNext = scope === 'desk' ? 'desk-director-thread' : 'director-thread';
       render();
       return;
     }
-    runDirector('bind', { thread });
+    runDirector('bind', { thread }, scope);
   }
 
   // Writer choices are kept locally at once and saved with the story while it is idle, so the
@@ -5873,7 +5894,7 @@ export function mount(container, api, context) {
     return h('section', { class: 'ts-import ts-measure' },
       warningSlip(),
       h('h2', { text: first ? '从一张角色卡开始' : '开始新故事' }),
-      h('p', { class: 'ts-lede', text: '角色卡和剧情只保存在本机的插件目录里。每一楼由你选择的 Claude Code、Antigravity 或 Codex 专用会话执笔，可以随时换人接着写。' }),
+      h('p', { class: 'ts-lede', text: '从电脑上的任意文件夹选择角色卡，导入后保存在本机。查看开场白无需启动导演。预设、世界书和正则 JSON 请在「设定」中分别导入。' }),
       fileInput, zone,
       identityFields(),
       uploadLine('main') ?? noticeLine(),
@@ -7089,32 +7110,44 @@ export function mount(container, api, context) {
       }));
   }
 
-  // Director mode before a director exists: the one step left, in place of three binding guides.
-  function directorSetupPanel() {
-    const d = state.defaultDirector;
-    const titleId = `ts-director-title-${uid}`;
-    const formId = `ts-director-bind-${uid}`;
+  function directorBinding(scope) {
+    const formId = `ts-director-bind-${scope}-${uid}`;
     const working = (mode) => state.busy && state.directorBusy === mode;
+    const prefix = scope === 'desk' ? 'desk-' : '';
+    const toggle = h('button', {
+      class: 'ts-btn', type: 'button', 'data-focus': prefix + 'director-bind-toggle', disabled: state.busy,
+      'aria-expanded': String(state.directorBindOpen), 'aria-controls': state.directorBindOpen ? formId : null,
+      onclick: () => toggleDirectorBind(scope), text: '绑定已有导演会话',
+    });
     let form = null;
     if (state.directorBindOpen) {
       const bindBtn = h('button', {
-        class: 'ts-ghost', type: 'button', 'data-focus': 'director-bind',
-        disabled: state.busy || !state.directorBindDraft.trim(), onclick: bindDirector,
+        class: 'ts-ghost', type: 'button', 'data-focus': prefix + 'director-bind',
+        disabled: state.busy || !state.directorBindDraft.trim(), onclick: () => bindDirector(scope),
         text: working('bind') ? '正在核对…' : '绑定',
       });
       form = h('div', { class: 'ts-inline ts-director-bind', id: formId },
         h('input', {
           class: 'ts-field', value: state.directorBindDraft, autocomplete: 'off', spellcheck: 'false',
-          placeholder: '导演会话的链接或 ID', 'aria-label': '导演会话的链接或 ID', 'data-focus': 'director-thread',
+          placeholder: '导演会话的链接或 ID', 'aria-label': '导演会话的链接或 ID', 'data-focus': prefix + 'director-thread',
           disabled: state.busy,
           oninput: (event) => {
             state.directorBindDraft = event.target.value;
             bindBtn.disabled = state.busy || !state.directorBindDraft.trim();
           },
-          onkeydown: (event) => { if (event.key === 'Enter') bindDirector(); },
+          onkeydown: (event) => { if (event.key === 'Enter') bindDirector(scope); },
         }),
         bindBtn);
     }
+    return { toggle, form };
+  }
+
+  // Director mode before a director exists: the one step left, in place of three binding guides.
+  function directorSetupPanel() {
+    const d = state.defaultDirector;
+    const titleId = `ts-director-title-${uid}`;
+    const { toggle, form } = directorBinding('main');
+    const working = (mode) => state.busy && state.directorBusy === mode;
     return h('section', { class: 'ts-director-setup', 'data-hand': d.harness, 'aria-labelledby': titleId },
       h('h2', { class: 'ts-director-title', id: titleId, text: '酒馆导演还没有就位' }),
       h('p', {
@@ -7129,11 +7162,7 @@ export function mount(container, api, context) {
           class: 'ts-primary', type: 'button', 'data-focus': 'director-create', disabled: state.busy,
           onclick: () => createDirector('main'), text: working('create') ? '正在启动导演…' : '一键启动酒馆导演',
         }),
-        h('button', {
-          class: 'ts-btn', type: 'button', 'data-focus': 'director-bind-toggle', disabled: state.busy,
-          'aria-expanded': String(state.directorBindOpen), 'aria-controls': state.directorBindOpen ? formId : null,
-          onclick: toggleDirectorBind, text: '绑定已有导演会话',
-        })),
+        toggle),
       form,
       noticeLine());
   }
@@ -8359,6 +8388,7 @@ export function mount(container, api, context) {
     });
     hands.disabled = state.busy;
     const director = state.director;
+    const binding = directorBinding('desk');
     return part('酒馆导演',
       fieldRow('默认导演后端', `ts-director-hand-${uid}`, hands),
       h('div', { class: 'ts-inline' },
@@ -8382,7 +8412,8 @@ export function mount(container, api, context) {
           class: 'ts-ghost', type: 'button', 'data-focus': 'general-director-reset', disabled: state.busy,
           onclick: () => saveDefaults({ director: null }, '默认导演配置已恢复内置值。', 'default-director-hand'),
           text: '恢复内置导演配置',
-        }) : null));
+        }) : null, binding.toggle),
+      binding.form);
   }
 
   function newStoryPart(d) {

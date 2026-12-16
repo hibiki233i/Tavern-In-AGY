@@ -110,7 +110,10 @@ export function cli(executable = process.env.CODEXHOST_CLI_PATH || (existsSync(m
 type Revision = Pick<Story, 'id' | 'revision'>;
 type Dispatch = Revision & WriterConfig & Partial<Pick<Story,
   'dispatchMode' | 'directorMode' | 'subagentTier' | 'writerRole'>> & { harness: string; thread?: string; input?: string };
-type DirectorSetup = WriterConfig & { mode: 'create' | 'bind' | 'clear' | 'installRoles'; thread?: string; harness?: string };
+type DirectorSetup = WriterConfig & {
+  mode: 'create' | 'recover' | 'bind' | 'clear' | 'installRoles';
+  thread?: string; harness?: string; launchId?: string; previousThread?: string;
+};
 type Selection = Dispatch & { input: string };
 type AddonConfig = { [K in 'sensitiveFilterConfig' | 'promptPaddingConfig' | 'tableDbConfig' |
   'plotPlannerConfig' | 'analyzerSettings']?: Partial<Story[K]> };
@@ -668,7 +671,29 @@ export class Studio {
       this.updateLibrary({ director: undefined });
       return this.directorStatus();
     }
-    if (!['installRoles', 'create', 'bind'].includes(p.mode)) throw Error('导演设置模式无效。');
+    if (!['installRoles', 'create', 'recover', 'bind'].includes(p.mode)) throw Error('导演设置模式无效。');
+    const previous = this.data.director;
+    if (p.launchId !== undefined && (typeof p.launchId !== 'string' || !/^[a-f0-9]{32}$/.test(p.launchId)))
+      throw Error('导演启动编号无效。');
+    const ref = p.launchId && 'urn:tavern-studio:director:' + p.launchId;
+    if (p.mode === 'recover') {
+      if (!ref) throw Error('缺少导演启动编号。');
+      // The CLI may have started the thread even if its caller timed out. Never
+      // guess from a title or recency, or overwrite another page's binding.
+      if (previous?.thread !== p.previousThread) return this.directorStatus();
+      const harness = target(p.harness ?? this.directorDefault().harness);
+      const list = await run(['thread', 'list', '--ref', ref, '--limit', '10']);
+      const matches = list.threads?.filter(t => t.title === '酒馆导演' && t.harnessId === harness &&
+        (t.status === 'completed' || t.status === 'running')) ?? [];
+      if (matches.length !== 1) return this.directorStatus();
+      const thread = localThreadId(matches[0].threadId);
+      const reply = await run(['thread', 'read', thread]);
+      check(reply, harness, thread);
+      if (this.data.director === previous && (reply.status === 'completed' || reply.status === 'running')) {
+        this.updateLibrary({ director: { thread, harness, ...writerConfig(p), createdAt: Date.now() } });
+      }
+      return this.directorStatus();
+    }
     ensureManagedRoles(this.codexhostDir);
     if (p.mode === 'installRoles') return this.directorStatus();
     const config = writerConfig(p);
@@ -687,9 +712,11 @@ export class Studio {
       const { model, thinking } = config;
       const reply = await run(['delegate', 'start', '--role', 'story-director', '--harness', harness,
         ...(model ? ['--model', model] : []), ...(thinking ? ['--thinking', thinking] : []),
-        '--task-name', '酒馆导演', '--cwd', this.workspaceDir, '--watch', 'false', '--task', DIRECTOR_SETUP]);
+        '--task-name', '酒馆导演', '--cwd', this.workspaceDir, ...(ref ? ['--ref', ref] : []),
+        '--watch', 'false', '--task', DIRECTOR_SETUP]);
       const thread = localThreadId(reply.threadId);
       check(reply, harness, thread);
+      if (this.data.director !== previous) return this.directorStatus();
       this.updateLibrary({ director: { thread, harness, ...config, createdAt: Date.now() } });
     } else {
       const thread = localThreadId(p.thread);
