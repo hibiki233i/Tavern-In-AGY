@@ -3864,3 +3864,19 @@ it('dispatches a writer with the shared model when the story chose none', async 
   await studio.start({ ...selection, revision: studio.get(selection).revision });
   expect(sent[0]).toContain('harness=claude-code model=shared-model thinking=low');
 });
+
+it.each(['thread', 'subagent'] as const)('runs %s background jobs on the model and tier set in 通用设定', async directorMode => {
+  const { studio, setup, selection, sent } = directorFixture();
+  await setup();
+  expect(studio.library().defaults).toMatchObject({ background: {}, backgroundTier: 'flash',
+    builtInBackground: { antigravity: { model: 'gemini-4-carbon', thinking: 'low' } } });
+  const saved = studio.saveDefaults({ background: { antigravity: { model: 'light-model', thinking: '' } }, backgroundTier: 'flash_lite' });
+  expect(saved.defaults).toMatchObject({ background: { antigravity: { model: 'light-model' } }, backgroundTier: 'flash_lite' });
+  expect(() => studio.saveDefaults({ backgroundTier: 'huge' })).toThrow(/档位/);
+  const s = studio.configure({ ...selection, directorMode, tableDbConfig: { enabled: true } });
+  await studio.fillStart(s);
+  if (directorMode === 'thread') expect(sent[0]).toContain('role=story-analyzer harness=antigravity model=light-model thinking=low taskName=');
+  else expect(sent[0]).toContain('tier=flash_lite');
+  const cleared = studio.saveDefaults({ background: { antigravity: null }, backgroundTier: null });
+  expect(cleared.defaults).toMatchObject({ background: {}, backgroundTier: 'flash' });
+});
