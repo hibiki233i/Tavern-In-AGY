@@ -27,6 +27,7 @@ const TABS = [
   { id: 'lorebooks', name: '世界书' },
   { id: 'personas', name: '人设' },
   { id: 'regex', name: '正则' },
+  { id: 'reading', name: '阅读显示', focus: 'desk-tab-reading' },
 ];
 const KINDS = {
   preset: { name: '预设', get: 'preset.get', remove: 'preset.delete', import: 'preset.import', upload: 'preset' },
@@ -3399,9 +3400,9 @@ export function mount(container, api, context) {
 
   // 记忆库 and 规划与分析 belong to the open story, and only a stage-seven backend has them.
   function visibleTabs() {
-    const reading = state.view === 'reader' && Boolean(state.story);
-    const stage7 = reading && isStage7(state.story);
-    return TABS.filter((tab) => (tab.id === 'cards' ? state.lib.cardLibrary : tab.id === 'story' ? reading : tab.id === 'memory' || tab.id === 'intel' ? stage7 : true));
+    const inStory = state.view === 'reader' && Boolean(state.story);
+    const stage7 = inStory && isStage7(state.story);
+    return TABS.filter((tab) => (tab.id === 'cards' ? state.lib.cardLibrary : tab.id === 'story' ? inStory : tab.id === 'memory' || tab.id === 'intel' ? stage7 : true));
   }
 
   const tabFocus = (id) => TABS.find((tab) => tab.id === id)?.focus ?? `tab-${id}`;
@@ -8235,9 +8236,13 @@ export function mount(container, api, context) {
         templatePart(story),
         cardPart(story),
         imagePart(),
-        stage3 ? archivePart(story) : null),
-      // How the page looks is this browser's own choice, so it stays usable while a turn runs.
-      readingPart());
+        stage3 ? archivePart(story) : null));
+  }
+
+  // How the page looks is this browser's own choice: it has its own tab, open with or without a story,
+  // and stays usable while a turn runs.
+  function readingPanel() {
+    return h('div', { class: 'ts-panel' }, readingPart());
   }
 
   // ----- 记忆库: memory tiers, the TableDB switch and knobs, its tables, snapshots and log
@@ -9998,6 +10003,7 @@ export function mount(container, api, context) {
       : desk.tab === 'story' ? storyPanel(state.story)
       : desk.tab === 'memory' ? memoryPanel(state.story)
         : desk.tab === 'intel' ? intelPanel(state.story)
+          : desk.tab === 'reading' ? readingPanel()
           : desk.tab === 'presets' ? presetsPanel()
             : desk.tab === 'lorebooks' ? lorebooksPanel()
               : desk.tab === 'personas' ? personasPanel()
