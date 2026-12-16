@@ -149,7 +149,28 @@ export type Story = {
   authorsNoteDepth: number | null; authorsNoteRole: Role;
   /** Insert the note every this many turns; 0 never inserts it. */
   authorsNoteInterval: number;
+  /** Recent floors sent in full when the memory summary is off (SillyTavern's context depth). */
+  historyFloors: number;
+  /** With memory on, at most this many older floors go in as summaries; 0 sends none. */
+  summaryFloors: number;
+  /** About how many characters each floor's memory summary should run. */
+  summaryLength: number;
+  /** Extra requirements for the memory summary, added after the built-in contract. */
+  summaryPrompt: string;
+  /** World info: let triggered entries trigger others, and match keys as whole words. */
+  loreRecursion: boolean; loreWholeWords: boolean;
+  /** Custom tags no regex consumed: folded, shown as written, or removed from the reader. */
+  unknownTagMode: UnknownTagMode;
 };
+
+export type UnknownTagMode = 'fold' | 'keep' | 'hide';
+export const UNKNOWN_TAG_MODES: readonly UnknownTagMode[] = ['fold', 'keep', 'hide'];
+export const CONTEXT_LIMITS = {
+  historyFloors: [1, 100], summaryFloors: [0, 200], summaryLength: [50, 1000],
+} as const;
+export const SUMMARY_PROMPT_BYTES = 4 * 1024;
+const clampInt = (value: unknown, [min, max]: readonly [number, number], fallback: number) =>
+  Number.isInteger(value) ? Math.max(min, Math.min(max, value as number)) : fallback;
 
 export type Persona = { id: string; name: string; description: string; avatar?: string };
 export const IMAGE_HARNESSES = ['antigravity', 'codex'] as const;
@@ -262,6 +283,8 @@ export function storyDefaults() {
     greetingIndex: 0, presetId: null, lorebookIds: [], embeddedLorebookEnabled: true,
     personaId: null, authorsNote: '', authorsNoteEnabled: false, initState: {},
     authorsNoteDepth: null as number | null, authorsNoteRole: 'system' as Role, authorsNoteInterval: 1,
+    historyFloors: 16, summaryFloors: 40, summaryLength: 200, summaryPrompt: '',
+    loreRecursion: true, loreWholeWords: true, unknownTagMode: 'fold' as UnknownTagMode,
   };
 }
 
@@ -279,6 +302,12 @@ export function readStories(file: string, warnings: string[] = []): Story[] {
     analyzerSettings: { ...storyDefaults().analyzerSettings, ...s.analyzerSettings },
     recentFullFloors: Number.isInteger(s.recentFullFloors)
       ? Math.max(1, Math.min(50, s.recentFullFloors)) : 10,
+    historyFloors: clampInt(s.historyFloors, CONTEXT_LIMITS.historyFloors, 16),
+    summaryFloors: clampInt(s.summaryFloors, CONTEXT_LIMITS.summaryFloors, 40),
+    summaryLength: clampInt(s.summaryLength, CONTEXT_LIMITS.summaryLength, 200),
+    summaryPrompt: typeof s.summaryPrompt === 'string' ? s.summaryPrompt : '',
+    loreRecursion: s.loreRecursion !== false, loreWholeWords: s.loreWholeWords !== false,
+    unknownTagMode: UNKNOWN_TAG_MODES.includes(s.unknownTagMode) ? s.unknownTagMode : 'fold',
     card: { ...s.card,
       ...(s.card.tavernHelperScripts?.length && { tavernHelperScripts: withHelperScriptIds(s.card.tavernHelperScripts) }),
       systemPrompt: s.card.systemPrompt ?? '',

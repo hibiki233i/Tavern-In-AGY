@@ -32,7 +32,8 @@ import { composePrompt, ensureHostEjsLoaded, hasEjsInStory, macroContext, render
 import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrary, readStories,
   MODEL_OPTION, resources, storeCard, storyDefaults, THREAD_ID, writeJson, writerMetadata,
   IMAGE_DEFAULTS, IMAGE_HARNESSES, normalizeImageSettings, type ImageTarget,
-  type Card, type Candidate, type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig } from './store.js';
+  type Card, type Candidate, type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig,
+  CONTEXT_LIMITS, SUMMARY_PROMPT_BYTES, UNKNOWN_TAG_MODES } from './store.js';
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
   readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
@@ -119,7 +120,9 @@ type Configuration = Revision & AddonConfig & Partial<Pick<Story,
   'presetId' | 'lorebookIds' | 'embeddedLorebookEnabled' | 'personaId' | 'player' |
   'authorsNote' | 'authorsNoteEnabled' | 'authorsNoteDepth' | 'authorsNoteRole' | 'authorsNoteInterval' |
   'greetingIndex' | 'ejsEnabled' | 'richDisplayEnabled' |
-  'backgroundExecutor' | 'richBridgeEnabled'>>;
+  'backgroundExecutor' | 'richBridgeEnabled' |
+  'historyFloors' | 'summaryFloors' | 'summaryLength' | 'summaryPrompt' |
+  'loreRecursion' | 'loreWholeWords' | 'unknownTagMode'>>;
 type Create = { json?: string; png?: string; player?: string; personaId?: string };
 type Import = { json: string; name?: string };
 type Ref = { id: string };
@@ -971,6 +974,25 @@ export class Studio {
         throw Error('分析方案不存在。');
     }
     if (p.memoryEnabled !== undefined) next.memoryEnabled = flag(p.memoryEnabled);
+    const [hMin, hMax] = CONTEXT_LIMITS.historyFloors, [sMin, sMax] = CONTEXT_LIMITS.summaryFloors;
+    const [lMin, lMax] = CONTEXT_LIMITS.summaryLength;
+    if (p.historyFloors !== undefined)
+      next.historyFloors = inRange(p.historyFloors, hMin, hMax, `历史楼层数（${hMin}–${hMax}）`);
+    if (p.summaryFloors !== undefined)
+      next.summaryFloors = inRange(p.summaryFloors, sMin, sMax, `摘要条数上限（${sMin}–${sMax}）`);
+    if (p.summaryLength !== undefined)
+      next.summaryLength = inRange(p.summaryLength, lMin, lMax, `摘要长度（${lMin}–${lMax}）`);
+    if (p.summaryPrompt !== undefined) {
+      if (typeof p.summaryPrompt !== 'string' || Buffer.byteLength(p.summaryPrompt) > SUMMARY_PROMPT_BYTES)
+        throw Error('摘要要求不能超过 4 KiB。');
+      next.summaryPrompt = p.summaryPrompt.trim();
+    }
+    if (p.loreRecursion !== undefined) next.loreRecursion = flag(p.loreRecursion);
+    if (p.loreWholeWords !== undefined) next.loreWholeWords = flag(p.loreWholeWords);
+    if (p.unknownTagMode !== undefined) {
+      if (!UNKNOWN_TAG_MODES.includes(p.unknownTagMode)) throw Error('自定义标签显示方式无效。');
+      next.unknownTagMode = p.unknownTagMode;
+    }
     if (p.recentFullFloors !== undefined)
       next.recentFullFloors = inRange(p.recentFullFloors, 1, 50, '保留全文楼层数（1–50）');
     if (p.playthroughName !== undefined) next.playthroughName = playthroughName(p.playthroughName);
@@ -2140,7 +2162,7 @@ function floorItems(s: Story, scripts: RegexScript[], persona: string, end: numb
     const floor = s.floors[i];
     const { text, input, harness, matchedLoreCount, durationMs, memorySummary } = floor;
     const display = renderDisplayText(text, scripts, macroContext(s, persona, undefined, i + 1), {
-      depth, richDisplay: s.richDisplayEnabled,
+      depth, richDisplay: s.richDisplayEnabled, unknownTagMode: s.unknownTagMode,
     });
     depth += floorMessages(floor);
     const candidates = candidatesOf(floor).map((c, index) => ({ index, harness: c.harness,
@@ -2175,7 +2197,7 @@ function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbS
   const opening = renderOpening(s, persona, books);
   const openingDisplay = renderDisplayText(opening, scripts, macroContext(s, persona, undefined, 0), {
     richDisplay: s.richDisplayEnabled, depth: s.floors.reduce((n, f) => n + floorMessages(f), 0),
-    supplyStatusPlaceholder: false,
+    supplyStatusPlaceholder: false, unknownTagMode: s.unknownTagMode,
   });
   const { floors, hasRich } = floorItems(s, scripts, persona, s.floors.length);
   const hasRichDisplay = !!openingDisplay.hasRichBlocks || hasRich;
@@ -2200,6 +2222,9 @@ function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbS
     ...(s.pendingPlotPlan && { pendingPlotPlan: s.pendingPlotPlan }),
     ...(s.backgroundJob && { backgroundJob: s.backgroundJob }),
     memoryEnabled: s.memoryEnabled, recentFullFloors: s.recentFullFloors,
+    historyFloors: s.historyFloors, summaryFloors: s.summaryFloors, summaryLength: s.summaryLength,
+    summaryPrompt: s.summaryPrompt, loreRecursion: s.loreRecursion, loreWholeWords: s.loreWholeWords,
+    unknownTagMode: s.unknownTagMode,
     bindings: s.bindings, pending: s.pending ?? null, draft: s.draft ?? null,
     floors, state: s.floors.at(-1)?.state ?? s.initState,
     totalFloors: s.floors.length, personaId: s.personaId, personaDescription: persona,

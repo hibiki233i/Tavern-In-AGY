@@ -179,7 +179,7 @@ export function composePrompt(s: Story, input: string, library: Library,
   const scripts = resolveRegexScripts(globalRegex, preset, card);
   const filter = (text: string, placement: number, depth: number) =>
     applyRegexScripts(text, scripts, { placement, depth, target: 'prompt', macroCtx: ctx });
-  const window = s.memoryEnabled ? s.recentFullFloors : options.fillHistory ? floors.length : 16;
+  const window = s.memoryEnabled ? s.recentFullFloors : options.fillHistory ? floors.length : s.historyFloors;
   const recent = window ? floors.slice(-window) : [];
   const boundary = floors.length - recent.length;
   const limit = Math.min(PROMPT_LIMIT, options.byteLimit ?? PROMPT_LIMIT);
@@ -189,7 +189,7 @@ export function composePrompt(s: Story, input: string, library: Library,
   const summaryWeights: number[] = [];
   if (s.memoryEnabled) {
     const covered = takeover ? getEffectiveDbBoundaryOrdinal(options.tableDbState) - Number(!!opening.trim()) : 0;
-    for (let i = Math.max(0, covered, boundary - 40); i < boundary; i++) {
+    for (let i = Math.max(0, covered, boundary - s.summaryFloors); i < boundary; i++) {
       const f = floors[i];
       const summary = f.memorySummary || [...f.text.slice(0, 360)].slice(0, 180).join('');
       history.push([`[第 ${i + 1} 楼摘要] ${summary}`]);
@@ -213,9 +213,9 @@ export function composePrompt(s: Story, input: string, library: Library,
   const names = new Map(active.map(b => [b.id, b.name]));
   // SillyTavern reads no per-book recursion flag (recursive_scanning exists only in its card spec
   // types): recursion and whole-word matching are global settings, both on by default.
-  const scan = scanLorebooks(active.map(b => ({ ...b, recursiveScanning: true })), {
+  const scan = scanLorebooks(active.map(b => ({ ...b, recursiveScanning: s.loreRecursion })), {
     recentMessages: [opening, ...history.map(entry => entry.join('\n')), action], currentTurn: floors.length + 1,
-    cooldownTurns: 0, injectedLorebookTurns: {}, matchWholeWords: true,
+    cooldownTurns: 0, injectedLorebookTurns: {}, matchWholeWords: s.loreWholeWords,
   });
   const hits = [...scan.constantBefore, ...scan.constantAfter, ...scan.triggered];
   type Place = NonNullable<LorebookEntry['stPosition']> | LorebookEntry['position'];
@@ -268,9 +268,7 @@ export function composePrompt(s: Story, input: string, library: Library,
     compiled?.trailingPostBlocks.join('\n\n') || expand(card.postHistoryInstructions),
     outputRules,
     takeover ? '本轮由表格维护长期记忆，请省略楼层摘要。' : '',
-    s.memoryEnabled && !takeover
-      ? '请在正文末尾、<update> 之前或之外，用 <memory_summary>...</memory_summary> 包裹约 150–250 字的客观剧情小总结。'
-      : '',
+    s.memoryEnabled && !takeover ? summaryInstruction(s) : '',
   ].filter(Boolean);
   // A block at depth d sits before the d-th message from the end, counting this turn's action as the
   // first, as SillyTavern inserts in-chat prompts: depth 1 directly before the action section, deeper
@@ -340,8 +338,19 @@ function boundedSegments(segments: FloorSegment[]): FloorSegment[] {
   });
 }
 
+// The memory summary contract. Its tag is how the summary is read back, so a custom
+// requirement is added after it and never replaces it.
+export function summaryInstruction(s: Pick<Story, 'summaryLength' | 'summaryPrompt'>) {
+  const n = s.summaryLength;
+  const range = `${Math.max(20, n - 50)}–${n + 50}`;
+  const extra = s.summaryPrompt.trim();
+  return `请在正文末尾、<update> 之前或之外，用 <memory_summary>...</memory_summary> 包裹约 ${range} 字的客观剧情小总结。`
+    + (extra ? '\n摘要的额外要求：' + extra : '');
+}
+
 export function renderDisplayText(text: string, scripts: RegexScript[], macroCtx: MacroContext,
-  options: { depth?: number; richDisplay?: boolean; supplyStatusPlaceholder?: boolean } = {}) {
+  options: { depth?: number; richDisplay?: boolean; supplyStatusPlaceholder?: boolean;
+    unknownTagMode?: 'fold' | 'keep' | 'hide' } = {}) {
   const source = closeDanglingCotTags(text);
   const scannable = blankSpans(source, findProtectedSpans(source, { inlineCode: true, fencedCode: true }));
   const tags = /<(\/?)(think|thought|thinking|reasoning|cot|scratchpad|think_nya)(?:\s[^>]*)?>/gi;
@@ -367,7 +376,7 @@ export function renderDisplayText(text: string, scripts: RegexScript[], macroCtx
   const thinking = thoughts.filter(Boolean).join('\n\n');
   const cleaned = applyRegexScripts(body, scripts, { placement: 2, target: 'display', depth: options.depth ?? 0,
     macroCtx, supplyMissingStatusPlaceholder: options.supplyStatusPlaceholder ?? true });
-  const segments = splitFloorSegments(foldUnknownCustomTags(cleaned, 'fold', false));
+  const segments = splitFloorSegments(foldUnknownCustomTags(cleaned, options.unknownTagMode ?? 'fold', false));
   const rich = segments.some(seg => seg.kind !== 'text');
   return { displayText: cleaned.trim() || body || text, ...(thinking ? { thinking } : {}),
     ...(rich ? { hasRichBlocks: true as const } : {}),

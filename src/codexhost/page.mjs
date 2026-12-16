@@ -35,6 +35,32 @@ const KINDS = {
   regex: { name: '正则', remove: 'regex.delete', import: 'regex.import', upload: 'regex' },
 };
 const LAST_STORY_KEY = 'tavern-studio:last-story';
+// v0.9.2: how the reader looks. Kept in this browser only, for every story alike.
+const READING_KEY = 'tavern-studio:reading';
+const READING_LIMITS = { size: [12, 24], leading: [1.4, 2.4], zoom: [80, 130] };
+const READING_WIDTHS = [['', '默认（约 38 字宽）'], ['30rem', '窄'], ['46rem', '宽'], ['56rem', '更宽'], ['none', '铺满']];
+const READING_DEFAULT = { size: null, leading: null, width: '', zoom: 100 };
+function readingOf(raw) {
+  const v = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const within = (x, [min, max]) => (typeof x === 'number' && Number.isFinite(x) && x >= min && x <= max ? x : null);
+  return {
+    size: within(v.size, READING_LIMITS.size),
+    leading: within(v.leading, READING_LIMITS.leading),
+    width: READING_WIDTHS.some(([key]) => key === v.width) ? v.width : '',
+    zoom: within(v.zoom, READING_LIMITS.zoom) ?? 100,
+  };
+}
+// Unset values fall back to the stylesheet's own sizes, which differ between a sidebar and a wide page.
+function applyReading(node, reading) {
+  const set = (name, value) => (value == null || value === '' ? node.style.removeProperty(name) : node.style.setProperty(name, value));
+  set('--ts-prose-size', reading.size == null ? null : `${reading.size}px`);
+  set('--ts-prose-leading', reading.leading == null ? null : String(reading.leading));
+  set('--ts-measure', reading.width);
+  node.style.zoom = reading.zoom === 100 ? '' : String(reading.zoom / 100);
+}
+const UNKNOWN_TAG_MODES = [
+  ['fold', '折叠成可展开的小标签（默认）'], ['keep', '原样显示'], ['hide', '从正文里隐藏'],
+];
 const MIB = 1024 * 1024;
 const MAX_JSON_BYTES = 512 * 1024;
 // Stage eight: an import too large for one 2 MiB Host message goes up in chunks.
@@ -1414,6 +1440,9 @@ export function mount(container, api, context) {
   deskLayer.hidden = true;
   root.append(header, scroller, dock, sheet, deskLayer, live);
   container.replaceChildren(root);
+  let reading = { ...READING_DEFAULT };
+  try { reading = readingOf(JSON.parse(win.localStorage?.getItem(READING_KEY) ?? 'null')); } catch { /* storage may be blocked */ }
+  applyReading(root, reading);
 
   const draftBox = h('textarea', {
     class: 'ts-draft', rows: '3', 'aria-label': '你的行动', 'data-focus': 'draft',
@@ -3518,6 +3547,24 @@ export function mount(container, api, context) {
       note.base = saved;
     }
     return note;
+  }
+
+  function syncSummaryAsk(story) {
+    const saved = typeof story.summaryPrompt === 'string' ? story.summaryPrompt : '';
+    let ask = state.desk.summaryAsk;
+    if (!ask || ask.id !== story.id) {
+      ask = state.desk.summaryAsk = { id: story.id, base: saved, text: saved };
+    } else if (ask.base !== saved) {
+      if (ask.text.trim() === ask.base || ask.text.trim() === saved) ask.text = saved;
+      ask.base = saved;
+    }
+    return ask;
+  }
+
+  function saveSummaryAsk() {
+    const ask = state.desk.summaryAsk;
+    if (!ask || ask.text.trim() === ask.base || state.busy) return;
+    configure({ summaryPrompt: ask.text }, ask.text.trim() ? '摘要要求已保存，从下一楼起生效。' : '已清空摘要的额外要求。');
   }
 
   function saveNote() {
@@ -7769,6 +7816,114 @@ export function mount(container, api, context) {
       h('p', { class: 'ts-hint', text: '深度 0 在本轮行动之后，1 在行动之前，数字越大越靠前。世界书里放在「作者注释前后」的条目会随它一起插入；每几轮填 0 时都不插入。' }));
   }
 
+  // A number that saves on change and puts back the saved value when the entry is out of range.
+  function savedNumber(focus, label, value, min, max, apply, step = '1') {
+    return h('label', { class: 'ts-note-num' },
+      h('span', { text: label }),
+      h('input', {
+        class: 'ts-field ts-number', type: 'number', step, min: String(min), max: String(max), value: String(value),
+        'data-focus': focus, disabled: state.busy,
+        onchange: (event) => {
+          const n = Number(event.target.value);
+          if (Number.isFinite(n) && (step !== '1' || Number.isInteger(n)) && n >= min && n <= max) apply(n);
+          else event.target.value = String(value);
+        },
+      }));
+  }
+
+  // v0.9.2: history depth, summaries, world info scanning and leftover tags used to be fixed.
+  // Only a backend that reports them gets their controls, so an older one never receives them.
+  function contextPart(story) {
+    if (!('historyFloors' in story)) return null;
+    const memory = story.memoryEnabled === true;
+    const ask = syncSummaryAsk(story);
+    const save = h('button', {
+      class: 'ts-ghost', type: 'button', 'data-focus': 'summary-ask-save',
+      disabled: state.busy || ask.text.trim() === ask.base, onclick: saveSummaryAsk, text: '保存摘要要求',
+    });
+    const tags = choice(`ts-tags-${uid}`, 'story-unknown-tags', UNKNOWN_TAG_MODES, story.unknownTagMode || 'fold', (value) => {
+      const label = UNKNOWN_TAG_MODES.find(([key]) => key === value)?.[1].replace('（默认）', '') ?? value;
+      configure({ unknownTagMode: value }, `没被正则处理的自定义标签改为「${label}」。`);
+    });
+    tags.disabled = state.busy;
+    return part('上下文与世界书',
+      h('div', { class: 'ts-note-place' },
+        savedNumber('ctx-history', '不开记忆时带入最近几楼', story.historyFloors ?? 16, 1, 100,
+          (n) => configure({ historyFloors: n }, `不开记忆摘要时，改为带入最近 ${n} 楼全文。`)),
+        savedNumber('ctx-summaries', '摘要最多几条', story.summaryFloors ?? 40, 0, 200,
+          (n) => configure({ summaryFloors: n }, n ? `记忆摘要最多带入 ${n} 条。` : '不再带入较早楼层的摘要。')),
+        savedNumber('ctx-summary-length', '每条摘要约几字', story.summaryLength ?? 200, 50, 1000,
+          (n) => configure({ summaryLength: n }, `每楼摘要改为约 ${n} 字。`))),
+      h('p', { class: 'ts-hint', text: memory
+        ? '开着记忆摘要时，最近几楼用上面「保留全文的最近楼数」，再往前按摘要条数带入。上下文超过 256 KiB 时仍会先去掉最早的楼层。'
+        : '摘要条数和长度在开启记忆摘要后生效。上下文超过 256 KiB 时仍会先去掉最早的楼层。' }),
+      h('label', { class: 'ts-label', for: `ts-summary-ask-${uid}`, text: '摘要的额外要求（可留空）' }),
+      h('textarea', {
+        id: `ts-summary-ask-${uid}`, class: 'ts-field ts-note-box', rows: '3', value: ask.text,
+        placeholder: '例如：记下人物关系的变化和未解决的悬念。', 'data-focus': 'summary-ask',
+        oninput: (event) => {
+          ask.text = event.target.value;
+          save.disabled = state.busy || ask.text.trim() === ask.base;
+        },
+      }),
+      h('div', { class: 'ts-row ts-row-end' }, save),
+      h('div', { class: 'ts-entries' },
+        toggleRow({
+          focus: 'lore-recursion', checked: story.loreRecursion !== false, title: '世界书递归扫描',
+          meta: '被触发的词条内容也参与扫描，可以再触发别的词条。',
+          onchange: (on) => configure({ loreRecursion: on }, on ? '已开启世界书递归扫描。' : '已关闭世界书递归扫描。'),
+        }),
+        toggleRow({
+          focus: 'lore-whole-words', checked: story.loreWholeWords !== false, title: '世界书整词匹配',
+          meta: '英文关键词只匹配完整单词，例如 cat 不会命中 catalog。',
+          onchange: (on) => configure({ loreWholeWords: on }, on ? '已开启世界书整词匹配。' : '已关闭世界书整词匹配。'),
+        })),
+      fieldRow('没被正则处理的自定义标签', `ts-tags-${uid}`, tags, '开启美化卡片视图时生效，纯文本视图不受影响。'));
+  }
+
+  function readingPart() {
+    const [sizeMin, sizeMax] = READING_LIMITS.size;
+    const [leadMin, leadMax] = READING_LIMITS.leading;
+    const [zoomMin, zoomMax] = READING_LIMITS.zoom;
+    const change = (patch, message) => {
+      reading = readingOf({ ...reading, ...patch });
+      try { win.localStorage?.setItem(READING_KEY, JSON.stringify(reading)); } catch { /* storage may be blocked */ }
+      applyReading(root, reading);
+      say(message);
+      render();
+    };
+    const blank = (n) => (n == null ? '' : n);
+    const number = (focus, label, value, min, max, step, key, unit) => h('label', { class: 'ts-note-num' },
+      h('span', { text: label }),
+      h('input', {
+        class: 'ts-field ts-number', type: 'number', step, min: String(min), max: String(max), value: String(blank(value)),
+        placeholder: '默认', 'data-focus': focus,
+        onchange: (event) => {
+          const raw = event.target.value.trim();
+          const n = Number(raw);
+          if (!raw && key !== 'zoom') change({ [key]: null }, `${label}恢复默认。`);
+          else if (raw && Number.isFinite(n) && n >= min && n <= max) change({ [key]: n }, `${label}改为 ${n}${unit}。`);
+          else event.target.value = String(blank(value));
+        },
+      }));
+    const width = choice(`ts-measure-${uid}`, 'reading-width', READING_WIDTHS, reading.width, (value) => {
+      const label = READING_WIDTHS.find(([key]) => key === value)?.[1] ?? value;
+      change({ width: value }, `版心宽度改为「${label}」。`);
+    });
+    const changed = JSON.stringify(reading) !== JSON.stringify(READING_DEFAULT);
+    return part('阅读显示',
+      h('div', { class: 'ts-note-place' },
+        number('reading-size', '正文字号', reading.size, sizeMin, sizeMax, '0.5', 'size', ' px'),
+        number('reading-leading', '行距', reading.leading, leadMin, leadMax, '0.05', 'leading', ' 倍'),
+        number('reading-zoom', '页面缩放', reading.zoom, zoomMin, zoomMax, '5', 'zoom', '%')),
+      fieldRow('版心宽度', `ts-measure-${uid}`, width),
+      h('p', { class: 'ts-hint', text: `字号 ${sizeMin}–${sizeMax}，行距 ${leadMin}–${leadMax}，缩放 ${zoomMin}%–${zoomMax}%。留空用默认值。只保存在这台电脑的这个浏览器里，所有故事共用。` }),
+      changed ? h('div', { class: 'ts-row ts-row-end' }, h('button', {
+        class: 'ts-ghost', type: 'button', 'data-focus': 'reading-reset',
+        onclick: () => change({ ...READING_DEFAULT }, '阅读显示已恢复默认。'), text: '恢复默认',
+      })) : null);
+  }
+
   function cardPart(story) {
     const meta = story.cardMeta;
     const count = greetingTotal(story);
@@ -8076,10 +8231,13 @@ export function mount(container, api, context) {
         dispatchPart(story),
         presetPart(story), lorePart(story), playerPart(story), notePart(story),
         stage3 ? memoryPart(story) : null,
+        contextPart(story),
         templatePart(story),
         cardPart(story),
         imagePart(),
-        stage3 ? archivePart(story) : null));
+        stage3 ? archivePart(story) : null),
+      // How the page looks is this browser's own choice, so it stays usable while a turn runs.
+      readingPart());
   }
 
   // ----- 记忆库: memory tiers, the TableDB switch and knobs, its tables, snapshots and log

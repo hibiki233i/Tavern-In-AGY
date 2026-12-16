@@ -99,7 +99,7 @@
    keep the text column steady instead of stretching to the window. */
 .ts-measure {
   width: 100%;
-  max-width: 38rem;
+  max-width: var(--ts-measure, 38rem);
   margin-inline: auto;
 }
 
@@ -270,8 +270,8 @@
 .ts-prose {
   color: var(--ts-ink);
   font-family: var(--ts-serif);
-  font-size: 15.5px;
-  line-height: 1.9;
+  font-size: var(--ts-prose-size, 15.5px);
+  line-height: var(--ts-prose-leading, 1.9);
   letter-spacing: 0.02em;
   overflow-wrap: anywhere;
 }
@@ -3965,7 +3965,7 @@ textarea.ts-helper-code {
   .ts-scroll { padding: 36px 32px 48px; }
   .ts-dock { padding: 14px 32px 18px; }
   .ts-title h1 { font-size: 21px; }
-  .ts-prose { font-size: 16.5px; line-height: 1.95; }
+  .ts-prose { font-size: var(--ts-prose-size, 16.5px); line-height: var(--ts-prose-leading, 1.95); }
   .ts-floor { padding-left: 24px; }
   .ts-floor.is-salvage { padding: 14px 16px 14px 24px; }
   .ts-floor.is-salvage::before { left: 9px; top: 14px; bottom: 14px; }

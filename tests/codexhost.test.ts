@@ -3755,3 +3755,66 @@ it('attaches a small uploaded picture directly and refuses anything that is not 
   await expect(call('image.attach', { target: 'persona', personaId: 'missing', data: tinyPng().toString('base64') }))
     .rejects.toThrow(/人设/);
 });
+
+it('lets a story choose its history depth, summary count and length, and an extra summary request', async () => {
+  const { cc, dir } = fixture();
+  const { call } = api(dir);
+  const fresh = await call('get', cc);
+  expect(fresh).toMatchObject({ historyFloors: 16, summaryFloors: 40, summaryLength: 200, summaryPrompt: '',
+    loreRecursion: true, loreWholeWords: true, unknownTagMode: 'fold' });
+  for (const bad of [{ historyFloors: 0 }, { historyFloors: 101 }, { historyFloors: 2.5 }, { summaryFloors: -1 },
+    { summaryFloors: 201 }, { summaryLength: 49 }, { summaryLength: 1001 }, { summaryPrompt: 1 },
+    { summaryPrompt: '字'.repeat(2000) }, { loreRecursion: 'yes' }, { loreWholeWords: 0 }, { unknownTagMode: 'drop' }])
+    await expect(call('story.configure', { ...cc, ...bad })).rejects.toThrow();
+});
+
+it('sends only the chosen number of recent floors and the chosen summary request', async () => {
+  const { cc, studio, finish, sent } = fixture();
+  const rev = () => studio.get(cc).revision;
+  studio.configure({ ...cc, historyFloors: 1 });
+  await studio.bind({ ...cc, revision: rev() });
+  for (const [input, reply] of [['一问', '一答'], ['二问', '二答']]) {
+    await studio.start({ ...cc, revision: rev(), input });
+    finish(cc.thread, reply);
+    await studio.sync(cc);
+  }
+  const prompt = studio.preview({ ...cc, revision: rev(), input: '三问' });
+  expect(prompt).toContain('二答');
+  expect(prompt).not.toContain('一答');
+  studio.configure({ ...cc, revision: rev(), historyFloors: 16 });
+  expect(studio.preview({ ...cc, revision: rev(), input: '三问' })).toContain('一答');
+  studio.configure({ ...cc, revision: rev(), memoryEnabled: true, summaryLength: 400, summaryPrompt: '  记下人物关系  ' });
+  expect(studio.get(cc)).toMatchObject({ summaryLength: 400, summaryPrompt: '记下人物关系' });
+  const before = sent.length;
+  await studio.start({ ...cc, revision: rev(), input: '四问' });
+  expect(sent[before]).toContain('约 350–450 字的客观剧情小总结');
+  expect(sent[before]).toContain('摘要的额外要求：记下人物关系');
+});
+
+it('turns world info recursion and whole-word matching off per story', async () => {
+  const { cc, dir } = fixture();
+  const { call } = api(dir);
+  const { lorebook } = await call('lorebook.import', { json: JSON.stringify({ name: '码头', entries: [
+    { keys: ['dog'], comment: '狗', content: '码头有条 ferry 犬' },
+    { keys: ['ferry'], comment: '渡船', content: '渡船每晚一班' },
+  ] }) });
+  let { revision } = await call('story.configure', { ...cc, lorebookIds: [lorebook.id] });
+  const lore = async (input: string) => (await call('previewDetail', { ...cc, revision, input })).matchedLore
+    .map((hit: { comment: string }) => hit.comment).filter((c: string) => c !== '船票').sort();
+  expect(await lore('a dog barks')).toEqual(['渡船', '狗']);
+  expect(await lore('hotdogs')).toEqual([]);
+  ({ revision } = await call('story.configure', { ...cc, revision, loreRecursion: false, loreWholeWords: false }));
+  expect(await lore('a dog barks')).toEqual(['狗']);
+  expect(await lore('hotdogs')).toEqual(['狗']);
+});
+
+it('keeps, folds or hides custom tags that no regex handled', () => {
+  const ctx = { char: '青禾', user: '旅人', vars: {} };
+  const text = '正文<inner_note>旁白</inner_note>';
+  const shown = (mode?: 'fold' | 'keep' | 'hide') =>
+    JSON.stringify(renderDisplayText(text, [], ctx, { richDisplay: true, unknownTagMode: mode }).displaySegments ?? []);
+  expect(shown()).toContain('<details>');
+  expect(shown('fold')).toContain('<details>');
+  expect(shown('hide')).not.toContain('旁白');
+  expect(shown('keep')).not.toContain('<details>');
+});
