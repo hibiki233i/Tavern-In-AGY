@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync,
-  readSync, rmSync, writeFileSync } from 'node:fs';
+  readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { proxyChatApi } from '../agy/external-api-proxy.js';
@@ -19,6 +19,7 @@ import * as editors from './editors.js';
 import * as addons from './memory-addons.js';
 import type { BackgroundJob, BackgroundJobKind } from './store.js';
 import { parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
+import { getCardLibraryPage, indexCardLibrary } from '../core/card-library.js';
 import { parseLorebookJson } from '../core/lorebook-engine.js';
 import { extractMemorySummary, stripMemorySummaryTags } from '../core/memory-engine.js';
 import { parseSillyTavernChatJsonl } from '../core/st-chat-importer.js';
@@ -34,6 +35,15 @@ import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrar
   type Card, type Candidate, type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig } from './store.js';
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
   readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
+
+export const HOST_VERSION = '0.9.1';
+function hostVersions() {
+  try {
+    const { version } = JSON.parse(readFileSync(new URL('./manifest.json', import.meta.url), 'utf8'));
+    if (typeof version === 'string' && version.trim()) return { runtime: HOST_VERSION, manifest: version.trim() };
+  } catch { /* Some Host loaders do not expose a file URL for the manifest. */ }
+  return { runtime: HOST_VERSION };
+}
 
 export const SETUP = '酒馆专用会话，请仅回复「就绪」，不要调用工具。';
 type Reply = {
@@ -470,6 +480,8 @@ export class Studio {
     this.libraryFile = join(dir, 'library-v1.json');
     this.stories = readStories(this.file, this.warnings);
     this.data = readLibrary(this.libraryFile, this.warnings);
+    const cards = new Set(this.stories.map(s => s.cardId));
+    this.data.favoriteCardIds = this.data.favoriteCardIds?.filter(id => cards.has(id));
     // A recovered library may no longer contain resources referenced by intact stories.
     const presets = new Set(this.data.presets.map(p => p.id));
     const books = new Set(this.data.lorebooks.map(b => b.id));
@@ -522,6 +534,57 @@ export class Studio {
   list(stories = this.stories) {
     return stories.map(s => ({ id: s.id, cardId: s.cardId, name: s.card.name, playthroughName: s.playthroughName,
       count: s.floors.length, presetId: s.presetId, preferredHarness: s.preferredHarness }));
+  }
+  // The current playthrough supplies the displayed name. Other playthroughs can
+  // have independently edited names and must remain searchable under those too.
+  cardPage(p: { storyId?: string; query?: string; page?: number; favorites?: boolean } = {}) {
+    if (typeof p.query !== 'undefined' && (typeof p.query !== 'string' || p.query.length > 256))
+      throw Error('搜索词不能超过 256 个字符。');
+    const groups = new Map<string, Story[]>();
+    let activeId: string | undefined;
+    for (const s of this.stories) {
+      const group = groups.get(s.cardId) ?? [];
+      if (s.id === p.storyId) {
+        activeId = s.cardId;
+        group.unshift(s);
+      } else group.push(s);
+      groups.set(s.cardId, group);
+    }
+    const favorites = new Set(this.data.favoriteCardIds);
+    const entries = Array.from(groups, ([id, runs]) => {
+      const { card } = runs[0];
+      const tags = new Set<string>();
+      for (const run of runs) {
+        if (run.card.name !== card.name) tags.add(run.card.name);
+        if (Array.isArray(run.card.tags)) for (const tag of run.card.tags) tags.add(tag);
+      }
+      return { id, name: card.name, importedAt: card.importedAt, tags: [...tags] };
+    });
+    const result = getCardLibraryPage(indexCardLibrary(entries, activeId), p.query ?? '',
+      Number.isSafeInteger(p.page) ? p.page! : 0, p.favorites ? favorites : undefined);
+    const cards = result.cards.map(({ id, name }) => {
+      const { card, id: storyId } = groups.get(id)![0];
+      return { id, name, storyId, active: id === activeId, favorite: favorites.has(id),
+        avatar: card.avatarImage, cover: card.avatarImage && this.images.cover(card.avatarImage),
+        scenario: (card.scenario ?? '').slice(0, 100),
+        embedded: card.embeddedLorebook?.entries.length ?? 0 };
+    });
+    return { ...result, cards, total: groups.size, favoriteCount: favorites.size };
+  }
+  cacheCover({ imageId, data }: { imageId: string; data: string }) {
+    if (!imageId || !this.stories.some(s => s.card.avatarImage === imageId)) return { saved: false };
+    return { saved: this.images.saveCover(imageId, data) };
+  }
+  setCardFavorite({ id, favorite }: { id: string; favorite: boolean }) {
+    if (typeof favorite !== 'boolean' || !this.stories.some(s => s.cardId === id))
+      throw Error('请指定已有的角色卡和收藏状态。');
+    const ids = new Set(this.data.favoriteCardIds);
+    if (ids.has(id) !== favorite) {
+      if (favorite) ids.add(id);
+      else ids.delete(id);
+      this.updateLibrary({ favoriteCardIds: [...ids] });
+    }
+    return { id, favorite };
   }
   presetList() { return { presets: this.data.presets.map(presetSummary) }; }
   lorebookList() { return { lorebooks: this.data.lorebooks.map(lorebookSummary) }; }
@@ -629,7 +692,7 @@ export class Studio {
   library() {
     const { defaultConfig, ...status } = this.directorStatus();
     return {
-      ...status, defaultDirector: defaultConfig, ...this.imageSettingsView(),
+      ...status, versions: hostVersions(), defaultDirector: defaultConfig, ...this.imageSettingsView(),
       externalApi: this.getExternalApi(), helperScripts: this.data.helperScripts.map(helperSummary),
       paddingCorpus: BUILTIN_PADDING_CORPUS.map(({ id, title }) => ({ id, title })),
       builtinSensitiveWordCount: BUILTIN_SENSITIVE_WORDS.length,
@@ -1059,6 +1122,11 @@ export class Studio {
     const response = checkedResponse({ deletedId: s.id, stories: this.list(next) });
     writeJson(this.file, next);
     this.stories = next;
+    if (this.data.favoriteCardIds?.includes(s.cardId) && !next.some(x => x.cardId === s.cardId)) {
+      const favoriteCardIds = this.data.favoriteCardIds.filter(id => id !== s.cardId);
+      try { this.updateLibrary({ favoriteCardIds }); }
+      catch { this.data.favoriteCardIds = favoriteCardIds; } // Already deleted. Startup also prunes stale ids.
+    }
     addons.deleteTableDbState(this.dir, s.id);
     addons.deleteAnalyzerState(this.dir, s.id);
     this.collectImages();
@@ -2174,6 +2242,9 @@ export function activate(ctx: Context) {
     });
   }
   register('library', studio.library);
+  register('card.page', studio.cardPage);
+  register('card.cover', studio.cacheCover);
+  register('card.favorite', studio.setCardFavorite);
   register('externalApi.get', studio.getExternalApi);
   register('externalApi.save', studio.saveExternalApi);
   register('externalApi.testModels', studio.testExternalModels);

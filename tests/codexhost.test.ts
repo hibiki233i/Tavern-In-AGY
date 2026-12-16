@@ -618,12 +618,12 @@ function ordered(text: string, parts: string[]) {
   }
 }
 
-it('exposes all 101 Host RPCs and initializes private JSON files', async () => {
+it('exposes all 104 Host RPCs and initializes private JSON files', async () => {
   const { dir } = fixture();
   const { names, call } = api(dir);
-  expect(names).toHaveLength(101);
+  expect(names).toHaveLength(104);
   expect(names.sort()).toEqual([
-    'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
+    'card.page', 'card.cover', 'card.favorite', 'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
     'catalog', 'previewDetail', 'story.configure', 'preset.import', 'preset.get', 'preset.togglePrompt',
     'preset.delete', 'lorebook.import', 'lorebook.get', 'lorebook.toggleEntry', 'lorebook.delete',
     'persona.save', 'persona.activate', 'persona.delete', 'regex.import', 'regex.toggle', 'regex.delete',

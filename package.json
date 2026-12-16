@@ -6,6 +6,8 @@
   "type": "module",
   "scripts": {
     "build:host": "npm run typecheck && node scripts/build-host.mjs",
+    "install:host": "node scripts/install-host.mjs",
+    "update:host": "git pull --ff-only origin main && npm ci && npm run build:host && npm run install:host",
     "build:backend": "tsc -p tsconfig.json",
     "build:ui": "vite build",
     "build": "npm run build:backend && npm run build:ui",

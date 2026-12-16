@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +9,24 @@ import { build } from 'esbuild';
 const script = fileURLToPath(import.meta.url);
 const projectRoot = path.resolve(path.dirname(script), '..');
 const maxModuleBytes = 2 * 1024 * 1024;
+
+// Keep the stamp outside the six-file Host package. Hash inputs and outputs
+// so a checkout, missing file or partial copy cannot fool a timestamp check.
+export function hostBuildStamp(root = projectRoot) {
+  const hash = createHash('sha256');
+  function visit(name) {
+    const file = path.join(root, name);
+    const stat = fs.lstatSync(file);
+    if (stat.isDirectory()) {
+      for (const child of fs.readdirSync(file).sort()) visit(path.join(name, child));
+    } else if (stat.isFile()) {
+      hash.update(JSON.stringify([name, stat.size])).update(fs.readFileSync(file));
+    } else throw Error('Unexpected build input: ' + name);
+  }
+  for (const name of ['src', 'scripts/build-host.mjs', 'package.json', 'package-lock.json',
+    'tsconfig.json', 'dist/host-extension']) visit(name);
+  return hash.digest('hex');
+}
 
 function packagePath(value, field) {
   if (typeof value !== 'string' || !value.trim() || path.win32.isAbsolute(value) ||
@@ -161,6 +180,7 @@ export async function buildHostExtension({
 if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === script) {
   const { values } = parseArgs({ options: { out: { type: 'string' } } });
   const { outDir, files } = await buildHostExtension({ outDir: values.out });
+  if (!values.out) fs.writeFileSync(outDir + '.sha256', hostBuildStamp());
   console.log(`Built Host extension in ${outDir}`);
   for (const { name, bytes } of files) console.log(`  ${name}  ${bytes} bytes`);
   console.log(`${files.length} files, ${files.reduce((sum, file) => sum + file.bytes, 0)} bytes total`);

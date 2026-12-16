@@ -4141,3 +4141,48 @@ textarea.ts-helper-code {
   justify-content: flex-end;
   margin-top: 6px;
 }
+
+/* Character library in the reader's existing settings drawer. */
+.ts-card-search, .ts-card-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.ts-card-search .ts-field { min-width: 0; flex: 1; }
+.ts-card-nav { justify-content: space-between; color: var(--ts-ink-muted); font-size: 12px; }
+.ts-card-nav [role="status"] { margin-left: auto; }
+.ts-card-nav [aria-pressed="true"] { color: var(--ts-ink-bright); background: var(--ts-rule); }
+.ts-card-list { margin: 0; padding: 0; list-style: none; }
+.ts-card-row {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto auto;
+  gap: 6px;
+  align-items: center;
+  padding: 12px 0;
+  border-top: 1px solid var(--ts-rule);
+}
+.ts-card-cover {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  overflow: hidden;
+  border-radius: 8px;
+  font: 20px var(--ts-serif);
+  background: var(--ts-rule);
+  color: var(--ts-ink);
+}
+.ts-card-cover img { width: 100%; height: 100%; object-fit: cover; }
+.ts-card-info { min-width: 0; overflow-wrap: anywhere; }
+.ts-card-info small {
+  display: block;
+  color: var(--ts-ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ts-card-info .ts-choice { width: 100%; min-width: 0; margin-top: 4px; }
+.ts-card-here { margin-left: 6px; font-size: 11px; color: var(--ts-malachite); }
+.ts-btn.ts-card-star { font-size: 19px; padding: 4px 6px; }
+.ts-card-star[aria-pressed="true"] { color: var(--ts-gamboge); }

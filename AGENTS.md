@@ -1,0 +1,47 @@
+# Tavern-In-AGY 与 CodexHost 同步指南
+
+本仓库维护 Antigravity 插件和 CodexHost 酒馆书房两套入口。每次同步都要同时核实提交历史、可运行的功能和安装产物。Git 自动合并只解决源码合并问题。
+
+## 确认范围
+
+1. 检查 `git status -sb`、`git remote -v`、`git branch -vv` 和 `git worktree list`，记下当前开发分支及其提交、本地 main、origin/main 和 upstream/main。保留已有改动、存档和分支。
+2. 分别执行 `git fetch upstream` 和 `git fetch origin`。本仓库的 upstream 是 FACK-ANTHROPEEC/Tavern-In-AGY，origin 是维护 CodexHost 的分叉仓库。不要向 upstream 推送。
+3. **在合并前**保存共同祖先及上游目标 SHA。用以下命令检查新增提交，逐项记录功能、修复、依赖、配置、迁移、安装和测试变化。同步已有合并提交时，用上次记录的上游 SHA 对比，避免遗漏已经合入但尚未适配的变更。
+
+```sh
+feature=$(git rev-parse HEAD)
+target=$(git rev-parse upstream/main)
+base=$(git merge-base "$feature" "$target")
+git log --oneline "$base..$target"
+git diff --stat "$base" "$target"
+git diff --name-only "$base" "$feature"
+git log --left-right --oneline main...origin/main
+```
+
+## 合并和适配
+
+- 核对 origin/main 独有提交，避免遗失分叉仓库的更新。在用户指定的目标分支整合上游和开发分支，能快进时使用 `git merge --ff-only`。历史分叉时保留双方提交并审查合并结果，避免硬重置或强推。通过 `git merge-base --is-ancestor "$feature" HEAD` 和 `git merge-base --is-ancestor "$target" HEAD` 核实祖先关系。
+- 逐项记录上游变更在 Host 的入口、验收用例和结论。区分共享实现已生效、Host 已移植、宿主专属、未完成。即使没有冲突，也要检查下面四条调用路径。
+
+| 上游入口 | CodexHost 核对位置 | 重点 |
+| --- | --- | --- |
+| src/core | src/codexhost/composer.ts、backend.ts、store.ts | 确认实际调用共享函数，检查默认值、序列化和重载 |
+| src/agy、plugin/agents、hooks | backend.ts、roles.ts、memory-addons.ts | RPC 注册、生成与取消、异步写回、线程与周目隔离 |
+| src/ui | page.mjs、web.mjs、reader.css | 主页面和右侧栏、窄屏、中文输入、并发请求和旧后端降级 |
+| scripts、package.json、plugin/plugin.json | scripts/build-host.mjs、scripts/install-host.mjs、src/codexhost/manifest.json | 分别验证构建、版本提示、安装与更新，保留用户数据 |
+
+- 优先复用共享引擎。Host 的角色卡按 cardId 聚合，周目按故事 id 操作。收藏和头像由同卡周目共享。不得为同步功能覆盖旧存档、清空配置或重建用户数据。卡片内容按不可信输入处理，保留沙箱、IPC 体积限制及分片传输。
+- 新的 RPC 同步更新注册清单测试。修改数据结构时覆盖旧文件缺字段、重启后读取和删除清理。版本变更要核对 Host 清单、HOST_VERSION、READER_VERSION，以及 AGY 的包版本、锁文件、插件清单、后端和 UI 版本。两个宿主可以独立发布，分别核对。
+
+## 验证和交付
+
+1. 在干净环境用 `npm ci` 安装锁定依赖。使用临时数据目录和合成样本，避免读取或提交真实角色卡、会话、凭据与本地构建产物。
+2. 运行 `npm test`、`npm run build`、`npm run build:host`、`npm run install:host -- --check` 和 `git diff --check`。Host 构建包含类型检查。检查六个扩展文件，单个 JS 模块不超过 2 MiB，包内不含独立 HTML 或 WASM。
+3. 使用构建后的 page.mjs 与 backend.mjs 联调。卡库至少覆盖 13 张卡、同卡多周目、全角和中文搜索、收藏切换与重启、末页回退、当前卡置顶和跨页缩略图。核对快速切换及旧存档。涉及生成或真实宿主的行为单独报告验证范围。
+4. 仅在任务包含安装时使用 `npm run install:host`。通过本机 CodexHost 控制台安装或更新，保留启用状态和数据。不要直接编辑正在使用的扩展目录。AGY 的 `npm run update` 和 `npm run install:plugin` 只操作 AGY。
+5. `npm run update:host` 用于获取 origin/main 上已经适配的代码并安装，只允许快进。开发同步仍需按本文检查 upstream/main。交付时报告两个提交范围、功能清单、测试结果、未验证项及本地提交、推送和安装状态。更新下方记录，便于下一次复查。
+
+## 同步记录
+
+- 上一次共享基线为 v0.9.0（c0ae3b2）。Host 已有 TableDB、QRF、RUBY 和独立的导演及写手调度。历史 AGY 增强代理套件、IM 桥接与 Discord 状态嵌入仍按宿主分别维护，不能从合并历史推断等价。
+- v0.9.1（e35629e）相对 c0ae3b2 新增 4 个提交。开发分支 2200d76 已在 4a8ba98 合并。Host 接入角色卡搜索、分页、按页缩略图、当前卡置顶、收藏与安装更新检查。验证入口见 tests/codexhost-library.test.ts、tests/codexhost-install.test.ts 和 tests/codexhost-build.test.ts。旧卡没有导入时丢弃的标签，仍可按名称检索。

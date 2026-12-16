@@ -4,6 +4,17 @@
 >
 > 基于 Antigravity 官方原生扩展体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Custom Agents + Skills）构建的本地互动小说与角色扮演创作侧边栏插件。
 
+## CodexHost 酒馆书房
+
+本分支提供独立的 CodexHost 扩展。下方的 Antigravity 安装指南适用于另一个宿主。
+
+- 在阅读器顶部点「卡库」，也可进入「设定 → 角色卡库」。每页 12 张，可按名称、标签或多个关键词查找，当前角色置顶。点击星标收藏，选择周目后点「打开」。同卡周目共享收藏，删除最后一个周目时自动清理。
+- 旧存档可按名称搜索。旧版导入时未保存的标签无法自动恢复。卡库按页读取缩略图，首次遇到未缓存的头像会分片读取原图，在本地生成小图。
+- 首次在仓库根目录运行 `npm ci`。执行 `npm run build:host` 可生成 `dist/host-extension`，通过 CodexHost 的本地目录安装功能选择该目录。
+- 使用 CodexHost 0.48 的本机控制台时，可打开控制台后执行 `npm run install:host`。脚本会检查源码和产物，按需重建并安装或更新酒馆书房。默认端口为 4399，可用 `CODEXHOST_CONSOLE_PORT` 指定。已关闭的扩展需在宿主中启用。安装后重新加载页面。
+- `npm run install:host -- --check` 只检查并按需构建。`--skip-build` 跳过自动重建，适用于已经验证过的构建产物。
+- 在本地 `main` 分支执行 `npm run update:host` 可从 origin/main 快进更新、按锁文件安装依赖、构建并安装。历史分叉时会停止。维护者同步上游时请参阅 [AGENTS.md](AGENTS.md)。
+
 ---
 
 ## ⚠️ 合规声明与免责叠甲 / Compliance & Disclaimer（使用前必读）

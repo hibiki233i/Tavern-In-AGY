@@ -42,6 +42,29 @@ export class ImageStore {
     catch { throw Error('图片不存在，可能已被移除。'); }
   }
 
+  // The reader downsamples the first time it sees an avatar. Keep derivatives
+  // next to immutable originals, out of story JSON and under the page IPC budget.
+  cover(id: string) {
+    if (!IMAGE_ID.test(id)) return;
+    try {
+      const file = join(this.dir, id + '.thumb.webp');
+      const stat = lstatSync(file);
+      if (!stat.isFile() || stat.size > 48 * 1024) return;
+      const bytes = readFileSync(file);
+      if (sniffImage(bytes)?.ext === 'webp') return 'data:image/webp;base64,' + bytes.toString('base64');
+    } catch { /* A cache miss falls back to the original avatar. */ }
+  }
+
+  saveCover(id: string, data: string) {
+    if (!IMAGE_ID.test(id) || typeof data !== 'string' || data.length > 64 * 1024) return false;
+    const bytes = Buffer.from(data, 'base64');
+    if (sniffImage(bytes)?.ext !== 'webp') return false;
+    try {
+      writeFileSync(join(this.dir, id + '.thumb.webp'), bytes, { flag: 'wx', mode: 0o600 });
+      return true;
+    } catch { return false; } // Already cached or read-only.
+  }
+
   /** Remove images no story or persona refers to. Recent files may belong to a write in progress. */
   collect(referenced: Set<string>, graceMs = 10 * 60 * 1000) {
     let names: string[];
@@ -52,6 +75,7 @@ export class ImageStore {
       const file = join(this.dir, name);
       try {
         if (Date.now() - statSync(file).mtimeMs < graceMs) continue;
+        rmSync(file + '.thumb.webp', { force: true });
         rmSync(file, { force: true });
         removed++;
       } catch { /* Leave a file that cannot be inspected. */ }

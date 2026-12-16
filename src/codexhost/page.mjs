@@ -4,6 +4,14 @@
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
+export const READER_VERSION = '0.9.1';
+export function versionWarning(versions) {
+  if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
+  if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
+  return '酒馆书房版本不一致（界面 ' + READER_VERSION + '，后端 ' + versions.runtime +
+    (versions.manifest ? '，清单 ' + versions.manifest : '') + '）。请重新安装扩展并刷新页面。';
+}
+
 const HANDS = [
   { id: 'claude-code', name: 'Claude Code' },
   { id: 'antigravity', name: 'Antigravity' },
@@ -14,6 +22,7 @@ const TABS = [
   { id: 'story', name: '本故事' },
   { id: 'memory', name: '记忆库', focus: 'desk-tab-memory' },
   { id: 'intel', name: '规划与分析', focus: 'desk-tab-intel' },
+  { id: 'cards', name: '角色卡库' },
   { id: 'presets', name: '预设' },
   { id: 'lorebooks', name: '世界书' },
   { id: 'personas', name: '人设' },
@@ -1638,6 +1647,8 @@ export function mount(container, api, context) {
     appliedSeq = seq;
     const previous = state.story;
     if (previous?.id !== view.id) {
+      shelf.page = 0;
+      chosenRuns.clear();
       if (previous) state.drafts.set(previous.id, draftBox.value);
       draftBox.value = state.drafts.get(view.id) ?? '';
       state.confirmUndo = false;
@@ -1707,6 +1718,10 @@ export function mount(container, api, context) {
   function applyLibrary(result) {
     if (!result || typeof result !== 'object') return;
     const lib = state.lib;
+    if (Array.isArray(result.stories) && 'setup' in result) {
+      lib.versionWarning = versionWarning(result.versions);
+      lib.cardLibrary = Boolean(result.versions?.runtime);
+    }
     if (Array.isArray(result.presets)) lib.presets = result.presets;
     if (Array.isArray(result.lorebooks)) lib.lorebooks = result.lorebooks;
     if (Array.isArray(result.personas)) lib.personas = result.personas;
@@ -3357,7 +3372,7 @@ export function mount(container, api, context) {
   function visibleTabs() {
     const reading = state.view === 'reader' && Boolean(state.story);
     const stage7 = reading && isStage7(state.story);
-    return TABS.filter((tab) => (tab.id === 'story' ? reading : tab.id === 'memory' || tab.id === 'intel' ? stage7 : true));
+    return TABS.filter((tab) => (tab.id === 'cards' ? state.lib.cardLibrary : tab.id === 'story' ? reading : tab.id === 'memory' || tab.id === 'intel' ? stage7 : true));
   }
 
   const tabFocus = (id) => TABS.find((tab) => tab.id === id)?.focus ?? `tab-${id}`;
@@ -3366,6 +3381,7 @@ export function mount(container, api, context) {
   function loadTabData(id) {
     if (id === 'memory') loadTdb();
     else if (id === 'intel') loadIntel();
+    else if (id === 'cards') requestCards();
   }
 
   function openDesk() {
@@ -3396,6 +3412,7 @@ export function mount(container, api, context) {
 
   function closeDesk() {
     if (!state.desk.open) return;
+    cancelCards();
     state.desk.open = false;
     state.desk.confirm = null;
     state.desk.ask = null;
@@ -3406,6 +3423,7 @@ export function mount(container, api, context) {
 
   function switchTab(id) {
     if (state.desk.tab === id) return;
+    cancelCards();
     state.desk.tab = id;
     state.desk.confirm = null;
     state.desk.notice = null;
@@ -5508,6 +5526,165 @@ export function mount(container, api, context) {
     return frame;
   }
 
+  // Keep the search control mounted while results and covers arrive (including during IME input).
+  const shelf = { query: '', page: 0, favorites: false, writing: false, seq: 0, timer: 0, result: null, error: '' };
+  const chosenRuns = new Map();
+  const covers = new Map();
+  const shelfOpen = () => !disposed && state.desk.open && state.desk.tab === 'cards';
+  const shelfResults = h('div', { class: 'ts-card-results' });
+  const search = h('input', {
+    type: 'search', class: 'ts-field', maxlength: '256', autocomplete: 'off', placeholder: '搜索角色名或标签',
+    'aria-label': '搜索角色卡', 'data-focus': 'card-search',
+    oncompositionstart: () => { composing = true; },
+    oncompositionend: () => { composing = false; searchCards(); },
+    oninput: (event) => { if (!composing && !event.isComposing) searchCards(); },
+  });
+  let composing = false;
+  function searchCards() {
+    shelf.query = search.value;
+    requestCards(0, 120);
+  }
+  function cancelCards() {
+    win.clearTimeout(shelf.timer);
+    shelf.seq++;
+  }
+  function requestCards(page = shelf.page, delay = 0) {
+    cancelCards();
+    shelf.page = page;
+    shelf.error = '';
+    shelf.result = null;
+    deskBody.scrollTop = 0;
+    const seq = shelf.seq;
+    paintCards();
+    shelf.timer = win.setTimeout(async () => {
+      if (!shelfOpen() || seq !== shelf.seq) return;
+      try {
+        const data = await invoke('card.page', {
+          query: shelf.query, page, favorites: shelf.favorites, storyId: state.story?.id,
+        });
+        if (!shelfOpen() || seq !== shelf.seq) return;
+        shelf.result = data;
+        shelf.page = data.page;
+        paintCards();
+        void loadCovers(data.cards, seq);
+      } catch (err) {
+        if (!shelfOpen() || seq !== shelf.seq) return;
+        shelf.error = errorText(err);
+        paintCards();
+      }
+    }, delay);
+  }
+
+  // Only one thumbnail transfer at a time. The Host has four shared download slots.
+  let coverQueue = Promise.resolve();
+  function loadCovers(cards, seq) {
+    coverQueue = coverQueue.then(async () => {
+      for (const { avatar, cover } of cards) {
+        if (!shelfOpen() || seq !== shelf.seq) return;
+        if (!avatar || cover || covers.has(avatar)) continue;
+        try {
+          const current = () => shelfOpen() && seq === shelf.seq;
+          const original = pictures.get(avatar)?.url ?? await readPicture(avatar, current);
+          if (!current()) return;
+          const img = h('img', { src: original });
+          await img.decode();
+          if (!current()) return;
+          const canvas = h('canvas', { width: 112, height: 112 });
+          const side = Math.min(img.naturalWidth, img.naturalHeight);
+          canvas.getContext('2d').drawImage(img, (img.naturalWidth - side) / 2,
+            (img.naturalHeight - side) / 2, side, side, 0, 0, 112, 112);
+          const url = canvas.toDataURL('image/webp', 0.82);
+          covers.set(avatar, url);
+          if (covers.size > 120) covers.delete(covers.keys().next().value);
+          for (const node of shelfResults.querySelectorAll('[data-cover]')) {
+            if (node.dataset.cover === avatar) node.replaceChildren(h('img', { src: covers.get(avatar), alt: '' }));
+          }
+          if (url.startsWith('data:image/webp;base64,')) {
+            await invoke('card.cover', { imageId: avatar, data: url.split(',')[1] });
+          }
+        } catch { /* A missing or undecodable cover keeps its initial. */ }
+      }
+    });
+    return coverQueue;
+  }
+
+  async function starCard(card) {
+    if (shelf.writing) return;
+    shelf.writing = true;
+    paintCards();
+    try {
+      await invoke('card.favorite', { id: card.id, favorite: !card.favorite });
+      if (shelfOpen()) requestCards();
+    } catch (err) {
+      if (shelfOpen()) shelf.error = '收藏未保存。' + errorText(err);
+    } finally {
+      shelf.writing = false;
+      if (shelfOpen()) paintCards();
+    }
+  }
+
+  function cardRow(card) {
+    const runs = state.stories.filter((item) => item.cardId === card.id);
+    const chooser = h('select', { class: 'ts-choice', 'aria-label': card.name + '的周目', 'data-focus': 'runs-' + card.id,
+      onchange: (event) => chosenRuns.set(card.id, event.target.value) },
+      runs.map((run) => h('option', { value: run.id, text: runName(run) + ' · ' + run.count + ' 楼' })));
+    chooser.value = runs.find(run => run.id === chosenRuns.get(card.id))?.id ?? card.storyId;
+    const cover = card.cover || covers.get(card.avatar);
+    return h('li', { class: 'ts-card-row', 'aria-current': card.active ? 'true' : null },
+      h('span', { class: 'ts-card-cover', 'data-cover': card.avatar, 'aria-hidden': 'true' },
+        cover ? h('img', { src: cover, alt: '' }) : Array.from(card.name.trim())[0] || '·'),
+      h('div', { class: 'ts-card-info' },
+        h('strong', { title: card.name, text: card.name }),
+        card.active ? h('span', { class: 'ts-card-here', text: '当前' }) : null,
+        h('small', { text: card.scenario || (card.embedded ? '内嵌世界书 ' + card.embedded + ' 条' : '无内嵌世界书') }),
+        runs.length > 1 ? chooser : null),
+      h('button', { type: 'button', class: 'ts-btn ts-card-star', disabled: shelf.writing,
+        'data-focus': 'star-' + card.id, 'aria-label': (card.favorite ? '取消收藏 ' : '收藏 ') + card.name,
+        'aria-pressed': String(card.favorite), text: card.favorite ? '★' : '☆', onclick: () => starCard(card) }),
+      h('button', { type: 'button', class: 'ts-btn', disabled: state.busy, 'data-focus': 'read-' + card.id,
+        text: '打开', 'aria-label': '打开 ' + card.name, onclick: () => {
+          if (state.busy) return;
+          closeDesk();
+          openStory(chooser.value || card.storyId);
+        } }));
+  }
+
+  function paintCards() {
+    if (!shelfOpen()) return;
+    const data = shelf.result;
+    const button = (text, onclick, attrs = {}) => h('button', { type: 'button', class: 'ts-btn', text, onclick, ...attrs });
+    if (!data) {
+      shelfResults.replaceChildren(shelf.error
+        ? h('p', { role: 'alert' }, shelf.error, button('重试', () => requestCards()))
+        : h('p', { role: 'status', class: 'ts-hint', text: '读取中…' }));
+      return;
+    }
+    const { page, pageCount, cards, count, total, favoriteCount } = data;
+    const tab = (label, favorites) => button(label, () => {
+      shelf.favorites = favorites;
+      requestCards(0);
+    }, { 'aria-pressed': String(shelf.favorites === favorites) });
+    shelfResults.replaceChildren(
+      h('div', { class: 'ts-card-nav' }, tab('全部 · ' + total, false), tab('收藏 · ' + favoriteCount, true),
+        h('span', { role: 'status', text: shelf.query.trim() ? '找到 ' + count + ' 张' : '共 ' + count + ' 张' })),
+      ...(shelf.error ? [h('p', { role: 'alert', text: shelf.error })] : []),
+      ...(pageCount > 1 ? [h('nav', { class: 'ts-card-nav', 'aria-label': '角色卡分页' },
+        button('上一页', () => requestCards(page - 1), { disabled: page === 0 }),
+        h('span', { text: '第 ' + (page + 1) + ' / ' + pageCount + ' 页' }),
+        button('下一页', () => requestCards(page + 1), { disabled: page + 1 === pageCount }))] : []),
+      cards.length ? h('ul', { class: 'ts-card-list', 'aria-label': '角色卡列表' }, cards.map(cardRow))
+        : h('p', { class: 'ts-hint', text: !total ? '从「新故事」导入角色卡。'
+          : shelf.favorites && !shelf.query.trim() ? '在「全部」中点 ☆ 收藏角色卡。' : '没有匹配的角色卡。' }));
+  }
+
+  const cardPanel = h('section', { class: 'ts-card-library' },
+    h('div', { class: 'ts-card-search' }, search,
+      h('button', { type: 'button', class: 'ts-btn', text: '清除', onclick: () => {
+        search.value = '';
+        searchCards();
+        search.focus();
+      } })), shelfResults);
+
   // Playthroughs of one card sit together under the card's name; a lone one names its card inline.
   function switchOptions() {
     const groups = new Map();
@@ -5542,6 +5719,14 @@ export function mount(container, api, context) {
     }
 
     const tools = h('div', { class: 'ts-head-tools' });
+    if (state.lib.cardLibrary && switching) tools.append(h('button', {
+      class: 'ts-btn', type: 'button', disabled: state.busy, 'data-focus': 'card-library',
+      'aria-haspopup': 'dialog', text: '卡库', onclick: () => {
+        state.desk.tab = 'cards';
+        openDesk();
+        search.focus();
+      },
+    }));
     if (state.view === 'reader') {
       tools.append(h('button', {
         class: 'ts-btn', type: 'button', disabled: state.busy, 'data-focus': 'new',
@@ -5555,6 +5740,7 @@ export function mount(container, api, context) {
       onclick: openDesk, text: '设定',
     }));
     header.replaceChildren(h('div', { class: 'ts-measure ts-head-row' }, title, tools));
+    if (state.lib.versionWarning) header.append(h('div', { class: 'ts-measure ts-hint', role: 'status', text: state.lib.versionWarning }));
   }
 
   function identityFields() {
@@ -6126,6 +6312,27 @@ export function mount(container, api, context) {
   const imageReady = () => isPlainObject(state.lib.imageGen);
   // A picture as a data: URL, which the Host page allows. Fetched once in chunks, then kept for the session.
   const pictures = new Map();
+  async function readPicture(id, current) {
+    const begun = await invoke('image.open', { imageId: id });
+    try {
+      const count = Number(begun?.chunkCount);
+      if (!PICTURE_MIMES.has(begun?.mime) || !Number.isInteger(count) || count < 1) throw new Error('bad picture');
+      const parts = [];
+      for (let index = 0; index < count; index++) {
+        if (!current()) throw new Error('cancelled');
+        const piece = await invoke('export.chunk', { downloadId: begun.downloadId, index });
+        parts.push(fromBase64(String(piece?.data ?? '')));
+      }
+      const bytes = new Uint8Array(parts.reduce((n, part) => n + part.length, 0));
+      let at = 0;
+      for (const part of parts) { bytes.set(part, at); at += part.length; }
+      return `data:${begun.mime};base64,${toBase64(bytes)}`;
+    } catch (err) {
+      if (begun?.downloadId) await invoke('export.abort', { downloadId: begun.downloadId }).catch(() => {});
+      throw err;
+    }
+  }
+
   function pictureSrc(id) {
     if (typeof id !== 'string' || !id) return null;
     const known = pictures.get(id);
@@ -6133,18 +6340,7 @@ export function mount(container, api, context) {
     pictures.set(id, { url: null });
     void (async () => {
       try {
-        const begun = await invoke('image.open', { imageId: id });
-        const count = Number(begun?.chunkCount);
-        if (!PICTURE_MIMES.has(begun?.mime) || !Number.isInteger(count) || count < 1) throw new Error('bad picture');
-        const parts = [];
-        for (let index = 0; index < count; index++) {
-          const piece = await invoke('export.chunk', { downloadId: begun.downloadId, index });
-          parts.push(fromBase64(String(piece?.data ?? '')));
-        }
-        const bytes = new Uint8Array(parts.reduce((n, part) => n + part.length, 0));
-        let at = 0;
-        for (const part of parts) { bytes.set(part, at); at += part.length; }
-        pictures.set(id, { url: `data:${begun.mime};base64,${toBase64(bytes)}` });
+        pictures.set(id, { url: await readPicture(id, () => !disposed) });
       } catch {
         pictures.set(id, { url: null, failed: true });
       }
@@ -9640,14 +9836,15 @@ export function mount(container, api, context) {
     // A story opened while one of its detail tabs is showing reads that story's details.
     if (desk.tab === 'memory' && state.desk.tdb?.id !== state.story?.id) loadTdb();
     if (desk.tab === 'intel' && state.desk.intel?.id !== state.story?.id) loadIntel();
-    const panel = desk.tab === 'story' ? storyPanel(state.story)
+    const panel = desk.tab === 'cards' ? cardPanel
+      : desk.tab === 'story' ? storyPanel(state.story)
       : desk.tab === 'memory' ? memoryPanel(state.story)
         : desk.tab === 'intel' ? intelPanel(state.story)
           : desk.tab === 'presets' ? presetsPanel()
             : desk.tab === 'lorebooks' ? lorebooksPanel()
               : desk.tab === 'personas' ? personasPanel()
                 : regexPanel();
-    deskBody.replaceChildren(panel);
+    if (deskBody.firstChild !== panel) deskBody.replaceChildren(panel);
     deskBody.scrollTop = deskScrollReset ? 0 : top;
     deskScrollReset = false;
     // A chunked upload shows its progress where its result will be reported.
@@ -9659,7 +9856,7 @@ export function mount(container, api, context) {
     else deskStatus.replaceChildren();
   }
 
-  // Seven tabs do not fit a 360px sidebar: the strip scrolls sideways, keeps the chosen tab in
+  // The tabs do not fit a 360px sidebar: the strip scrolls sideways, keeps the chosen tab in
   // view, and fades whichever edge has more tabs beyond it.
   function revealTab() {
     const tab = deskTabs.querySelector('[aria-selected="true"]');
@@ -9748,6 +9945,8 @@ export function mount(container, api, context) {
   function dispose() {
     if (disposed) return;
     disposed = true;
+    cancelCards();
+    covers.clear();
     win.clearTimeout(pollTimer);
     win.clearTimeout(copyTimer);
     win.clearTimeout(libTimer);

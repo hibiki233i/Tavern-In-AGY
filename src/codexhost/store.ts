@@ -91,6 +91,8 @@ export type Card = Pick<CharacterCard, 'name' | 'description' | 'personality' | 
     depthPrompt?: DepthPrompt;
     /** The character's avatar (an image id): the card PNG itself, an upload or a generated one. */
     avatarImage?: string;
+    tags?: string[];
+    importedAt?: string;
   };
 
 // SillyTavern writes { prompt, depth, role } with depth 4 and role system by default.
@@ -166,6 +168,7 @@ export function normalizeImageSettings(raw: unknown): ImageSettings {
   return { harness, ...(model && { model }), ...(thinking && { thinking }), style };
 }
 export type Library = {
+  favoriteCardIds?: string[];
   imageGen: ImageSettings;
   externalApi: ExternalApiSettings;
   helperScripts: (TavernHelperScript & { id: string })[];
@@ -223,6 +226,8 @@ export function readLibrary(file: string, warnings: string[] = []): Library {
   library.presets ??= [];
   library.lorebooks ??= [];
   library.regexScripts ??= [];
+  library.favoriteCardIds = Array.isArray(library.favoriteCardIds)
+    ? [...new Set(library.favoriteCardIds.filter(id => typeof id === 'string'))] : [];
   library.helperScripts = withHelperScriptIds(Array.isArray(library.helperScripts) ? library.helperScripts : []);
   library.imageGen = normalizeImageSettings(library.imageGen);
   for (const persona of library.personas) if (persona.avatar !== undefined && !IMAGE_ID.test(persona.avatar)) delete persona.avatar;
@@ -296,6 +301,7 @@ export function storeCard(parsed: CharacterCard): Card {
   if (scripts.reduce((sum, script) => sum + Buffer.byteLength(script.content), 0) > 256 * 1024)
     throw Error('卡片助手脚本超过 256 KiB。');
   const card = { ...(scripts.length && { tavernHelperScripts: scripts }), ...(analyzerConfig && { analyzerConfig }),
+    tags: parsed.tags, importedAt: parsed.importedAt,
     ...(depthPrompt && { depthPrompt }), name, description, personality, scenario, firstMessage, alternateGreetings,
     systemPrompt, postHistoryInstructions, messageExample, embeddedLorebook, regexScripts };
   checkSize(card, '卡片文本');
