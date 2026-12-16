@@ -1622,6 +1622,120 @@
   margin-left: -8px;
 }
 
+/* ---------- director execution mode: cross-engine sub-session or native subagent */
+
+/* With the mode switch shown, the writer heading and the switch share one row;
+   it wraps under the heading only when the panel is too narrow for both. */
+.ts-hands-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  margin-bottom: 6px;
+}
+
+.ts-hands-title {
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+}
+
+.ts-mode-switch {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+/* A two-cell rail cut from the same stock as the writer row below it. */
+.ts-mode-rail {
+  display: flex;
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.ts-mode {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ts-mode + .ts-mode {
+  border-left: 1px solid var(--ts-rule);
+}
+
+.ts-mode input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+
+.ts-mode:hover {
+  color: var(--ts-ink);
+  background: var(--ts-wash);
+}
+
+.ts-mode:has(input:checked) {
+  color: var(--ts-ink-bright);
+  background: color-mix(in srgb, var(--hand) 14%, transparent);
+}
+
+.ts-mode:has(input:focus-visible) {
+  outline: 2px solid var(--hand);
+  outline-offset: -2px;
+}
+
+.ts-mode:has(input:disabled) {
+  cursor: not-allowed;
+}
+
+.ts-mode:has(input:disabled:not(:checked)) {
+  color: color-mix(in srgb, var(--ts-ink-muted) 55%, transparent);
+  background: transparent;
+}
+
+/* Ruled out by the native-subagent mode, which is not the same as unavailable:
+   the cell is hatched like a struck-out ledger box and its pigment stripe all but fades. */
+.ts-hand-row .ts-hand.is-locked,
+.ts-hand-row .ts-hand.is-locked:hover {
+  background: repeating-linear-gradient(
+    135deg,
+    transparent 0 5px,
+    color-mix(in srgb, var(--ts-rule) 75%, transparent) 5px 6px
+  );
+  cursor: not-allowed;
+}
+
+.ts-hand.is-locked::before {
+  opacity: 0.15;
+}
+
+/* The director's own pill: "原生子代理 · 用完即毁" in two halves that never break inside. */
+.ts-hand-state.is-split {
+  white-space: normal;
+}
+
+.ts-hand-state.is-split > span {
+  white-space: nowrap;
+}
+
+/* A subagent tier that cannot change (any director but Antigravity) reads as a fixed value. */
+.ts-writer-bar .ts-writer-tier.is-fixed {
+  padding-right: 8px;
+  color: var(--ts-ink);
+  background-image: none;
+  cursor: default;
+}
+
 /* ---------- import */
 
 .ts-import {
@@ -2401,6 +2515,18 @@
     grid-template-areas:
       "model model"
       "role link";
+  }
+}
+
+/* Below about 440px a third of the writer row cannot hold "原生子代理 · 用完即毁" on one line:
+   the two halves stack and the dot goes, rather than the text being cut short. */
+@container ts (max-width: 440px) {
+  .ts-hand-state.is-split > span {
+    display: block;
+  }
+
+  .ts-hand-state.is-split > .ts-hand-sep {
+    display: none;
   }
 }
 

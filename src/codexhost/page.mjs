@@ -49,6 +49,15 @@ const BUILTIN_WRITER_ROLES = [
 const THINKING_NAMES = new Map([
   ['none', '不思考'], ['minimal', '极简'], ['low', '低'], ['medium', '中'], ['high', '高'], ['xhigh', '超高'], ['max', '最大'],
 ]);
+// v0.6.1: a director can also write through its own engine's native subagent, gone once the floor is written.
+// Only an Antigravity director offers tiers; every other engine's subagent inherits the director's model.
+const SUBAGENT_TIERS = [
+  { id: 'inherit', label: '继承导演（默认）', short: '继承导演' },
+  { id: 'pro', label: 'Pro', short: 'Pro' },
+  { id: 'flash', label: 'Flash', short: 'Flash' },
+  { id: 'flash_lite', label: 'Flash Lite', short: 'Flash Lite' },
+];
+const SUBAGENT_PREFIX = 'subagent:';
 
 // SillyTavern world-info positions, numeric and named; 4 / atDepth is rendered with its depth.
 const LORE_POSITIONS = new Map([
@@ -92,12 +101,22 @@ const validFullFloors = (text) => /^\d+$/.test(String(text).trim())
 // Stage-six backends report dispatchMode; without it a story keeps the direct, bound-session flow.
 const isDirectorMode = (story) => (typeof story?.dispatchMode === 'string' ? story.dispatchMode === 'director' : false);
 const viaDirector = (pending) => pending?.dispatchKind === 'director';
+// A turn written by the director's native subagent: no writer thread, only the director's own.
+const viaSubagent = (pending) => viaDirector(pending)
+  && (pending?.directorMode === 'subagent' || str(pending?.model).startsWith(SUBAGENT_PREFIX));
 // Bindings only matter to the direct flow; a director never asks for a session to be rebound.
 const boundDirect = (story) => !isDirectorMode(story) && hasBindings(story);
 const str = (value) => (typeof value === 'string' ? value.trim() : '');
 // Catalog ids may carry the harness ("codex/…"); the bare name is what a reader recognises.
-const shortModel = (id) => str(id).replace(/^.*\//, '');
-const modelKey = (value) => shortModel(value).toLowerCase().replace(/[\s_]+/g, '-');
+const bareModel = (id) => str(id).replace(/^.*\//, '');
+// Native-subagent turns record "subagent:<tier>"; the reader sees the tier in words, never the prefix.
+function shortModel(id) {
+  const raw = str(id);
+  if (!raw.startsWith(SUBAGENT_PREFIX)) return bareModel(raw);
+  const tier = raw.slice(SUBAGENT_PREFIX.length).trim() || 'inherit';
+  return `原生子代理 · ${SUBAGENT_TIERS.find((t) => t.id === tier)?.short ?? tier}`;
+}
+const modelKey = (value) => bareModel(value).toLowerCase().replace(/[\s_]+/g, '-');
 const thinkingName = (id) => THINKING_NAMES.get(id) ?? id;
 
 // catalog().harnesses[].models: full entries now, though an older catalog may send bare strings.
@@ -654,6 +673,9 @@ export function mount(container, api, context) {
     if (story.pending) return story.pending.harness;
     const draft = draftOf(story);
     if (draft && typeof draft.harness === 'string' && draft.harness) return draft.harness;
+    // A native subagent writes on the director's own engine; no other writer can be chosen.
+    const pinned = pinnedHand(story);
+    if (pinned) return pinned;
     const chosen = state.hands.get(story.id);
     if (chosen && usable(chosen)) return chosen;
     return defaultHand(story);
@@ -683,9 +705,29 @@ export function mount(container, api, context) {
   }
 
   function picksOf(id) {
-    if (!state.writerPicks.has(id)) state.writerPicks.set(id, { hands: {}, role: null });
+    if (!state.writerPicks.has(id)) state.writerPicks.set(id, { hands: {}, role: null, directorMode: null, tier: null });
     return state.writerPicks.get(id);
   }
+
+  // Execution mode for a director-mode story: 'thread' (a writer sub-session on any engine)
+  // or 'subagent' (the director's native subagent). Backends without directorMode stay 'thread'.
+  function directorModeOf(story) {
+    const mode = state.writerPicks.get(story?.id)?.directorMode ?? story?.directorMode;
+    return mode === 'subagent' ? 'subagent' : 'thread';
+  }
+
+  const isSubagentMode = (story) => isDirectorMode(story) && directorModeOf(story) === 'subagent';
+  const directorHand = () => (HANDS.some((x) => x.id === state.director?.harness) ? state.director.harness : null);
+  const pinnedHand = (story) => (isSubagentMode(story) ? directorHand() : null);
+
+  // Tiers exist only for an Antigravity director; any other engine's subagent inherits.
+  function subagentTier(story) {
+    if (state.director?.harness !== 'antigravity') return 'inherit';
+    const tier = state.writerPicks.get(story?.id)?.tier ?? str(story?.subagentTier);
+    return SUBAGENT_TIERS.some((t) => t.id === tier) ? tier : 'inherit';
+  }
+
+  const tierLabel = (tier) => SUBAGENT_TIERS.find((t) => t.id === tier)?.label ?? tier;
 
   // A choice made in the dock wins, then the story's saved choice, then the catalog default.
   function writerPick(story, hand) {
@@ -716,9 +758,19 @@ export function mount(container, api, context) {
 
   // start / regenerate / preview in director mode: no thread, the director picks the session.
   function directorParams(story, hand, extra) {
+    const base = { id: story.id, revision: story.revision, dispatchMode: 'director' };
+    if (isSubagentMode(story)) {
+      // The director's own engine writes: no model or thinking goes out, only the tier.
+      return {
+        ...base, harness: directorHand() ?? hand, directorMode: 'subagent', subagentTier: subagentTier(story),
+        writerRole: writerRole(story), ...extra,
+      };
+    }
     const pick = writerPick(story, hand);
     return {
-      id: story.id, revision: story.revision, harness: hand, dispatchMode: 'director',
+      ...base, harness: hand,
+      // Only a backend that reports the execution modes is told which one this turn uses.
+      ...(typeof story.directorMode === 'string' ? { directorMode: 'thread' } : {}),
       ...(pick.model ? { model: pick.model } : {}),
       ...(pick.thinking ? { thinking: pick.thinking } : {}),
       writerRole: writerRole(story), ...extra,
@@ -1189,9 +1241,9 @@ export function mount(container, api, context) {
       state.drafts.delete(story.id);
       applyView(view, seq);
       pendingScroll = 'bottom';
-      announce(directed
-        ? `已交给酒馆导演，派 ${handName(hand)} 写第 ${floor} 楼`
-        : `已交给 ${handName(hand)}，正在写第 ${floor} 楼`);
+      announce(!directed ? `已交给 ${handName(hand)}，正在写第 ${floor} 楼`
+        : isSubagentMode(story) ? `已交给酒馆导演，由 ${handName(hand)} 原生子代理写第 ${floor} 楼`
+          : `已交给酒馆导演，派 ${handName(hand)} 写第 ${floor} 楼`);
     }, { refresh: true });
   }
 
@@ -1293,9 +1345,9 @@ export function mount(container, api, context) {
       const { view, seq } = await call('regenerate', params);
       applyView(view, seq);
       pendingScroll = 'bottom';
-      announce(directed
-        ? `已交给酒馆导演，派 ${handName(hand)} 重抽第 ${last.index} 楼`
-        : `已交给 ${handName(hand)}，正在重抽第 ${last.index} 楼`);
+      announce(!directed ? `已交给 ${handName(hand)}，正在重抽第 ${last.index} 楼`
+        : isSubagentMode(story) ? `已交给酒馆导演，由 ${handName(hand)} 原生子代理重抽第 ${last.index} 楼`
+          : `已交给酒馆导演，派 ${handName(hand)} 重抽第 ${last.index} 楼`);
     }, { refresh: true });
   }
 
@@ -1688,28 +1740,35 @@ export function mount(container, api, context) {
   // next turn uses them even if saving fails; every turn also sends them explicitly.
   // Saving is quiet: it never sets busy, only holds the dock controls that would race on the
   // revision, and the revision it adds is not allowed to rebuild the manuscript (and its plates).
-  function saveWriter(patch, spoken) {
+  // Resolves true once the story has saved the patch. scope 'desk' reports in the settings drawer.
+  function saveWriter(patch, spoken, scope = 'main') {
     const story = state.story;
     if (!story || held(story) || state.busy || state.writerSaving || !isDirectorMode(story)) {
       render();
-      return;
+      return Promise.resolve(false);
     }
     const keep = activeElement()?.getAttribute('data-focus') ?? null;
     state.writerSaving = true;
-    state.notice = null;
+    setNotice(scope, null);
     render();
-    void (async () => {
+    return (async () => {
       try {
         const { view, seq } = await call('story.configure', { id: story.id, revision: story.revision, ...patch });
-        if (disposed) return;
+        if (disposed) return false;
         const base = quietRevision?.id === story.id && quietRevision.to === story.revision ? quietRevision.from : story.revision;
         if (applyView(view, seq)) quietRevision = { id: view.id, from: base, to: view.revision };
-        if (spoken) announce(spoken);
+        if (spoken) {
+          if (scope === 'desk') say(spoken);
+          else announce(spoken);
+        }
+        return true;
       } catch (error) {
-        if (disposed) return;
-        state.notice = { tone: 'error', text: `${errorText(error)} 这次的选择仍会用在下一轮。` };
-        announce(state.notice.text);
+        if (disposed) return false;
+        const text = `${errorText(error)} 这次的选择仍会用在下一轮。`;
+        setNotice(scope, { tone: 'error', text });
+        announce(text);
         await refreshStory();
+        return false;
       } finally {
         if (!disposed) {
           state.writerSaving = false;
@@ -1747,6 +1806,48 @@ export function mount(container, api, context) {
     if (!story || state.busy || !slug) return;
     picksOf(story.id).role = slug;
     saveWriter({ writerRole: slug }, `写手子体改为${roleName(slug)}`);
+  }
+
+  // Mode and tier are kept locally only until the story reports them back, so a later change
+  // from the settings drawer or another window shows through instead of a stale local copy.
+  function settlePick(id, key, ok, value) {
+    const picks = state.writerPicks.get(id);
+    if (ok && picks && state.story?.id === id && picks[key] === value) picks[key] = null;
+  }
+
+  // The dock switch and the settings drawer share this, so both always show the same mode.
+  function pickDirectorMode(value, scope = 'main') {
+    const story = state.story;
+    const mode = value === 'subagent' ? 'subagent' : 'thread';
+    const harness = directorHand();
+    if (!story || state.busy || state.writerSaving || held(story) || !isDirectorMode(story)
+      || mode === directorModeOf(story) || (mode === 'subagent' && !harness)) {
+      render();
+      return;
+    }
+    picksOf(story.id).directorMode = mode;
+    // Native subagents write on the director's engine: the selected writer lines up with it.
+    if (mode === 'subagent') state.hands.set(story.id, harness);
+    state.confirmUndo = false;
+    const spoken = mode === 'subagent'
+      ? `已改为原生子代理：由导演所在的 ${handName(harness)} 用子代理执笔，写完即毁，执笔后端锁定为 ${handName(harness)}。`
+      : '已改为跨引擎子会话：可以自由切换三个后端和具体模型。';
+    void saveWriter({ directorMode: mode }, spoken, scope).then((ok) => {
+      settlePick(story.id, 'directorMode', ok && str(state.story?.directorMode) === mode, mode);
+    });
+  }
+
+  function pickTier(value) {
+    const story = state.story;
+    const tier = SUBAGENT_TIERS.find((t) => t.id === value)?.id;
+    if (!story || !tier || state.busy || state.writerSaving || held(story) || !isSubagentMode(story)) {
+      render();
+      return;
+    }
+    picksOf(story.id).tier = tier;
+    void saveWriter({ subagentTier: tier }, `子代理档位改为${tierLabel(tier)}`).then((ok) => {
+      settlePick(story.id, 'tier', ok && str(state.story?.subagentTier) === tier, tier);
+    });
   }
 
   // ---------- desk: story settings and the shared libraries
@@ -2683,7 +2784,11 @@ export function mount(container, api, context) {
     const model = pendingModel(pending);
     let working;
     if (!directed) working = redraft ? `正在用 ${name} 重抽第 ${n} 楼的新候选…` : `${name} 正在执笔…`;
-    else if (pending.stage === 'writing') working = redraft ? `${name}${model} 写手正在重抽第 ${n} 楼的新候选…` : `${name}${model} 写手正在执笔…`;
+    else if (viaSubagent(pending)) {
+      working = redraft
+        ? `酒馆导演正通过 ${name} 原生子代理重抽第 ${n} 楼（写完即毁）…`
+        : `酒馆导演正通过 ${name} 原生子代理执笔（写完即毁）…`;
+    } else if (pending.stage === 'writing') working = redraft ? `${name}${model} 写手正在重抽第 ${n} 楼的新候选…` : `${name}${model} 写手正在执笔…`;
     else working = `酒馆导演正在派发 ${name} 写手子会话…`;
     const label = !pending.turnId
       ? `${subject}没有收到发送回执。`
@@ -2963,6 +3068,7 @@ export function mount(container, api, context) {
       s.pending?.mode ?? null, Boolean(s.pending?.stopping), s.pending?.blockedReason ?? null,
       // Director turns change stage and writer without a new revision; the mode rewords the confirmations.
       s.dispatchMode ?? null, s.pending?.stage ?? null, s.pending?.writerThread ?? null, s.pending?.model ?? null,
+      s.pending?.directorMode ?? null,
       state.writerRoles.length,
       Boolean(state.syncError), greetingAt(s), greetingTotal(s),
       isStage3(s) || !s.floors.length || draft ? state.busy : false, hasBindings(s),
@@ -3006,22 +3112,43 @@ export function mount(container, api, context) {
   function handPicker(story, hand, locked) {
     const name = `ts-hand-${uid}`;
     const directed = isDirectorMode(story);
-    return h('fieldset', { class: 'ts-hands', disabled: locked || state.busy },
-      h('legend', {
-        text: !locked ? '下一楼由谁执笔'
-          : !story.pending ? '这份草稿的执笔者'
-            : isRedraft(story.pending) ? '这次重抽的执笔者' : '这一楼的执笔者',
-      }),
+    // Native-subagent mode: the director's engine is the writer, the other two are ruled out.
+    const native = pinnedHand(story);
+    const heading = !locked ? '下一楼由谁执笔'
+      : !story.pending ? '这份草稿的执笔者'
+        : isRedraft(story.pending) ? '这次重抽的执笔者' : '这一楼的执笔者';
+    const modes = locked ? null : modeSwitch(story);
+    const set = h('fieldset', { class: 'ts-hands', disabled: locked || state.busy },
+      // With the mode switch beside it, the visible heading moves into that row; the legend still names the group.
+      h('legend', { class: modes ? 'ts-sr' : null, text: heading }),
       h('div', { class: 'ts-hand-row' }, HANDS.map((x) => {
         const off = !usable(x.id);
+        const pinned = Boolean(native) && x.id !== native;
         // With a director every ready writer can be sent at once; the pill names its chosen model.
-        const model = !off && directed ? shortModel(writerPick(story, x.id).model) : '';
-        const status = off ? '不可用'
-          : directed ? model || '可派发'
-            : story.bindings?.[x.id] ? '已绑定' : '待绑定';
-        return h('label', { class: 'ts-hand', 'data-hand': x.id, title: model ? `${x.name}，模型 ${model}` : null },
+        const model = !off && directed && !native ? shortModel(writerPick(story, x.id).model) : '';
+        let status;
+        let title = model ? `${x.name}，模型 ${model}` : null;
+        if (off) {
+          status = h('span', { class: 'ts-hand-state', text: '不可用' });
+        } else if (pinned) {
+          status = h('span', { class: 'ts-hand-state', text: '此模式不可切换' });
+          title = `原生子代理模式固定由导演所在的 ${handName(native)} 执笔；切回「跨引擎子会话」才能换后端。`;
+        } else if (native) {
+          // Two unbreakable halves: one line when there is room, stacked without the dot in a narrow panel.
+          status = h('span', { class: 'ts-hand-state is-split' },
+            h('span', { text: '原生子代理' }),
+            h('span', { class: 'ts-hand-sep', 'aria-hidden': 'true', text: ' · ' }),
+            h('span', { text: '用完即毁' }));
+          title = '由导演引擎内置子代理执笔并用完即毁';
+        } else {
+          status = h('span', {
+            class: 'ts-hand-state',
+            text: directed ? model || '可派发' : story.bindings?.[x.id] ? '已绑定' : '待绑定',
+          });
+        }
+        return h('label', { class: `ts-hand${pinned ? ' is-locked' : ''}`, 'data-hand': x.id, title },
           h('input', {
-            type: 'radio', name, value: x.id, checked: x.id === hand, disabled: off, 'data-focus': `hand-${x.id}`,
+            type: 'radio', name, value: x.id, checked: x.id === hand, disabled: off || pinned, 'data-focus': `hand-${x.id}`,
             onchange: () => {
               state.hands.set(story.id, x.id);
               state.notice = null;
@@ -3031,8 +3158,35 @@ export function mount(container, api, context) {
             },
           }),
           h('span', { class: 'ts-hand-name', text: x.name }),
-          h('span', { class: 'ts-hand-state', text: status }));
+          status);
       })));
+    if (!modes) return set;
+    return h('div', { class: 'ts-hands-wrap' },
+      h('div', { class: 'ts-hands-head' }, h('span', { class: 'ts-hands-title', 'aria-hidden': 'true', text: heading }), modes),
+      set);
+  }
+
+  // How the director writes the next floor. Only for a ready director whose backend reports
+  // directorMode; while a turn or a draft holds the story the pills already say what is running.
+  function modeSwitch(story) {
+    if (!isDirectorMode(story) || !directorReady() || typeof story.directorMode !== 'string') return null;
+    const mode = directorModeOf(story);
+    const harness = directorHand();
+    const name = `ts-mode-${uid}`;
+    const option = (value, text, title, off) => h('label', { class: 'ts-mode', title },
+      h('input', {
+        type: 'radio', name, value, checked: mode === value, 'data-focus': `director-mode-${value}`,
+        disabled: state.busy || state.writerSaving || off,
+        onchange: () => pickDirectorMode(value),
+      }),
+      h('span', { text }));
+    return h('fieldset', { class: 'ts-mode-switch' },
+      h('legend', { class: 'ts-sr', text: '导演执行模式' }),
+      h('div', { class: 'ts-mode-rail' },
+        option('thread', '跨引擎子会话', '每轮派出独立的写手子会话，可以切换三个后端和具体模型', false),
+        option('subagent', '原生子代理',
+          harness ? '由导演引擎内置子代理执笔并用完即毁，锁定与导演同后端' : '还不知道导演所在的后端，暂时不能使用原生子代理',
+          !harness && mode !== 'subagent')));
   }
 
   // Up to two model names from catalog(), without the harness prefix a bare id carries ("codex/…").
@@ -3147,8 +3301,28 @@ export function mount(container, api, context) {
       draftBox, noticeLine(), actions);
   }
 
+  // Native-subagent mode: one tier select takes the place of model and thinking. An Antigravity
+  // director offers four tiers; any other engine's subagent inherits, shown fixed rather than as a choice.
+  function tierSelect(story) {
+    const director = state.director;
+    const tiered = director?.harness === 'antigravity';
+    const select = h('select', {
+      class: `ts-choice ts-writer-model ts-writer-tier${tiered ? '' : ' is-fixed'}`,
+      'aria-label': '子代理模型档位', 'data-focus': 'subagent-tier',
+      disabled: state.busy || state.writerSaving || !tiered,
+      title: tiered
+        ? 'Antigravity 原生子代理使用的模型档位；「继承导演」与导演用同一个模型'
+        : `${handName(director?.harness)} 的原生子代理沿用导演自己的模型`,
+      onchange: (event) => pickTier(event.target.value),
+    },
+    (tiered ? SUBAGENT_TIERS : SUBAGENT_TIERS.slice(0, 1)).map((t) => h('option', { value: t.id, text: t.label })));
+    select.value = subagentTier(story);
+    return select;
+  }
+
   // Director mode: model, thinking depth and writer role for the next turn, one compact line.
   function writerBar(story, hand) {
+    if (isSubagentMode(story)) return writerRow(story, hand, tierSelect(story), null);
     const pick = writerPick(story, hand);
     const models = modelsOf(hand);
     const thinking = pick.meta?.thinkingOptions ?? [];
@@ -3175,7 +3349,11 @@ export function mount(container, api, context) {
       thinking.map((id) => h('option', { value: id, text: `思考：${thinkingName(id)}` })));
       depth.value = pick.thinking;
     }
+    return writerRow(story, hand, model, depth);
+  }
 
+  // The shared tail of the writer bar: the role select and the way to the director's session.
+  function writerRow(story, hand, model, depth) {
     const roles = writerRoles();
     const current = writerRole(story);
     const known = roles.find((r) => r.slug === current);
@@ -3190,7 +3368,8 @@ export function mount(container, api, context) {
 
     const thread = state.director?.thread;
     return h('div', {
-      class: `ts-writer-bar${depth ? '' : ' is-plain'}`, role: 'group', 'aria-label': `${handName(hand)} 写手设置`,
+      class: `ts-writer-bar${depth ? '' : ' is-plain'}`, role: 'group',
+      'aria-label': isSubagentMode(story) ? `${handName(hand)} 原生子代理设置` : `${handName(hand)} 写手设置`,
     },
     model, depth, role,
     openThread && thread ? h('button', {
@@ -3314,7 +3493,9 @@ export function mount(container, api, context) {
           discardBtn));
     }
     if (state.syncError) {
-      const still = directed ? `如果 ${name} 写手还在写，可以稍后重新读取。` : `如果 ${name} 的会话还在写，可以稍后重新读取。`;
+      const still = !directed ? `如果 ${name} 的会话还在写，可以稍后重新读取。`
+        : viaSubagent(pending) ? `如果 ${name} 原生子代理还在写，可以稍后重新读取。`
+          : `如果 ${name} 写手还在写，可以稍后重新读取。`;
       return h('div', { class: 'ts-stalled' },
         h('p', { class: 'ts-notice is-error', text: state.syncError }),
         h('p', { class: 'ts-hint', text: `${still}${after}${safe}` }),
@@ -3362,6 +3543,11 @@ export function mount(container, api, context) {
       waiting = redraft
         ? `${name} 正在重抽第 ${n} 楼，写好后会作为新候选出现在上方。${safe}`
         : `${name} 正在写第 ${n + 1} 楼。写完后会自动出现在上方。`;
+    } else if (viaSubagent(pending)) {
+      // No writer thread exists here: the session button below leads to the director.
+      waiting = redraft
+        ? `酒馆导演正通过 ${name} 原生子代理重抽第 ${n} 楼（写完即毁），写好后会作为新候选出现在上方。${safe}`
+        : `酒馆导演正通过 ${name} 原生子代理执笔（写完即毁），第 ${n + 1} 楼写完后会自动出现在上方。`;
     } else if (pending.stage === 'writing') {
       waiting = redraft
         ? `${name}${model} 写手正在重抽第 ${n} 楼，写好后会作为新候选出现在上方。${safe}`
@@ -3481,8 +3667,9 @@ export function mount(container, api, context) {
   function dispatchPart(story) {
     if (typeof story.dispatchMode !== 'string') return null;
     const directed = isDirectorMode(story);
+    const dispatchId = `ts-dispatch-${uid}`;
     const select = h('select', {
-      class: 'ts-choice', 'aria-label': '调度方式', 'data-focus': 'story-dispatch',
+      id: dispatchId, class: 'ts-choice', 'aria-label': '调度方式', 'data-focus': 'story-dispatch',
       onchange: (event) => {
         const mode = event.target.value === 'direct' ? 'direct' : 'director';
         configure({ dispatchMode: mode }, mode === 'director'
@@ -3510,9 +3697,43 @@ export function mount(container, api, context) {
       ]
       : [['导演', '尚未启动']];
     if (state.directorKnown) facts.push(['角色定义', state.rolesInstalled ? '已安装' : '尚未安装']);
-    return part('导演与调度', select,
+
+    // Execution mode, per story: the same choice as the dock switch, through the same save.
+    const execution = typeof story.directorMode === 'string' ? directorModeOf(story) : null;
+    let modeField = null;
+    if (execution) {
+      const modeId = `ts-director-mode-${uid}`;
+      const harness = directorHand();
+      const modeSelect = h('select', {
+        id: modeId, class: 'ts-choice', 'data-focus': 'story-director-mode', disabled: state.writerSaving,
+        onchange: (event) => pickDirectorMode(event.target.value, 'desk'),
+      },
+      h('option', { value: 'thread', text: '跨引擎子会话（可切三端与精确模型）' }),
+      h('option', { value: 'subagent', text: '原生子代理（用完即毁，锁定与导演同引擎）', disabled: !harness && execution !== 'subagent' }));
+      modeSelect.value = execution;
+      const explain = execution === 'thread'
+        ? '每一轮派出一个独立的写手子会话，可以自由切换三个后端和具体模型；这些子会话都归拢在导演之下。'
+        : harness
+          ? `每一轮由导演调用 ${handName(harness)} 的原生子代理执笔，写完即销毁，侧栏不会多出子会话；执笔后端固定为导演所在的 ${handName(harness)}。`
+          : '每一轮由导演调用自己引擎的原生子代理执笔，写完即销毁；导演就位后，执笔后端会固定为导演所在的后端。';
+      modeField = [
+        h('label', { class: 'ts-label', for: modeId, text: '导演派发方式' }),
+        modeSelect,
+        h('p', { class: 'ts-hint', text: harness || execution === 'subagent' ? explain : `${explain}原生子代理要等导演就位后才能选用。` }),
+      ];
+    }
+
+    return part('导演与调度',
+      execution ? h('label', { class: 'ts-label', for: dispatchId, text: '调度方式' }) : null,
+      select,
+      modeField,
       h('dl', { class: 'ts-facts' }, facts.map(([key, value]) => [h('dt', { text: key }), h('dd', { text: value })])),
-      h('p', { class: 'ts-hint', text: '酒馆导演由所有故事共用。每一轮，它会按你在底栏选的后端、模型与子体派出一个全新的写手。' }),
+      h('p', {
+        class: 'ts-hint',
+        text: execution
+          ? '酒馆导演由所有故事共用；派发方式只对本故事生效。'
+          : '酒馆导演由所有故事共用。每一轮，它会按你在底栏选的后端、模型与子体派出一个全新的写手。',
+      }),
       h('div', { class: 'ts-archive' },
         openThread && director ? h('button', {
           class: 'ts-ghost', type: 'button', 'data-focus': 'desk-director-open',
@@ -3813,11 +4034,13 @@ export function mount(container, api, context) {
         ? viaDirector(pending)
           ? `${pendingSession(pending).who}正在等待你的确认。这一轮结束后，才能调整设定。`
           : `${handName(pending.harness)} 正在写作会话里等待你的确认。这一轮结束后，才能调整设定。`
-        : viaDirector(pending) && pending.stage !== 'writing'
-          ? '酒馆导演正在派发写手。等这一轮结束，才能调整设定。'
-          : isRedraft(pending)
-            ? `${writer} 正在重抽第 ${lastIndex(story)} 楼。等重抽结束，才能调整设定。`
-            : `${writer} 正在执笔。等这一轮写完，才能调整设定。`;
+        : viaSubagent(pending)
+          ? `酒馆导演正通过 ${handName(pending.harness)} 原生子代理${isRedraft(pending) ? '重抽' : '执笔'}。等这一轮写完，才能调整设定。`
+          : viaDirector(pending) && pending.stage !== 'writing'
+            ? '酒馆导演正在派发写手。等这一轮结束，才能调整设定。'
+            : isRedraft(pending)
+              ? `${writer} 正在重抽第 ${lastIndex(story)} 楼。等重抽结束，才能调整设定。`
+              : `${writer} 正在执笔。等这一轮写完，才能调整设定。`;
     return h('div', { class: 'ts-panel' },
       h('p', {
         class: locked ? 'ts-notice' : 'ts-hint',

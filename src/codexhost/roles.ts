@@ -6,6 +6,8 @@ import { load as parseYaml } from 'js-yaml';
 
 export const DEFAULT_DIRECTOR = { harness: 'antigravity' as const, model: 'gemini-4-neon', thinking: 'high' };
 export const DIRECTOR_SETUP = '酒馆导演会话已就绪，请仅回复「导演就绪」，不要调用工具。';
+export const SUBAGENT_TIERS = ['inherit', 'pro', 'flash', 'flash_lite'] as const;
+export type SubagentTier = typeof SUBAGENT_TIERS[number];
 export const MANAGED_ROLE_SLUGS = ['story-director', 'story-writer', 'story-analyzer'] as const;
 export const ROLE_SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
@@ -30,6 +32,17 @@ accentColor: amber
 🎬 已派发写手（<harness>）
 
 收到 [codexhost thread watch] 完成通知时，严禁调用 thread read 读取正文，仅回复一行「✦ 写手已完成（<threadId>）」。
+
+收到以 [TAVERN_SUBAGENT_DISPATCH] 开头的调度行时，解析 turnKey、tier、taskFile、outFile。taskFile 为 taskFile= 和最后的「 outFile=」之间的完整路径，outFile 为该行剩余路径。严禁自己撰写正文、读取或打印 taskFile 与 outFile 内容。不得调用 delegate start。
+立即调用引擎原生子代理工具创建一名一次性写手（Antigravity 使用 invoke_subagent，TypeName="self"、Role="Story Turn Writer"、Model="<tier>"）。传入实际路径和 turnKey，明确要求子代理：
+1. 仅用只读工具读取 <taskFile> 中的完整任务指令与设定。
+2. 按要求续写单楼正文，包含所需标签、<memory_summary> 与 <update>。禁止调用终端或读写任何其他文件。
+3. 仅将完整正文原样覆盖写入 <outFile>。本模式下，读取任务和写入结果是文件内禁用工具约定的仅有例外，正文只交付到文件。
+4. 写完只回复一行「DONE <turnKey>」，不得将正文返回导演。
+收到回复后立刻销毁该子代理（Antigravity 调用 manage_subagents，Action="kill"）。仅在收到匹配的 DONE 且销毁成功时报告 completed。失败或工具不可用时如实报告 failed，不编造成功。只回复固定回执与一行简短状态：
+[TAVERN_SUBAGENT_DONE] turnKey=<turnKey> status=<completed|failed>
+✦ 原生子代理已完稿并销毁
+
 收到普通 OOC 对话时，以导演身份简短回应。
 `,
   'story-writer': `---
@@ -89,6 +102,31 @@ export function areManagedRolesInstalled(codexhostDir?: string) {
   return MANAGED_ROLE_SLUGS.every(slug => current(join(dir, slug + '.md'), managed[slug]));
 }
 
+function parseRole(file: string) {
+  const source = readFileSync(file, 'utf8');
+  const header = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(source);
+  if (!header) return;
+  const { name, description, harnessId, avatar, accentColor, model, thinkingOptionId } =
+    parseYaml(header[1]) as Record<string, string>;
+  if (![name, description, harnessId, avatar].every(v => typeof v === 'string' && v.trim()) ||
+      !['stone', 'rose', 'mist', 'sage', 'amber', 'aqua'].includes(accentColor) ||
+      [model, thinkingOptionId].some(v => v !== undefined && typeof v !== 'string')) return;
+  return { name: name.trim(), description: description.trim(), instructions: source.slice(header[0].length).trim() };
+}
+
+export function readRoleInstructions(slug: string, codexhostDir?: string): string {
+  if (slug === 'none') return '';
+  if (typeof slug !== 'string' || !ROLE_SLUG.test(slug)) throw Error('写手角色无效。');
+  const file = join(rolesPath(codexhostDir), slug + '.md');
+  try {
+    if (lstatSync(file).isFile()) {
+      const role = parseRole(file);
+      if (role) return role.instructions;
+    }
+  } catch { /* Do not expose filesystem paths or YAML content in an RPC error. */ }
+  throw Error('写手角色文件不存在或格式无效。');
+}
+
 export function listWriterRoles(codexhostDir?: string) {
   const roles = [
     { slug: 'story-writer', name: '酒馆写手（默认）', description: '按本轮设定续写单楼正文。', builtin: true },
@@ -104,15 +142,8 @@ export function listWriterRoles(codexhostDir?: string) {
     const slug = entry.name.slice(0, -3);
     if (!ROLE_SLUG.test(slug) || slug === 'none' || Object.hasOwn(managed, slug)) continue;
     try {
-      const source = readFileSync(join(dir, entry.name), 'utf8');
-      const header = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(source);
-      if (!header) continue;
-      const { name, description, harnessId, avatar, accentColor, model, thinkingOptionId } =
-        parseYaml(header[1]) as Record<string, string>;
-      if (![name, description, harnessId, avatar].every(v => typeof v === 'string' && v.trim()) ||
-          !['stone', 'rose', 'mist', 'sage', 'amber', 'aqua'].includes(accentColor) ||
-          [model, thinkingOptionId].some(v => v !== undefined && typeof v !== 'string')) continue;
-      custom.push({ slug, name: name.trim(), description: description.trim(), builtin: false });
+      const role = parseRole(join(dir, entry.name));
+      if (role) custom.push({ slug, name: role.name, description: role.description, builtin: false });
     } catch { /* A broken or concurrently removed user role must not prevent startup. */ }
   }
   return roles.concat(custom.sort((a, b) => a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));

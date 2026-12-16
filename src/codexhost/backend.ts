@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync,
+  readSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
 import { parseLorebookJson } from '../core/lorebook-engine.js';
@@ -16,7 +17,7 @@ import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrar
   MODEL_OPTION, resources, storeCard, storyDefaults, THREAD_ID, writeJson, writerMetadata,
   type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig } from './store.js';
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
-  ROLE_SLUG } from './roles.js';
+  readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
 export const SETUP = '酒馆专用会话，请仅回复「就绪」，不要调用工具。';
 type Reply = {
@@ -80,12 +81,12 @@ export function cli(executable = process.env.CODEXHOST_CLI_PATH || (existsSync(m
 }
 
 type Revision = Pick<Story, 'id' | 'revision'>;
-type Dispatch = Revision & WriterConfig & { harness: string; thread?: string; input?: string;
-  dispatchMode?: Story['dispatchMode']; writerRole?: string };
+type Dispatch = Revision & WriterConfig & Partial<Pick<Story,
+  'dispatchMode' | 'directorMode' | 'subagentTier' | 'writerRole'>> & { harness: string; thread?: string; input?: string };
 type DirectorSetup = WriterConfig & { mode: 'create' | 'bind' | 'clear' | 'installRoles'; thread?: string; harness?: string };
 type Selection = Dispatch & { input: string };
 type Configuration = Revision & Partial<Pick<Story,
-  'dispatchMode' | 'writerRole' | 'writerModels' |
+  'dispatchMode' | 'directorMode' | 'subagentTier' | 'writerRole' | 'writerModels' |
   'memoryEnabled' | 'recentFullFloors' | 'playthroughName' | 'preferredHarness' |
   'presetId' | 'lorebookIds' | 'embeddedLorebookEnabled' | 'personaId' | 'player' |
   'authorsNote' | 'authorsNoteEnabled' | 'greetingIndex' | 'ejsEnabled' | 'richDisplayEnabled'>>;
@@ -95,6 +96,7 @@ type Ref = { id: string };
 
 const IPC_LIMIT = 2 * 1024 * 1024;
 const REPLY_LIMIT = 256 * 1024;
+const NO_SUBAGENT_OUTPUT = '原生子代理未产出正文文件，未写入。请打开导演会话查看或放弃本轮。';
 const DRAFT_BLOCKED = '当前有待处理草稿，请先提交或放弃。';
 const TRANSFER_LIMIT = 1.5 * 1024 * 1024;
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
@@ -203,6 +205,14 @@ function dispatchMode(value: Story['dispatchMode']) {
   if (value !== 'director' && value !== 'direct') throw Error('派发模式无效。');
   return value;
 }
+function directorMode(value: Story['directorMode']) {
+  if (value !== 'thread' && value !== 'subagent') throw Error('导演执行模式无效。');
+  return value;
+}
+function subagentTier(value: Story['subagentTier']) {
+  if (!SUBAGENT_TIERS.includes(value)) throw Error('子代理档位无效。');
+  return value;
+}
 function privateDir(path: string) {
   mkdirSync(path, { recursive: true, mode: 0o700 });
   if (!lstatSync(path).isDirectory()) throw Error('工作目录无效。');
@@ -254,7 +264,7 @@ class FloorError extends Error {
   }
 }
 
-type Turn = Omit<Draft, 'mode' | 'rawText' | 'proseText' | 'reason'> & { startedAt?: number };
+type Turn = Omit<Draft, 'dispatchKind' | 'mode' | 'rawText' | 'proseText' | 'reason'> & { startedAt?: number };
 
 function parseFloor(baseState: Story['initState'], turn: Turn, text: string): Floor {
   const tagCount = text.match(/<\/?update(?:variable)?\b/gi)?.length ?? 0;
@@ -588,6 +598,8 @@ export class Studio {
   private configuredStory(s: Story, p: Configuration) {
     const next = { ...s, revision: s.revision + 1 };
     if (p.dispatchMode !== undefined) next.dispatchMode = dispatchMode(p.dispatchMode);
+    if (p.directorMode !== undefined) next.directorMode = directorMode(p.directorMode);
+    if (p.subagentTier !== undefined) next.subagentTier = subagentTier(p.subagentTier);
     if (p.writerRole !== undefined) next.writerRole = writerSlug(p.writerRole);
     if (p.writerModels !== undefined) {
       if (!p.writerModels || typeof p.writerModels !== 'object' || Array.isArray(p.writerModels))
@@ -783,34 +795,59 @@ export class Studio {
   private async dispatchDirector(s: Story, p: Dispatch, h: Harness, mode: Draft['mode'], input: string, run: Runner) {
     const director = this.data.director;
     if (!director) throw Error('请先启动或绑定酒馆导演会话。');
-    ensureManagedRoles(this.codexhostDir);
+    const execMode = directorMode(p.directorMode ?? s.directorMode ?? 'thread');
+    if (execMode === 'subagent' && h !== director.harness)
+      throw Error('原生子代理模式不允许切换后端，请使用与导演相同的后端。');
+    const tier = execMode === 'subagent' ? subagentTier(p.subagentTier ?? s.subagentTier ?? 'inherit') : undefined;
+    if (tier && h !== 'antigravity' && tier !== 'inherit') throw Error('此后端的原生子代理仅支持 inherit 档位。');
     // These paths are embedded literally in a single line and quoted by the director.
-    if (/[\x00-\x1f\x7f\u2028\u2029"$`\\]| taskFile=/.test(this.workspaceDir)) throw Error('调度目录含不安全字符。');
-    privateDir(this.workspaceDir);
+    if (/[\x00-\x1f\x7f-\x9f\u2028\u2029"$`\\]| (?:taskFile|outFile)=/.test(this.handoffDir))
+      throw Error('调度目录含不安全字符。');
+    ensureManagedRoles(this.codexhostDir);
+    if (!tier) privateDir(this.workspaceDir);
     privateDir(this.handoffDir);
     const writerRole = writerSlug(p.writerRole ?? s.writerRole ?? 'story-writer');
-    const config = writerConfig({
+    const config: WriterConfig = tier ? { model: 'subagent:' + tier } : writerConfig({
       model: p.model ?? s.writerModels[h]?.model ?? (h === 'antigravity' ? DEFAULT_DIRECTOR.model : undefined),
       thinking: p.thinking ?? s.writerModels[h]?.thinking,
     });
     const { prompt, matchedLore } = await this.composeTurn(s, input, mode === 'regenerate');
+    const instructions = tier ? readRoleInstructions(writerRole, this.codexhostDir) : '';
+    const task = instructions ? instructions + '\n\n' + prompt : prompt;
+    if (Buffer.byteLength(task) > REPLY_LIMIT) throw Error('角色指令与本轮任务合计超过 256 KiB，请精简。');
     const current = await run(['thread', 'read', director.thread]);
     check(current, director.harness, director.thread);
     if (this.get(p) !== s || this.data.director !== director) throw Error('存档或导演会话已变更，请刷新。');
     if (current.pendingQuestions?.length) throw Error('酒馆导演会话正在等待你的确认，请先打开导演会话处理。');
     if (current.status === 'running') throw Error('酒馆导演正在收尾上一轮调度，请稍候几秒再试。');
-    const key = randomUUID(), handoffFile = key + '.md', writerTaskName = '酒馆写手-' + key.slice(0, 8);
+    if (!lstatSync(this.handoffDir).isDirectory()) throw Error('交接目录无效。');
+    const key = randomUUID(), handoffFile = key + '.md';
     const taskFile = join(this.handoffDir, handoffFile);
-    const directive = `[TAVERN_DISPATCH] turnKey=${key} role=${writerRole} harness=${h}` +
-      ` model=${config.model ?? 'default'} thinking=${config.thinking ?? 'default'}` +
-      ` taskName=${writerTaskName} cwd=${this.workspaceDir} taskFile=${taskFile}\n` +
-      '请按 story-director 规则直接派发该写手子会话，不要读取 taskFile，不要自行撰写正文。';
     const pending: Pending = { key, mode, input, harness: h, thread: director.thread, dispatchKind: 'director',
-      stage: 'dispatching', directorThread: director.thread, directorHarness: director.harness,
-      writerTaskName, writerRole, ...config, handoffFile, startedAt: Date.now(), matchedLoreCount: matchedLore.length };
-    writeFileSync(taskFile, prompt, { mode: 0o600, flag: 'wx' });
+      directorMode: execMode, directorThread: director.thread, directorHarness: director.harness,
+      writerRole, ...config, handoffFile, startedAt: Date.now(), matchedLoreCount: matchedLore.length };
+    const next = { ...s, pending, preferredHarness: h, writerRole, directorMode: execMode };
+    let directive: string;
+    if (tier) {
+      pending.stage = 'writing';
+      pending.outputFile = key + '.out.md';
+      const outFile = join(this.handoffDir, pending.outputFile);
+      if (lstatSync(outFile, { throwIfNoEntry: false })) throw Error('原生子代理输出文件已存在，拒绝覆盖。');
+      next.subagentTier = tier;
+      directive = `[TAVERN_SUBAGENT_DISPATCH] turnKey=${key} tier=${tier} taskFile=${taskFile} outFile=${outFile}\n` +
+        '请按 story-director 原生子代理模式派发并写完立刻销毁子代理，不要读取 taskFile 或 outFile，不要自行撰写正文。';
+    } else {
+      pending.stage = 'dispatching';
+      pending.writerTaskName = '酒馆写手-' + key.slice(0, 8);
+      next.writerModels = { ...s.writerModels, [h]: config };
+      directive = `[TAVERN_DISPATCH] turnKey=${key} role=${writerRole} harness=${h}` +
+        ` model=${config.model ?? 'default'} thinking=${config.thinking ?? 'default'}` +
+        ` taskName=${pending.writerTaskName} cwd=${this.workspaceDir} taskFile=${taskFile}\n` +
+        '请按 story-director 规则直接派发该写手子会话，不要读取 taskFile，不要自行撰写正文。';
+    }
+    writeFileSync(taskFile, task, { mode: 0o600, flag: 'wx' });
     try {
-      this.save({ ...s, pending, preferredHarness: h, writerRole, writerModels: { ...s.writerModels, [h]: config } });
+      this.save(next);
     } catch (error) {
       this.removeHandoff(pending);
       throw error;
@@ -824,8 +861,40 @@ export class Studio {
     return this.save({ ...reserved, pending: { ...pending, turnId: ack.turnId, directorTurnId: ack.turnId } });
   }
   private removeHandoff(req: Pending) {
-    if (req.handoffFile !== req.key + '.md' || !THREAD_ID.test(req.key)) return;
-    rmSync(join(this.handoffDir, req.handoffFile), { force: true });
+    if (typeof req.key !== 'string' || !THREAD_ID.test(req.key) ||
+        !lstatSync(this.handoffDir, { throwIfNoEntry: false })?.isDirectory()) return;
+    if (req.handoffFile === req.key + '.md') rmSync(join(this.handoffDir, req.handoffFile), { force: true });
+    if (req.outputFile === req.key + '.out.md') rmSync(join(this.handoffDir, req.outputFile), { force: true });
+  }
+  private readSubagentOutput(req: Pending) {
+    if (typeof req.key !== 'string' || !THREAD_ID.test(req.key) || req.outputFile !== req.key + '.out.md' ||
+        !lstatSync(this.handoffDir, { throwIfNoEntry: false })?.isDirectory())
+      throw Error('原生子代理输出文件路径无效。');
+    const path = join(this.handoffDir, req.outputFile);
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (!info) throw Error(NO_SUBAGENT_OUTPUT);
+    if (!info.isFile() || info.nlink !== 1) throw Error('原生子代理输出必须是普通文件，不允许符号链接或硬链接。');
+    if (info.size > REPLY_LIMIT) throw Error('结果超过 256 KiB，未写入。');
+    // Recheck the opened inode and bound reads even if the output changes after lstat.
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size)
+        throw Error('原生子代理输出文件已变更，请重试。');
+      const buffer = Buffer.alloc(info.size + 1);
+      let length = 0;
+      while (length < buffer.length) {
+        const count = readSync(fd, buffer, length, buffer.length - length, length);
+        if (!count) break;
+        length += count;
+      }
+      if (length !== info.size) throw Error('原生子代理输出文件已变更，请重试。');
+      const text = buffer.toString('utf8', 0, length);
+      if (!text.trim()) throw Error(NO_SUBAGENT_OUTPUT);
+      return text;
+    } finally {
+      closeSync(fd);
+    }
   }
   private async readPending(req: Pending, run: Runner) {
     const reply=await run(['thread','read',req.thread]);
@@ -866,6 +935,8 @@ export class Studio {
     const thread = directorId(req);
     const reply = await run(['thread', 'read', thread]);
     check(reply, req.directorHarness ?? target(reply.harnessId ?? ''), thread);
+    if (req.directorMode === 'subagent' && req.directorTurnId && reply.turn?.turnId &&
+        req.directorTurnId !== reply.turn.turnId) throw Error('导演会话已切换回合，拒绝写入或取消。');
     return reply;
   }
   private async readWriter(req: Pending, run: Runner) {
@@ -885,6 +956,21 @@ export class Studio {
     return this.save({ ...s, pending: approval ? { ...pending, blockedReason: 'approval' } : pending });
   }
   private async syncDirector(p: Ref, req: Pending, run: Runner, started: number) {
+    if (req.directorMode === 'subagent') {
+      const director = await this.readDirector(req, run);
+      const current = this.get(p);
+      if (current.pending !== req) return current;
+      const story = this.pollStatus(current, req, director);
+      if (director.pendingQuestions?.length || director.status === 'running') return story;
+      // The director turn itself may have completed while reporting a failed native writer.
+      const receipt = /^\[TAVERN_SUBAGENT_DONE\][ \t]+turnKey=(\S+)[ \t]+status=(completed|failed)\b/m
+        .exec(director.result?.text ?? '');
+      if (director.status !== 'completed' || director.turn?.status !== 'completed' || !director.turn.turnId ||
+          (receipt && (receipt[1] !== req.key || receipt[2] === 'failed')))
+        throw Error('原生子代理执行未完成，未写入。请打开导演会话查看或放弃本轮。');
+      const rawText = this.readSubagentOutput(req);
+      return this.completeTurn(story, req, directorId(req), director.turn.turnId, rawText, true);
+    }
     if (req.stage === 'dispatching') {
       const [director, list] = await Promise.all([this.readDirector(req, run), listChildren(req, run)]);
       const current = this.get(p);
@@ -916,24 +1002,27 @@ export class Studio {
     recoverProtectedPaths: boolean) {
     if (Buffer.byteLength(rawText) > REPLY_LIMIT) throw Error('结果超过 256 KiB，未写入。');
     const directed = req.dispatchKind === 'director';
-    if (directed) this.removeHandoff(req);
     const { key, harness, input, matchedLoreCount, mode = 'append', startedAt } = req;
     const turn: Turn = { key, harness, thread, turnId, input, ...writerMetadata(req),
       ...(matchedLoreCount === undefined ? {} : { matchedLoreCount }),
       ...(startedAt === undefined ? {} : { durationMs: Math.max(0, Date.now() - startedAt) }) };
     const next = { ...current, pending: undefined, revision: current.revision + 1,
       bindings: directed ? current.bindings : { ...current.bindings, [harness]: { thread, cursor: turnId } } };
-    let floors;
+    let saved: Story;
     try {
-      floors = completedFloors(current, mode, { ...turn, startedAt }, rawText);
+      const floors = completedFloors(current, mode, { ...turn, startedAt }, rawText);
+      saved = this.save({ ...next, floors });
     } catch (error) {
       if (!(error instanceof FloorError) || !/<\/?update(?:variable)?\b/i.test(rawText)) throw error;
       // Direct Studio callers can still retry a rejected read-only write on the same turn.
       if (error.protectedPath && !recoverProtectedPaths) throw error;
-      const draft: Draft = { ...turn, mode, rawText, proseText: stripUpdates(rawText), reason: error.message };
-      return this.save({ ...next, draft });
+      const draft: Draft = { ...turn, mode, rawText, proseText: stripUpdates(rawText), reason: error.message,
+        ...(directed && { dispatchKind: 'director' }) };
+      saved = this.save({ ...next, draft });
     }
-    return this.save({ ...next, floors });
+    // The native output is the only copy until a floor or recoverable draft is durable.
+    if (directed) this.removeHandoff(req);
+    return saved;
   }
   private currentDraft(p: Revision) {
     const story = this.get(p);
@@ -944,7 +1033,7 @@ export class Studio {
     const { story, draft } = this.currentDraft(p);
     if (typeof p.text !== 'string' || !p.text.trim() || Buffer.byteLength(p.text) > REPLY_LIMIT)
       throw Error('草稿不能为空或超过 256 KiB。');
-    const { mode, rawText, proseText, reason, ...turn } = draft;
+    const { mode, rawText, proseText, reason, dispatchKind, ...turn } = draft;
     const floors = completedFloors(story, mode, turn, p.text, p.ignoreUpdate === true);
     const next = { ...story, floors, draft: undefined, revision: story.revision + 1 };
     checkedResponse(this.view(next));
@@ -953,7 +1042,7 @@ export class Studio {
   discardDraft(p: Revision) {
     const { story, draft } = this.currentDraft(p);
     const bindings = { ...story.bindings };
-    if (!draft.writerThread) delete bindings[draft.harness];
+    if (draft.dispatchKind !== 'director' && !draft.writerThread) delete bindings[draft.harness];
     return this.save({ ...story, bindings, draft: undefined, revision: story.revision + 1 });
   }
   private async stopDirector(stopping: Story, run: Runner) {
@@ -967,7 +1056,14 @@ export class Studio {
       check(ack, target(reply.harnessId!), reply.threadId!);
       if (!ack.cancelled || ack.turnId !== turnId) throw Error('未确认停止，请查看原线程。');
     };
-    if (req.stage === 'writing') {
+    const stopCurrentDirector = async () => {
+      if (!active()) return;
+      const director = await this.readDirector(req, run);
+      if (req.directorTurnId && director.turn?.turnId === req.directorTurnId) await cancel(director, req.directorTurnId);
+    };
+    if (req.directorMode === 'subagent') {
+      await stopCurrentDirector();
+    } else if (req.stage === 'writing') {
       const writer = await this.readWriter(req, run);
       await cancel(writer, req.writerTurnId ?? writer.turn?.turnId);
     } else {
@@ -976,10 +1072,7 @@ export class Studio {
         const writer = await this.readWriter({ ...req, writerThread: child.threadId, writerTurnId: child.turnId }, run);
         await cancel(writer, child.turnId ?? writer.turn?.turnId);
       }
-      if (active()) {
-        const director = await this.readDirector(req, run);
-        if (req.directorTurnId && director.turn?.turnId === req.directorTurnId) await cancel(director, req.directorTurnId);
-      }
+      await stopCurrentDirector();
     }
     return active() ? this.discard({ id: stopping.id, key: req.key }) : this.get(stopping);
   }
@@ -1111,6 +1204,7 @@ function view(s: Story, data: Library) {
   return {
     id: s.id, name: card.name, opening, player: s.player, revision: s.revision,
     dispatchMode: s.dispatchMode, writerRole: s.writerRole, writerModels: s.writerModels,
+    directorMode: s.directorMode, subagentTier: s.subagentTier,
     ejsEnabled: s.ejsEnabled, richDisplayEnabled: s.richDisplayEnabled, hasRichDisplay,
     ...(openingDisplay.displaySegments ? { openingSegments: openingDisplay.displaySegments } : {}),
     cardId: s.cardId, playthroughName: s.playthroughName, preferredHarness: s.preferredHarness,

@@ -2,9 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, constants, copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { CharacterCard, Lorebook, Preset, RegexScript } from '../core/types.js';
+import type { SubagentTier } from './roles.js';
 
 export const harnesses = ['claude-code', 'antigravity', 'codex'] as const;
 export type Harness = typeof harnesses[number];
+export type DirectorMode = 'thread' | 'subagent';
 export const THREAD_ID = /^[a-zA-Z0-9][\w-]{0,127}$/;
 export const MODEL_OPTION = /^[a-zA-Z0-9._:~-]{1,96}$/;
 export type WriterConfig = { model?: string; thinking?: string };
@@ -12,6 +14,7 @@ export type DirectorBinding = WriterConfig & { thread: string; harness: Harness;
 type WriterMetadata = WriterConfig & { writerRole?: string; writerThread?: string };
 export type Pending = WriterMetadata & {
   dispatchKind?: 'direct' | 'director'; stage?: 'dispatching' | 'writing';
+  directorMode?: DirectorMode; outputFile?: string;
   directorThread?: string; directorTurnId?: string; directorHarness?: Harness;
   writerTurnId?: string; writerTaskName?: string; handoffFile?: string;
   mode?: 'append' | 'regenerate';
@@ -20,6 +23,7 @@ export type Pending = WriterMetadata & {
   blockedReason?: 'approval';
 };
 export type Draft = WriterMetadata & {
+  dispatchKind?: Pending['dispatchKind'];
   key: string; mode: 'append' | 'regenerate'; harness: Harness;
   thread: string; turnId: string; input: string;
   rawText: string; proseText: string; reason: string;
@@ -59,6 +63,7 @@ export type Card = Pick<CharacterCard, 'name' | 'description' | 'personality' | 
 
 export type Story = {
   dispatchMode: 'director' | 'direct'; writerRole: string;
+  directorMode: DirectorMode; subagentTier: SubagentTier;
   writerModels: Partial<Record<Harness, WriterConfig>>;
   cardId: string; playthroughName: string; preferredHarness: Harness | null;
   memoryEnabled: boolean; recentFullFloors: number;
@@ -135,6 +140,7 @@ export function readLibrary(file: string, warnings: string[] = []): Library {
 export function storyDefaults() {
   return {
     dispatchMode: 'director' as const, writerRole: 'story-writer', writerModels: {},
+    directorMode: 'thread' as const, subagentTier: 'inherit' as const,
     playthroughName: '周目 1', preferredHarness: null, memoryEnabled: false, recentFullFloors: 10,
     ejsEnabled: true, richDisplayEnabled: false,
     greetingIndex: 0, presetId: null, lorebookIds: [], embeddedLorebookEnabled: true,

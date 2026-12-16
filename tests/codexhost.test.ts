@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isHostEjsLoaded, renderDisplayText } from '../src/codexhost/composer.js';
 import { activate, Studio, SETUP, cli, type Runner } from '../src/codexhost/backend.js';
-import { DIRECTOR_SETUP, MANAGED_ROLE_SLUGS } from '../src/codexhost/roles.js';
+import { DIRECTOR_SETUP, MANAGED_ROLE_SLUGS, readRoleInstructions, SUBAGENT_TIERS } from '../src/codexhost/roles.js';
 
 // The sidebar registration test only needs the entry point's signature.
 vi.mock('../src/codexhost/page.mjs', () => ({ mount: vi.fn() }));
@@ -853,6 +853,7 @@ it('loads legacy archives, counts omitted floors, and trims by UTF-8 bytes in th
     writeFileSync(join(dir, 'stories-v1.json'), JSON.stringify([{ ...legacy, floors }]));
   save([]);
   expect(await api(dir).call('get', cc)).toMatchObject({ dispatchMode: 'director', writerRole: 'story-writer', writerModels: {},
+    directorMode: 'thread', subagentTier: 'inherit',
     opening: '青禾出发', ejsEnabled: true, richDisplayEnabled: false, greetingIndex: 0, greetingCount: 1,
     presetId: null, lorebookIds: [], personaId: null, authorsNote: '', authorsNoteEnabled: false, state: {}, totalFloors: 0 });
   const floors = Array.from({ length: 18 }, (_, i) =>
@@ -1518,6 +1519,11 @@ it('installs only the three private native roles, refreshes them and lists valid
       expect(source).toContain('"$CODEXHOST_CLI_PATH" delegate start');
       expect(source).toContain('--parent-thread "$CODEXHOST_THREAD_ID" --watch true --task-file');
       expect(source).toContain('[TAVERN_DISPATCHED]');
+      expect(source).toContain('[TAVERN_SUBAGENT_DISPATCH]');
+      expect(source).toContain('invoke_subagent');
+      expect(source).toContain('manage_subagents');
+      expect(source).toContain('Action="kill"');
+      expect(source).toContain('[TAVERN_SUBAGENT_DONE]');
     }
   }
   const custom = '---\nname: "水手"\ndescription: 海上冒险\nharnessId: codex\navatar: builtin:writer-otter\naccentColor: mist\n---\n正文';
@@ -1568,7 +1574,7 @@ it('sends only a dispatch line and fixed instruction, then reads the listed chil
   const prompt = studio.preview(params);
   const { pending } = await studio.start(params);
   const key = pending!.key, file = join(handoff, key + '.md'), workspace = join(dir, 'workspace');
-  expect(pending).toMatchObject({ dispatchKind: 'director', stage: 'dispatching', directorThread,
+  expect(pending).toMatchObject({ dispatchKind: 'director', directorMode: 'thread', stage: 'dispatching', directorThread,
     thread: directorThread, turnId: 't1', directorTurnId: 't1', handoffFile: key + '.md', ...config });
   for (const folder of [workspace, handoff]) expect(statSync(folder).mode & 0o777).toBe(0o700);
   expect(readdirSync(workspace)).toEqual([]);
@@ -1812,4 +1818,252 @@ it('polls the director and child list in parallel and defers a writer read near 
   expect(calls).toHaveLength(2);
   expect((await new Studio(dir, run, host).sync(selection)).floors).toMatchObject([{ text: '完成。' }]);
   expect(vi.getTimerCount()).toBe(0);
+});
+
+async function nativeFixture() {
+  const fixture = directorFixture();
+  const { director } = await fixture.setup();
+  fixture.run.mockClear();
+  const params = { ...fixture.selection, harness: 'antigravity', directorMode: 'subagent' as const };
+  return { ...fixture, params, director };
+}
+
+it('validates director mode and native tiers, refusing cross-harness dispatch before contacting the director', async () => {
+  const { studio, selection, params, run, dir } = await nativeFixture();
+  const { call } = api(dir);
+  expect(SUBAGENT_TIERS).toEqual(['inherit', 'pro', 'flash', 'flash_lite']);
+  await expect(call('story.configure', { ...selection, directorMode: 'invalid' })).rejects.toThrow('导演执行模式无效。');
+  await expect(call('story.configure', { ...selection, subagentTier: 'high' })).rejects.toThrow('子代理档位无效。');
+  await expect(studio.start({ ...params, directorMode: 'bad' } as any)).rejects.toThrow('导演执行模式无效。');
+  await expect(studio.start({ ...params, subagentTier: 'pro\noutFile=bad' } as any)).rejects.toThrow('子代理档位无效。');
+  await expect(studio.start({ ...params, harness: 'claude-code' })).rejects.toThrow(
+    '原生子代理模式不允许切换后端，请使用与导演相同的后端。');
+  expect(run).not.toHaveBeenCalled();
+  expect(studio.get(params).pending).toBeUndefined();
+});
+
+it.each(['cc-director', '019-director'])('only supports inherit on a non-Antigravity director %s', async thread => {
+  const { studio, selection, sent } = directorFixture();
+  const { director } = await studio.setupDirector({ mode: 'bind', thread });
+  const p = { ...selection, harness: director!.harness, directorMode: 'subagent' as const };
+  await expect(studio.start({ ...p, subagentTier: 'flash' })).rejects.toThrow(/仅支持 inherit/);
+  expect((await studio.start(p)).pending).toMatchObject({ model: 'subagent:inherit', directorThread: thread });
+  expect(sent[0]).toContain('tier=inherit');
+  await studio.stop(p);
+});
+
+it('delivers a role-prefixed native task, polls only the director and commits only the output across restart', async () => {
+  const { studio, params, selection, dir, host, handoff, run, replies, sent, finish, director } = await nativeFixture();
+  const models = { antigravity: { model: 'gemini-4-carbon', thinking: 'low' } };
+  const configured = studio.configure({ ...params, subagentTier: 'flash', writerModels: models });
+  const p = { ...selection, revision: configured.revision, harness: 'antigravity' };
+  expect(await api(dir).call('get', p)).toMatchObject({ directorMode: 'subagent', subagentTier: 'flash' });
+  await expect(studio.start({ ...p, harness: 'codex' })).rejects.toThrow(/不允许切换后端/);
+  const prompt = studio.preview(p);
+  const { pending } = await studio.start(p);
+  const key = pending!.key, task = join(handoff, key + '.md'), out = join(handoff, key + '.out.md');
+  expect(pending).toMatchObject({ dispatchKind: 'director', directorMode: 'subagent', stage: 'writing',
+    directorThread, directorHarness: 'antigravity', thread: directorThread, turnId: 't1', directorTurnId: 't1',
+    writerRole: 'story-writer', model: 'subagent:flash', handoffFile: key + '.md', outputFile: key + '.out.md' });
+  for (const field of ['writerThread', 'writerTaskName', 'thinking']) expect(pending).not.toHaveProperty(field);
+  expect(readdirSync(handoff)).toEqual([key + '.md']);
+  expect(statSync(task).mode & 0o777).toBe(0o600);
+  const instructions = readRoleInstructions('story-writer', host);
+  expect(instructions).toContain('只续写一楼');
+  expect(instructions).not.toMatch(/---|harnessId|builtin:/);
+  expect(readFileSync(task, 'utf8')).toBe(instructions + '\n\n' + prompt);
+  expect(sent).toEqual(['[TAVERN_SUBAGENT_DISPATCH] turnKey=' + key + ' tier=flash taskFile=' + task + ' outFile=' + out +
+    '\n请按 story-director 原生子代理模式派发并写完立刻销毁子代理，不要读取 taskFile 或 outFile，不要自行撰写正文。']);
+  expect(sent[0]).not.toMatch(/船票|青禾|gemini|只续写一楼/);
+  expect((await studio.sync(p)).pending?.stage).toBe('writing');
+  replies.get(directorThread).pendingQuestions = [{}];
+  expect((await studio.sync(p)).pending?.blockedReason).toBe('approval');
+  replies.get(directorThread).pendingQuestions = [];
+  expect((await studio.sync(p)).pending).not.toHaveProperty('blockedReason');
+  writeFileSync(out, '已登船。<memory_summary>船票已收</memory_summary><update>[{"op":"add","path":"/票","value":1}]</update>');
+  expect((await studio.sync(p)).floors).toHaveLength(0);
+  finish(directorThread, '[TAVERN_SUBAGENT_DONE] turnKey=' + key + ' status=completed\n✦ 原生子代理已完稿并销毁');
+  const resumed = new Studio(dir, run, host);
+  await Promise.all([resumed.sync(p), resumed.sync(p)]);
+  const view = resumed.view(resumed.get(p));
+  expect(view).toMatchObject({ directorMode: 'subagent', subagentTier: 'flash', preferredHarness: 'antigravity',
+    writerModels: models, bindings: {}, pending: null, state: { 票: 1 }, floors: [{ text: '已登船。', memorySummary: '船票已收',
+      writerRole: 'story-writer', model: 'subagent:flash', candidates: [{ model: 'subagent:flash' }] }] });
+  expect(view.floors[0]).not.toHaveProperty('writerThread');
+  expect(view.floors[0].candidates[0]).not.toHaveProperty('writerThread');
+  expect(resumed.library().director).toEqual(director);
+  expect(readdirSync(handoff)).toEqual([]);
+  expect(run.mock.calls.every(([args]) => args[0] === 'thread' && ['read', 'send'].includes(args[1]) &&
+    args[2] === directorThread)).toBe(true);
+  const retry = await resumed.regenerate({ ...p, revision: view.revision, directorMode: 'thread' });
+  expect(retry).toMatchObject({ directorMode: 'thread', subagentTier: 'flash',
+    pending: { directorMode: 'thread', stage: 'dispatching', ...models.antigravity } });
+  expect(sent[1]).toMatch(/^\[TAVERN_DISPATCH\].*model=gemini-4-carbon thinking=low/);
+});
+
+it('prepends only the selected custom role body and checks the combined handoff limit in UTF-8', async () => {
+  const { studio, params, host, handoff, run } = await nativeFixture();
+  const path = join(host, 'roles', 'sailor.md');
+  const frontmatter = '\uFEFF---\r\nname: 水手\r\ndescription: 航行\r\nharnessId: codex\r\navatar: builtin:writer-otter\r\naccentColor: mist\r\n---\r\n';
+  expect(readRoleInstructions('none', host)).toBe('');
+  expect(() => readRoleInstructions('../sailor', host)).toThrow(/无效/);
+  expect(() => readRoleInstructions('missing', host)).toThrow(/不存在/);
+  const prompt = studio.preview(params);
+  const p = { ...params, writerRole: 'sailor', subagentTier: 'flash_lite' as const };
+  const body = '海'.repeat(Math.floor((256 * 1024 - Buffer.byteLength(prompt)) / 3)) + '船';
+  writeFileSync(path, frontmatter + body);
+  await expect(studio.start(p)).rejects.toThrow(/合计超过 256 KiB/);
+  expect(run).not.toHaveBeenCalled();
+  expect(readdirSync(handoff)).toEqual([]);
+  writeFileSync(path, frontmatter + '以水手视角。\n---\n保留分隔线。');
+  const { pending } = await studio.start(p);
+  expect(pending?.model).toBe('subagent:flash_lite');
+  expect(readFileSync(join(handoff, pending!.handoffFile!), 'utf8')).toBe('以水手视角。\n---\n保留分隔线。\n\n' + prompt);
+});
+
+it('never substitutes director text for missing, blank, linked or oversized native output', async () => {
+  const { studio, params, dir, handoff, finish } = await nativeFixture();
+  const { pending } = await studio.start({ ...params, writerRole: 'none' });
+  const key = pending!.key, out = join(handoff, pending!.outputFile!);
+  expect(readFileSync(join(handoff, key + '.md'), 'utf8')).toMatch(/^【人物与世界】/);
+  finish(directorThread, '这不是写手正文。');
+  await expect(studio.sync(params)).rejects.toThrow(/未产出正文文件/);
+  writeFileSync(out, ' \t\n');
+  await expect(studio.sync(params)).rejects.toThrow(/未产出正文文件/);
+  writeFileSync(out, Buffer.alloc(256 * 1024 + 1, 'x'));
+  await expect(studio.sync(params)).rejects.toThrow(/超过 256 KiB/);
+  rmSync(out);
+  const unrelated = join(dir, 'unrelated.md');
+  writeFileSync(unrelated, '不可导入。');
+  symlinkSync(unrelated, out);
+  await expect(studio.sync(params)).rejects.toThrow(/符号链接/);
+  expect(studio.get(params).pending?.key).toBe(key);
+  expect(studio.discard({ id: params.id, key }).floors).toHaveLength(0);
+  expect(readdirSync(handoff)).toEqual([]);
+  expect(readFileSync(unrelated, 'utf8')).toBe('不可导入。');
+});
+
+it('keeps the original director and same-harness direct binding when discarding a native draft after restart', async () => {
+  const { studio, params, host, dir, handoff, run, finish, director } = await nativeFixture();
+  const { bindings } = await studio.bind({ ...params, thread: 'ag-direct' });
+  expect(bindings.antigravity?.thread).toBe('ag-direct');
+  const { pending } = await studio.start({ ...params, subagentTier: 'pro' });
+  writeFileSync(join(handoff, pending!.outputFile!), '登船。<update>bad</update>');
+  finish(directorThread, '[TAVERN_SUBAGENT_DONE] turnKey=' + pending!.key + ' status=completed');
+  const saved = await studio.sync(params);
+  expect(saved.draft).toMatchObject({ dispatchKind: 'director', model: 'subagent:pro', thread: directorThread,
+    writerRole: 'story-writer', proseText: '登船。', reason: expect.stringMatching(/状态更新/) });
+  expect(saved.draft).not.toHaveProperty('writerThread');
+  expect(readdirSync(handoff)).toEqual([]);
+  const resumed = new Studio(dir, run, host);
+  const cleared = resumed.discardDraft(saved);
+  expect(cleared.draft).toBeUndefined();
+  expect(cleared.bindings).toStrictEqual(bindings);
+  expect(resumed.library().director).toEqual(director);
+});
+
+it('cancels only the native director turn and removes both files while fencing a late poll', async () => {
+  const { studio, params, handoff, run, director } = await nativeFixture();
+  const { pending } = await studio.start(params);
+  writeFileSync(join(handoff, pending!.outputFile!), '未完稿。');
+  run.mockClear();
+  const delayed = gate();
+  run.mockImplementationOnce(async () => {
+    await delayed.wait;
+    return { threadId: directorThread, harnessId: params.harness, status: 'completed',
+      turn: { turnId: pending!.directorTurnId!, status: 'completed' } };
+  });
+  const late = studio.sync(params);
+  const stopped = await studio.stop({ id: params.id, key: pending!.key });
+  delayed.release();
+  expect((await late).floors).toHaveLength(0);
+  expect(stopped.pending).toBeUndefined();
+  expect(run.mock.calls.map(([args]) => args)).toEqual([
+    ['thread', 'read', directorThread], ['thread', 'read', directorThread], ['thread', 'cancel', directorThread],
+  ]);
+  expect(readdirSync(handoff)).toEqual([]);
+  expect(studio.directorStatus().director).toEqual(director);
+});
+
+it('rejects failed or interrupted native turns and refuses to write or cancel a replacement turn', async () => {
+  const { studio, params, handoff, run, replies } = await nativeFixture();
+  const { pending } = await studio.start(params);
+  const key = pending!.key;
+  writeFileSync(join(handoff, pending!.outputFile!), '中途写出的内容。');
+  for (const status of ['interrupted', 'failed']) {
+    replies.set(directorThread, { status, turn: { turnId: pending!.directorTurnId, status } });
+    await expect(studio.sync(params)).rejects.toThrow(/原生子代理执行未完成/);
+  }
+  replies.set(directorThread, { status: 'running', turn: { turnId: 'other', status: 'running' } });
+  await expect(studio.sync(params)).rejects.toThrow(/导演会话已切换回合/);
+  await expect(studio.stop({ id: params.id, key })).rejects.toThrow(/导演会话已切换回合/);
+  expect(run.mock.calls.some(([args]) => ['cancel', 'list'].includes(args[1]))).toBe(false);
+  expect(studio.get(params).floors).toHaveLength(0);
+  studio.discard({ id: params.id, key });
+  expect(readdirSync(handoff)).toEqual([]);
+});
+
+it('refuses to read or remove files named by tampered native pending paths', async () => {
+  const { studio, params, dir, host, run, finish } = await nativeFixture();
+  const started = await studio.start(params);
+  const key = started.pending!.key;
+  const archive = join(dir, 'stories-v1.json');
+  const unrelated = join(dir, 'unrelated.md');
+  writeFileSync(unrelated, '保留。');
+  finish(directorThread, '已完成');
+  const tampered = { ...started.pending, handoffFile: '../unrelated.md', outputFile: '../unrelated.md' };
+  writeFileSync(archive, JSON.stringify([{ ...started, pending: tampered }]));
+  const resumed = new Studio(dir, run, host);
+  await expect(resumed.sync(params)).rejects.toThrow(/输出文件路径无效/);
+  resumed.discard({ id: params.id, key });
+  expect(readFileSync(unrelated, 'utf8')).toBe('保留。');
+});
+
+it('rejects unsafe native handoff directories before sending a directive', async () => {
+  const { dir, host, run } = directorFixture();
+  for (const suffix of [' outFile=x', ' taskFile=x', '\n', '$', '"', String.fromCharCode(96), '\\']) {
+    const studio = new Studio(join(dir, 'unsafe' + suffix), run, host);
+    const { id, revision } = studio.create({ json: JSON.stringify(card) });
+    await studio.setupDirector({ mode: 'bind', thread: directorThread });
+    await expect(studio.start({ id, revision, harness: 'antigravity', input: '行动', directorMode: 'subagent' }))
+      .rejects.toThrow(/调度目录含不安全字符/);
+  }
+  expect(run.mock.calls.some(([args]) => args[1] === 'send')).toBe(false);
+});
+
+it('does not commit partial native output on a failed or unrelated completion receipt', async () => {
+  const { studio, params, handoff, finish } = await nativeFixture();
+  const { pending } = await studio.start(params);
+  writeFileSync(join(handoff, pending!.outputFile!), '尚未完成。');
+  for (const fields of ['turnKey=' + pending!.key + ' status=failed', 'turnKey=wrong status=completed']) {
+    finish(directorThread, '[TAVERN_SUBAGENT_DONE] ' + fields);
+    await expect(studio.sync(params)).rejects.toThrow(/原生子代理执行未完成/);
+    expect(studio.get(params).floors).toHaveLength(0);
+    expect(studio.get(params).pending).toBe(pending);
+  }
+  studio.discard({ id: params.id, key: pending!.key });
+  expect(readdirSync(handoff)).toEqual([]);
+});
+
+it('keeps native and thread candidates distinct when regenerating and switching back', async () => {
+  const { studio, selection, params, handoff, spawn, finish } = await nativeFixture();
+  await studio.start({ ...selection, model: 'opus', thinking: 'high' });
+  spawn('cc-writer');
+  finish(directorThread, '已派发');
+  finish('cc-writer', '第一种结局。');
+  const first = await studio.sync(selection);
+  const { pending } = await studio.regenerate({ ...params, revision: first.revision, subagentTier: 'pro' });
+  expect(readFileSync(join(handoff, pending!.handoffFile!), 'utf8')).not.toContain('第一种结局。');
+  writeFileSync(join(handoff, pending!.outputFile!), '第二种结局。');
+  finish(directorThread, '[TAVERN_SUBAGENT_DONE] turnKey=' + pending!.key + ' status=completed');
+  const second = await studio.sync(params);
+  const floor = studio.view(second).floors[0];
+  expect(floor).toMatchObject({ candidateIndex: 1, text: '第二种结局。', model: 'subagent:pro',
+    candidates: [{ model: 'opus', thinking: 'high', writerThread: 'cc-writer' }, { model: 'subagent:pro' }] });
+  expect(floor).not.toHaveProperty('writerThread');
+  expect(floor).not.toHaveProperty('thinking');
+  const original = studio.selectCandidate({ ...second, floorIndex: 1, candidateIndex: 0 });
+  expect(studio.view(original).floors[0]).toMatchObject({ writerThread: 'cc-writer', model: 'opus', thinking: 'high' });
+  const native = studio.selectCandidate({ ...original, floorIndex: 1, candidateIndex: 1 });
+  expect(studio.view(native).floors[0]).toStrictEqual(floor);
 });
