@@ -186,14 +186,26 @@ export function composePrompt(s: Story, input: string, library: Library,
       history.push(`[第 ${i + 1} 楼摘要] ${summary}`);
     }
   }
-  recent.forEach((f, i) => history.push(
-    player + '：' + f.input + '\n' + card.name + '：' + filter(f.text, 2, recent.length - 1 - i)));
+  // Regex depth counts messages from the end, as SillyTavern does while building a prompt: this
+  // turn's action is 0, the last reply 1, the input before it 2. A floor without an input (possible
+  // in an imported chat) has no message to count. Each floor keeps the name it was written under,
+  // so switching personas never rewrites who said what.
+  const recentLines: string[] = [];
+  for (let i = recent.length - 1, depth = 0; i >= 0; i--) {
+    const f = recent[i];
+    const reply = filter(f.text, 2, ++depth);
+    const said = f.input ? filter(f.input, 1, ++depth) : '';
+    recentLines.unshift((f.player ?? player) + '：' + said + '\n' + card.name + '：' + reply);
+  }
+  history.push(...recentLines);
   const action = filter(input, 1, 0);
   if (!floors.length) ctx.lastCharMessage = opening;
   const names = new Map(active.map(b => [b.id, b.name]));
+  // SillyTavern reads no per-book recursion flag (recursive_scanning exists only in its card spec
+  // types): recursion and whole-word matching are global settings, both on by default.
   const scan = scanLorebooks(active.map(b => ({ ...b, recursiveScanning: true })), {
     recentMessages: [opening, ...history, action], currentTurn: floors.length + 1,
-    cooldownTurns: 0, injectedLorebookTurns: {},
+    cooldownTurns: 0, injectedLorebookTurns: {}, matchWholeWords: true,
   });
   const hits = [...scan.constantBefore, ...scan.constantAfter, ...scan.triggered];
   const matchedLore = hits.map(({ bookId, entry }) => ({

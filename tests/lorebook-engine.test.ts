@@ -381,3 +381,36 @@ describe('lorebook-engine', () => {
     expect(msg.indexOf('INCHAT_D0_END')).toBeLessThan(msg.indexOf('PRESET_POST_RULE'));
   });
 });
+
+describe('whole-word keyword matching (SillyTavern matchKeys)', () => {
+  const book = (entry: Record<string, unknown>) =>
+    parseLorebookJson({ name: 'W', entries: { 0: { uid: 0, content: 'hit', ...entry } } });
+  const hit = (entry: Record<string, unknown>, text: string, matchWholeWords?: boolean) =>
+    scanLorebooks([book(entry)], {
+      recentMessages: [text], currentTurn: 1, cooldownTurns: 0, injectedLorebookTurns: {}, matchWholeWords,
+    }).triggered.length === 1;
+
+  it('applies the global default only to entries that leave it unset', () => {
+    expect(hit({ key: ['cat'] }, 'a catalog')).toBe(true);
+    expect(hit({ key: ['cat'] }, 'a catalog', true)).toBe(false);
+    expect(hit({ key: ['cat'] }, 'one cat.', true)).toBe(true);
+    expect(hit({ key: ['cat'] }, 'CAT!', true)).toBe(true);
+    expect(hit({ key: ['cat'], matchWholeWords: false }, 'a catalog', true)).toBe(true);
+    expect(hit({ key: ['cat'], extensions: { match_whole_words: true } }, 'a catalog')).toBe(false);
+    expect(hit({ key: ['Cat'], caseSensitive: true }, 'a cat', true)).toBe(false);
+  });
+
+  it('keeps multi-word keys, CJK keys and regex keys working', () => {
+    expect(hit({ key: ['black cat'] }, 'theblack catalog', true)).toBe(true);
+    expect(hit({ key: ['猫'] }, '一只黑猫在叫', true)).toBe(true);
+    expect(hit({ key: ['c.t'] }, 'a cat', true)).toBe(false);
+    expect(hit({ key: ['c.t'] }, 'a c.t', true)).toBe(true);
+    expect(hit({ key: ['/cat/'] }, 'catalog', true)).toBe(true);
+  });
+
+  it('matches secondary keys as whole words too', () => {
+    const entry = { key: ['dog'], keysecondary: ['bone'], selective: true, selectiveLogic: 0 };
+    expect(hit(entry, 'a dog with bones', true)).toBe(false);
+    expect(hit(entry, 'a dog with a bone', true)).toBe(true);
+  });
+});

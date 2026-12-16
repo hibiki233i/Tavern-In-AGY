@@ -391,3 +391,27 @@ describe('Synthetic MVU + EJS + Extension Card Integration', () => {
     expect(out).toBe('姓名:苏莱娅|好感:88');
   });
 });
+
+describe('MVU _.set compatibility with MagVarUpdate', () => {
+  const run = (state: Record<string, unknown>, body: string) =>
+    applyMvuUpdates(state, `<UpdateVariable>${body}</UpdateVariable>`);
+
+  it('takes the last argument of the three-argument form', () => {
+    expect(run({ hp: 3 }, "_.set('hp', 3, 4);//受伤").statData).toEqual({ hp: 4 });
+    expect(run({ hp: 3 }, "_.set('hp', 4);").statData).toEqual({ hp: 4 });
+  });
+
+  it('updates only the value of a [value, description] pair', () => {
+    const result = run({ 好感度: [10, '对玩家的好感'] }, "_.set('好感度', 10, 15);");
+    expect(result.statData).toEqual({ 好感度: [15, '对玩家的好感'] });
+    expect(result.appliedCount).toBe(1);
+    expect(run({ 好感度: [10, '描述'] }, "_.set('好感度', '20');").statData).toEqual({ 好感度: [20, '描述'] });
+    expect(run({ 好感度: [10, '描述'] }, '_.set("好感度", [1, "新描述"]);').statData).toEqual({ 好感度: [1, '新描述'] });
+  });
+
+  it('keeps a numeric field numeric only for numeric strings', () => {
+    expect(run({ hp: 3 }, "_.set('hp', '7');").statData).toEqual({ hp: 7 });
+    expect(run({ hp: 3 }, "_.set('hp', '阵亡');").statData).toEqual({ hp: '阵亡' });
+    expect(run({ name: 'a' }, "_.set('name', '7');").statData).toEqual({ name: '7' });
+  });
+});

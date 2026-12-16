@@ -350,7 +350,7 @@ it('saves malformed updates exactly once and accepts a corrected draft after res
   expect(saved.initState).toEqual({});
   expect(saved.pending).toBeUndefined();
   expect(saved.draft).toStrictEqual({ key: pending!.key, mode: 'append', harness: cc.harness, thread: cc.thread,
-    turnId: 't1', input: cc.input, rawText, proseText: '登船', reason: expect.stringMatching(/状态更新/),
+    turnId: 't1', input: cc.input, player: '旅人', rawText, proseText: '登船', reason: expect.stringMatching(/状态更新/),
     matchedLoreCount: 1, durationMs: expect.any(Number) });
   const p = { ...cc, revision: 1 };
   await expect(studio.start(p)).rejects.toThrow(/待处理草稿/);
@@ -3192,4 +3192,119 @@ it('retries a failed external story commit without a second request or duplicate
   expect((await studio.syncBackground(cc)).view.tableDbSummary.totalRows).toBe(1);
   expect(studio.getTableDb(cc).state.logs).toHaveLength(1);
   expect(proxy).toHaveBeenCalledTimes(1);
+});
+
+it('commits MVU-style updates through the shared engine and drafts any command that fails', async () => {
+  const { studio, cc, finish } = fixture();
+  let n = 0;
+  const sel = () => ({ ...cc, thread: 'cc' + n, revision: studio.get(cc).revision });
+  const bindNext = async () => { n++; await studio.bind(sel()); };
+  const turn = async (text: string, recoverProtectedPaths = false) => {
+    const p = sel();
+    await studio.start(p);
+    finish(p.thread, text);
+    return studio.sync(p, { recoverProtectedPaths });
+  };
+  studio.patchState({ ...cc, state: { 船: [0, '靠岸次数'], 金币: 3 } });
+  await bindNext();
+  // MVU's own block: analysis, the three-argument _.set, a [value, description] pair and a {{user}} path.
+  let s = await turn("靠岸。<UpdateVariable><Analysis>到港</Analysis>_.set('船', 0, 1);//到港\n" +
+    "_.set('{{user}}', {\"金币\": 5});</UpdateVariable>");
+  expect(s.draft).toBeUndefined();
+  expect(s.floors.at(-1)).toMatchObject({ text: '靠岸。', player: '旅人',
+    state: { 船: [1, '靠岸次数'], 金币: 3, 旅人: { 金币: 5 } } });
+  // Lodash calls inside the contract's own tag, then an analysis-only block that changes nothing.
+  s = await turn('上岸。<update>_.add("金币", 2)</update>');
+  expect(s.floors.at(-1)!.state).toMatchObject({ 金币: 5 });
+  s = await turn('歇息。<UpdateVariable><Analysis>无变化</Analysis></UpdateVariable>');
+  expect(s.floors).toHaveLength(3);
+  expect(s.floors[2].state).toEqual(s.floors[1].state);
+  for (const bad of [
+    "起风。<UpdateVariable>_.set('船', 2</UpdateVariable>",
+    "起风。<UpdateVariable>_.unset('不存在');</UpdateVariable>",
+    "起风。<UpdateVariable>_.set('船.constructor', 1);</UpdateVariable>",
+    '起风。<UpdateVariable>无变化</UpdateVariable>',
+    "起风。<UpdateVariable>_.set('船', 2);",
+    "起风。<update>_.set('船', 2);</update><UpdateVariable>_.set('金币', 1);</UpdateVariable>x</update>",
+  ]) {
+    s = await turn(bad);
+    expect(s.draft, bad).toMatchObject({ rawText: bad, reason: expect.stringMatching(/状态更新/) });
+    expect(s.floors).toHaveLength(3);
+    studio.discardDraft(s);
+    await bindNext();
+  }
+  s = await turn("起风。<UpdateVariable>_.set('_锁', 1);</UpdateVariable>", true);
+  expect(s.draft?.reason).toMatch(/只读路径/);
+});
+
+it('keeps the name each input was written under when the persona changes', async () => {
+  const { studio, cc, finish, dir } = fixture();
+  await studio.bind(cc);
+  await studio.start(cc);
+  finish(cc.thread, '船票是铜色的。');
+  await studio.sync(cc);
+  const renamed = studio.configure({ ...cc, revision: studio.get(cc).revision, player: 'Bob' });
+  const prompt = studio.preview({ ...cc, revision: renamed.revision, input: '登船' });
+  ordered(prompt, ['旅人：查看船票', '青禾：船票是铜色的。', 'Bob：登船']);
+  expect(prompt).not.toContain('Bob：查看船票');
+  const view = await api(dir).call('get', cc);
+  expect(view).toMatchObject({ player: 'Bob', floors: [{ player: '旅人', input: '查看船票' }] });
+});
+
+it('imports each chat message under its own speaker', () => {
+  const { studio, cc } = fixture();
+  const jsonl = [
+    { user_name: 'Alice', character_name: '青禾' },
+    { name: '青禾', is_user: false, mes: '{{char}}望向水面。' },
+    { name: 'Alice', is_user: true, mes: '问路' },
+    { name: '青禾', is_user: false, mes: '往东。' },
+    { name: 'Carol', is_user: true, mes: '道谢' },
+    { name: '青禾', is_user: false, mes: '不客气。' },
+  ].map(line => JSON.stringify(line)).join('\n');
+  const { story } = studio.importChat({ ...cc, jsonl });
+  expect(studio.get(story).floors.map(f => [f.player, f.input])).toEqual([['Alice', '问路'], ['Carol', '道谢']]);
+  const prompt = studio.preview({ ...cc, id: story.id, revision: story.revision, input: '告别' });
+  ordered(prompt, ['Alice：问路', 'Carol：道谢', '旅人：告别']);
+});
+
+it('runs prompt and display regex at SillyTavern message depths, including past player inputs', async () => {
+  const { cc, finish, dir, run } = fixture();
+  await api(dir).call('regex.import', { json: JSON.stringify([
+    // Past inputs sit at depth 2 and 4, this turn's action at 0.
+    { scriptName: '旧输入', findRegex: '船票', replaceString: '旧票', placement: [1], promptOnly: true, minDepth: 1 },
+    // Replies sit at depth 1 (latest) and 3 in the prompt.
+    { scriptName: '最近回复', findRegex: '铜色', replaceString: '最新', placement: [2], promptOnly: true, maxDepth: 1 },
+    // On screen the latest reply is depth 0 and the reply before it depth 2.
+    { scriptName: '上一条', findRegex: '铜色', replaceString: '褪色', placement: [2], markdownOnly: true,
+      minDepth: 2, maxDepth: 2 },
+  ]) });
+  // A Studio loads the library once, so read the imported rules with a new one.
+  const studio = new Studio(dir, run);
+  await studio.bind(cc);
+  for (const text of ['铜色一。', '铜色二。']) {
+    await studio.start({ ...cc, revision: studio.get(cc).revision });
+    finish(cc.thread, text);
+    await studio.sync(cc);
+  }
+  const revision = studio.get(cc).revision;
+  const prompt = studio.preview({ ...cc, revision, input: '还看船票' });
+  const history = prompt.slice(prompt.indexOf('【近期剧情】\n') + 7, prompt.indexOf('\n【当前状态】'));
+  expect(history).toBe('旅人：查看旧票\n青禾：铜色一。\n旅人：查看旧票\n青禾：最新二。');
+  expect(prompt).toContain('【玩家行动】\n旅人：还看船票');
+  const view = await api(dir).call('get', cc);
+  expect(view.floors.map((f: { displayText: string }) => f.displayText)).toEqual(['褪色一。', '铜色二。']);
+});
+
+it('matches lorebook keys as whole words unless an entry opts out, as SillyTavern does by default', async () => {
+  const { cc, dir } = fixture();
+  const { call } = api(dir);
+  const { lorebook } = await call('lorebook.import', { json: JSON.stringify({ name: '码头', entries: [
+    { keys: ['dog'], comment: '整词', content: '码头有条狗' },
+    { keys: ['hot'], comment: '子串', content: '天气热', extensions: { match_whole_words: false } },
+  ] }) });
+  const { revision } = await call('story.configure', { ...cc, lorebookIds: [lorebook.id] });
+  const lore = async (input: string) => (await call('previewDetail', { ...cc, revision, input })).matchedLore
+    .map((hit: { comment: string }) => hit.comment).filter((c: string) => c !== '船票');
+  expect(await lore('hotdogs')).toEqual(['子串']);
+  expect(await lore('a dog barks')).toEqual(['整词']);
 });

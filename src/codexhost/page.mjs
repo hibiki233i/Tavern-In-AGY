@@ -198,6 +198,8 @@ const turnHeld = (story) => Boolean(story?.pending) || Boolean(draftOf(story));
 // director, so it freezes them too, while the reader keeps reading and typing the next action.
 const held = (story) => turnHeld(story) || Boolean(jobOf(story));
 const candidateTotal = (floor) => Math.max(1, Math.floor(Number(floor?.candidateCount)) || 1);
+// The name a floor's input was written under. Floors saved before names were kept carry none.
+const floorPlayer = (story, floor) => (typeof floor?.player === 'string' && floor.player) || story.player;
 const candidateAt = (floor) => Math.min(candidateTotal(floor) - 1, Math.max(0, Math.floor(Number(floor?.candidateIndex)) || 0));
 const candidateMeta = (floor, at) => list(floor?.candidates).find((c) => Number(c?.index) === at) ?? list(floor?.candidates)[at] ?? null;
 const fullFloors = (value) => Math.min(FULL_FLOORS_MAX, Math.max(FULL_FLOORS_MIN, Math.round(Number(value)) || 8));
@@ -5608,7 +5610,7 @@ export function mount(container, api, context) {
       'aria-label': `第 ${floor.index} 楼，${handName(floor.harness)} 执笔`,
     },
     editing ? floorEditor(story, floor) : [
-      floor.input ? h('p', { class: 'ts-action' }, h('span', { class: 'ts-who', text: `${story.player}：` }), floor.input) : null,
+      floor.input ? h('p', { class: 'ts-action' }, h('span', { class: 'ts-who', text: `${floorPlayer(story, floor)}：` }), floor.input) : null,
       thinking ? foldable(state.thoughts, key, 'ts-thought', '思考过程', thinking) : null,
       segments ? segmentsView(story, floor.index, segments) : prose(body),
       summary ? foldable(state.summaries, key, 'ts-summary', '剧情摘要', summary) : null,
@@ -5748,7 +5750,7 @@ export function mount(container, api, context) {
       : boundDirect(story) ? '保存后，各后端的专用会话都会解除绑定，接着写之前要换一个新会话。'
         : '保存后，下一楼会按修改后的内容接着写。';
     const node = h('div', { class: 'ts-redact', role: 'group', 'aria-label': `修改第 ${n} 楼` },
-      h('label', { class: 'ts-label', for: inputId, text: `${story.player}的行动` }),
+      h('label', { class: 'ts-label', for: inputId, text: `${floorPlayer(story, floor)}的行动` }),
       h('textarea', {
         id: inputId, class: 'ts-field ts-redact-input', rows: '2', value: edit.input, 'data-focus': `floor-input-${n}`,
         placeholder: '这一楼没有记录行动', disabled: state.busy,

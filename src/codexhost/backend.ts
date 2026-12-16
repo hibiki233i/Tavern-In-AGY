@@ -20,7 +20,7 @@ import { parseCharacterCardJson, parseCharacterCardPng } from '../core/card-pars
 import { parseLorebookJson } from '../core/lorebook-engine.js';
 import { extractMemorySummary, stripMemorySummaryTags } from '../core/memory-engine.js';
 import { parseSillyTavernChatJsonl } from '../core/st-chat-importer.js';
-import { applyMvuUpdates } from '../core/mvu-engine.js';
+import { applyMvuUpdates, findMvuBlocks } from '../core/mvu-engine.js';
 import { parsePresetJson } from '../core/preset-parser.js';
 import { parseRegexImportJson } from '../core/regex-parser.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
@@ -299,24 +299,52 @@ class FloorError extends Error {
 
 type Turn = Omit<Draft, 'dispatchKind' | 'mode' | 'rawText' | 'proseText' | 'reason'> & { startedAt?: number };
 
-function parseFloor(baseState: Story['initState'], turn: Turn, text: string): Floor {
-  const tagCount = text.match(/<\/?update(?:variable)?\b/gi)?.length ?? 0;
-  if (tagCount && tagCount !== 2) throw new FloorError();
-  const blocks = [...text.matchAll(/<update>([\s\S]*?)<\/update>/gi)];
-  if (tagCount !== blocks.length * 2) throw new FloorError();
-  let count = 0;
-  if (blocks.length) {
-    let ops;
-    try { ops = JSON.parse(blocks[0][1]); } catch { throw new FloorError(); }
-    if (!Array.isArray(ops) || ops.some(op=>!op || !['add','replace','remove'].includes(op.op) ||
-      typeof op.path!=='string' || !op.path.startsWith('/') || /__proto__|constructor|prototype/.test(op.path) ||
+const UPDATE_TAG = /<\/?update(?:variable)?\b/gi;
+const LODASH_CALL = /_\.(?:set|add|unset|assign|insert|remove)\s*\(/g;
+const UNSAFE_PATH = /__proto__|constructor|prototype/;
+const READONLY_PATH = /(?:^|[/.[\]'"])_/;
+
+// A block that runs no command may hold only tagged commentary, such as MVU's <Analysis> on a turn
+// where nothing changed, or an empty patch. Loose text there is a malformed update.
+function commentaryOnly(body: string) {
+  return /^(?:\[\s*\])?$/.test(body.replace(/<([a-z][\w-]*)\b[^>]*>[\s\S]*?<\/\1>/gi, '').trim());
+}
+
+// The output contract asks for one <update> holding a JSON Patch array, checked op by op. Cards written
+// for MVU use <UpdateVariable> and lodash calls (_.set and friends) instead; the shared engine runs
+// those. Either way every command must apply, so a malformed or unsafe one never vanishes silently:
+// the reply becomes a draft.
+function parseFloor(baseState: Story['initState'], turn: Turn, text: string,
+  names: { userName: string; charName: string }): Floor {
+  const blocks = findMvuBlocks(text);
+  if ((text.match(UPDATE_TAG)?.length ?? 0) !== blocks.length * 2) throw new FloorError();
+  const bodies = blocks.map(b => text.slice(b.bodyStart, b.bodyEnd));
+  let patch: unknown;
+  if (blocks.length === 1 && /^<update\b/i.test(text.slice(blocks[0].start)) && bodies[0].trim().startsWith('[')) {
+    try { patch = JSON.parse(bodies[0]); } catch { throw new FloorError(); }
+    if (!Array.isArray(patch) || patch.some(op=>!op || !['add','replace','remove'].includes(op.op) ||
+      typeof op.path!=='string' || !op.path.startsWith('/') || UNSAFE_PATH.test(op.path) ||
       (op.op !== 'remove' && !Object.hasOwn(op,'value')))) throw new FloorError();
-    count=ops.length;
   }
-  const update = applyMvuUpdates(baseState, text);
-  if (update.rejectedPaths.some(path => path.split('/').some(segment => segment.startsWith('_'))))
+  if (!patch) blocks.forEach((b, i) => {
+    let found = 0;
+    applyMvuUpdates({}, text.slice(b.start, b.end), { onCommand: () => found++ });
+    if (!found && !commentaryOnly(bodies[i])) throw new FloorError();
+  });
+  let commands = 0, calls = 0, unsafe = false;
+  const update = applyMvuUpdates(baseState, text, { ...names, onCommand: ({ type, args, full_match }) => {
+    commands++;
+    if (full_match.startsWith('_.')) calls++;
+    // The path, and for a keyed insert the key, may name an object's prototype.
+    if ([args[0], type === 'insert' && args.length >= 3 ? args[1] : ''].some(arg => UNSAFE_PATH.test(String(arg))))
+      unsafe = true;
+  } });
+  if (update.rejectedPaths.some(path => READONLY_PATH.test(path)))
     throw new FloorError('状态更新包含只读路径，未写入。请移除该操作或仅保留正文。', true);
-  if (update.appliedCount !== count || update.rejectedPaths.length) throw new FloorError();
+  const expected = Array.isArray(patch) ? patch.length : commands;
+  const written = bodies.reduce((n, body) => n + (body.match(LODASH_CALL)?.length ?? 0), 0);
+  if (update.appliedCount !== expected || update.rejectedPaths.length || unsafe || (!patch && calls !== written))
+    throw new FloorError();
   if (jsonBytes(update.statData) + Buffer.byteLength(text) > REPLY_LIMIT)
     throw new FloorError('结果过大，未写入。请精简正文或状态更新。');
   return { ...turn, ...narrative(update.cleanedText), state: update.statData };
@@ -328,7 +356,7 @@ function completedFloors(s: Story, mode: Draft['mode'], turn: Turn, text: string
   const baseState = floors.at(-1)?.state ?? s.initState;
   const floor = ignoreUpdate
     ? { ...turn, ...narrative(stripUpdates(text)), state: baseState }
-    : parseFloor(baseState, turn, text);
+    : parseFloor(baseState, turn, text, { userName: turn.player ?? s.player, charName: s.card.name });
   if (previous) {
     const candidates = [...candidatesOf(previous), ...candidatesOf(floor)];
     floors.push(activateCandidate(floor, candidates, candidates.length - 1));
@@ -990,10 +1018,12 @@ export class Studio {
     let bytes = jsonBytes(story);
     for (const turn of chat.turns) {
       state = turn.statData ?? state;
+      // Keep each message's own speaker: a chat may switch personas midway.
+      const player = [...(turn.userName?.trim() ?? '')].slice(0, 64).join('');
       const floor: Floor = {
         key: randomUUID(), harness: s.preferredHarness ?? 'claude-code', thread: '',
         input: turn.userMessage ?? '', text: turn.narrative, state, memorySummary: turn.memorySummary,
-        turnId: turn.turnId, startedAt: Date.parse(turn.createdAt),
+        turnId: turn.turnId, startedAt: Date.parse(turn.createdAt), ...(player && { player }),
       };
       // Account for repeated MVU snapshots before building a potentially huge archive.
       bytes += jsonBytes(floor) + (story.floors.length ? 1 : 0);
@@ -1061,7 +1091,7 @@ export class Studio {
     check(current,h,binding.thread);
     if (this.get(p)!==s || current.status!=='completed' || current.turn?.turnId!==binding.cursor)
       throw Error('存档或线程已变更，请刷新或更换专用会话。');
-    const pending:Pending={key:randomUUID(),harness:h,thread:binding.thread,input,mode,
+    const pending:Pending={key:randomUUID(),harness:h,thread:binding.thread,input,mode,player:s.player,
       startedAt:Date.now(),matchedLoreCount:matchedLore.length};
     // Persist before dispatch. If the CLI times out, never replay an ambiguous send.
     this.save({...s,pending,preferredHarness:retry ? h : s.preferredHarness});
@@ -1114,7 +1144,7 @@ export class Studio {
     if (this.get(s) !== s || this.data.director !== director) throw Error('存档或导演会话已变更，请刷新。');
     const key = randomUUID(), handoffFile = key + '.md';
     const taskFile = join(this.handoffDir, handoffFile);
-    const pending: Pending = { key, mode, input, harness: h, thread: director.thread, dispatchKind: 'director',
+    const pending: Pending = { key, mode, input, player: s.player, harness: h, thread: director.thread, dispatchKind: 'director',
       directorMode: execMode, directorThread: director.thread, directorHarness: director.harness,
       writerRole, ...config, handoffFile, startedAt: Date.now(), matchedLoreCount: matchedLore.length };
     const next = { ...s, pending, preferredHarness: h, writerRole, directorMode: execMode };
@@ -1570,8 +1600,8 @@ export class Studio {
     recoverProtectedPaths: boolean) {
     if (Buffer.byteLength(rawText) > REPLY_LIMIT) throw Error('结果超过 256 KiB，未写入。');
     const directed = req.dispatchKind === 'director';
-    const { key, harness, input, matchedLoreCount, mode = 'append', startedAt } = req;
-    const turn: Turn = { key, harness, thread, turnId, input, ...writerMetadata(req),
+    const { key, harness, input, matchedLoreCount, mode = 'append', startedAt, player = current.player } = req;
+    const turn: Turn = { key, harness, thread, turnId, input, player, ...writerMetadata(req),
       ...(matchedLoreCount === undefined ? {} : { matchedLoreCount }),
       ...(startedAt === undefined ? {} : { durationMs: Math.max(0, Date.now() - startedAt) }) };
     const next = { ...current, pending: undefined, revision: current.revision + 1,
@@ -1761,23 +1791,29 @@ function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbS
   const { preset, persona, books, globalRegex } = resources(s, data);
   const scripts = resolveRegexScripts(globalRegex, preset, s.card);
   const opening = renderOpening(s, persona, books);
+  // Display depth counts messages, the latest at 0, as SillyTavern's message formatting does.
+  const messages = (f: Floor) => 1 + Number(!!f.input);
   const openingDisplay = renderDisplayText(opening, scripts, macroContext(s, persona, undefined, 0), {
-    richDisplay: s.richDisplayEnabled, depth: s.floors.length, supplyStatusPlaceholder: false,
+    richDisplay: s.richDisplayEnabled, depth: s.floors.reduce((n, f) => n + messages(f), 0),
+    supplyStatusPlaceholder: false,
   });
   let hasRichDisplay = !!openingDisplay.hasRichBlocks;
   const floors = [];
   let budget = 640 * 1024 - 2;
+  let depth = 0;
   for (let i = s.floors.length - 1; i >= 0; i--) {
     const floor = s.floors[i];
     const { text, input, harness, matchedLoreCount, durationMs, memorySummary } = floor;
     const display = renderDisplayText(text, scripts, macroContext(s, persona, undefined, i + 1), {
-      depth: s.floors.length - 1 - i, richDisplay: s.richDisplayEnabled,
+      depth, richDisplay: s.richDisplayEnabled,
     });
+    depth += messages(floor);
     const candidates = candidatesOf(floor).map((c, index) => ({ index, harness: c.harness, ...writerMetadata(c),
       ...(c.durationMs === undefined ? {} : { durationMs: c.durationMs }),
       ...(c.matchedLoreCount === undefined ? {} : { matchedLoreCount: c.matchedLoreCount }),
     }));
     const item = { text, input, harness, index: i + 1, ...display, ...writerMetadata(floor),
+      ...(floor.player === undefined ? {} : { player: floor.player }),
       candidateIndex: floor.activeCandidate ?? 0, candidateCount: candidates.length, candidates,
       ...(memorySummary === undefined ? {} : { memorySummary }),
       ...(matchedLoreCount === undefined ? {} : { matchedLoreCount }),

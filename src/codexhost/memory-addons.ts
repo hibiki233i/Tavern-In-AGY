@@ -142,6 +142,7 @@ export function cloneAnalyzerState(dir: string, from: Story, to: Story) {
 
 export function storyTurns(s: Story): StoryTurn[] {
   return s.floors.map((f, i) => ({ index: i + 1, turnId: f.turnId ?? f.key, userMessage: f.input,
+    ...(f.player === undefined ? {} : { userName: f.player }),
     narrative: f.text, memorySummary: f.memorySummary, timestamp: f.startedAt ?? 0, createdAt: new Date(f.startedAt ?? 0).toISOString() }));
 }
 export function currentStoryOrdinal(s: Story, openingText: string) {

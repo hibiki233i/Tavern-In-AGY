@@ -28,20 +28,23 @@ export type Pending = WriterMetadata & {
   key: string; harness: Harness; thread: string; input: string;
   turnId?: string; stopping?: boolean; startedAt?: number; matchedLoreCount?: number;
   blockedReason?: 'approval';
+  /** The name the prompt used for this input. A persona can be renamed while the turn runs. */
+  player?: string;
 };
 export type Draft = WriterMetadata & {
   dispatchKind?: Pending['dispatchKind'];
   key: string; mode: 'append' | 'regenerate'; harness: Harness;
   thread: string; turnId: string; input: string;
   rawText: string; proseText: string; reason: string;
-  matchedLoreCount?: number; durationMs?: number;
+  matchedLoreCount?: number; durationMs?: number; player?: string;
 };
 export type Candidate = WriterMetadata & {
   harness: Harness; text: string; state: Record<string, unknown>;
   memorySummary?: string; matchedLoreCount?: number; durationMs?: number;
 };
+// player: the name the input was written under. Older floors lack it and fall back to the story's.
 export type Floor = Pick<Pending, 'key' | 'thread' | 'input' | 'turnId' | 'startedAt'> & Candidate & {
-  candidates?: Candidate[]; activeCandidate?: number;
+  candidates?: Candidate[]; activeCandidate?: number; player?: string;
 };
 
 export function writerMetadata({ model, thinking, writerRole, writerThread }: WriterMetadata): WriterMetadata {
