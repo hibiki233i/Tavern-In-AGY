@@ -1,0 +1,4143 @@
+/* Tavern Studio reader.
+   Injected globally for the Web right sidebar and inside Shadow DOM for the page,
+   so every rule is scoped under .ts-root and the theme comes from data-ink.
+
+   Identity: warm ink manuscript. Each writer leaves its own pigment in the margin.
+   Claude Code is gamboge, Antigravity azurite, Codex malachite; vermilion is reserved
+   for stopping and errors. */
+
+:host {
+  display: block;
+  height: 100%;
+}
+
+.ts-root {
+  --ts-paper: #1d1b17;
+  --ts-sheet: #25221d;
+  --ts-rule: #38332b;
+  --ts-rule-strong: #554c40;
+  --ts-ink: #d8cfbf;
+  --ts-ink-bright: #eee6d7;
+  --ts-ink-muted: #948a7a;
+  --ts-card: #8a8171;
+  --ts-gamboge: #d9ae48;
+  --ts-azurite: #74a0c9;
+  --ts-malachite: #66b093;
+  --ts-cinnabar: #e07259;
+  --ts-on-pigment: #1d1b17;
+  --ts-wash: rgba(238, 230, 215, 0.045);
+
+  --ts-serif: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "Noto Serif CJK SC", "STSong", serif;
+  --ts-sans: "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+
+  --hand: var(--ts-card);
+
+  box-sizing: border-box;
+  position: relative;
+  display: grid;
+  /* minmax(0, 1fr): a nowrap title must ellipsize, not widen the implicit auto column past the panel. */
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  container-type: inline-size;
+  container-name: ts;
+  color: var(--ts-ink);
+  background: var(--ts-paper);
+  font-family: var(--ts-sans);
+  font-size: 13px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  color-scheme: dark;
+}
+
+.ts-root[data-ink="light"] {
+  --ts-paper: #e6e8e1;
+  --ts-sheet: #eff1eb;
+  --ts-rule: #c8cabf;
+  --ts-rule-strong: #a2a498;
+  --ts-ink: #2a2721;
+  --ts-ink-bright: #14120e;
+  --ts-ink-muted: #625e55;
+  --ts-card: #7c776c;
+  --ts-gamboge: #7c5a07;
+  --ts-azurite: #2b5c8a;
+  --ts-malachite: #216f57;
+  --ts-cinnabar: #ab3d28;
+  --ts-on-pigment: #f4f5f0;
+  --ts-wash: rgba(20, 18, 14, 0.04);
+  color-scheme: light;
+}
+
+.ts-root *,
+.ts-root *::before,
+.ts-root *::after {
+  box-sizing: border-box;
+}
+
+.ts-root [data-hand="claude-code"] { --hand: var(--ts-gamboge); }
+.ts-root [data-hand="antigravity"] { --hand: var(--ts-azurite); }
+.ts-root [data-hand="codex"] { --hand: var(--ts-malachite); }
+.ts-root [data-hand="card"] { --hand: var(--ts-card); }
+.ts-root [data-hand="imported"] { --hand: var(--ts-ink-muted); }
+
+.ts-root [hidden] {
+  display: none !important;
+}
+
+.ts-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* A single reading measure shared by header, manuscript and dock, so wide pages
+   keep the text column steady instead of stretching to the window. */
+.ts-measure {
+  width: 100%;
+  max-width: 38rem;
+  margin-inline: auto;
+}
+
+/* ---------- header */
+
+.ts-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 12px 16px 10px;
+  background: var(--ts-paper);
+  border-bottom: 1px solid var(--ts-rule);
+}
+
+.ts-head-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ts-title {
+  position: relative;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* The title doubles as the archive switcher: a transparent native select lies over it,
+   which keeps the narrow sidebar header to one line. */
+.ts-title.is-switch {
+  padding-right: 16px;
+  cursor: pointer;
+}
+
+.ts-caret {
+  position: absolute;
+  top: 50%;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  margin-top: -5px;
+  border: solid var(--ts-ink-muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+
+.ts-switch {
+  position: absolute;
+  top: -4px;
+  left: -6px;
+  width: calc(100% + 12px);
+  height: calc(100% + 8px);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  font: inherit;
+  appearance: none;
+  cursor: pointer;
+}
+
+.ts-switch:disabled {
+  cursor: default;
+}
+
+.ts-title.is-switch:hover .ts-caret {
+  border-color: var(--ts-ink-bright);
+}
+
+.ts-title.is-switch:hover .ts-count {
+  color: var(--ts-ink);
+}
+
+.ts-title:has(.ts-switch:focus-visible) {
+  outline: 2px solid var(--hand);
+  outline-offset: 4px;
+  border-radius: 3px;
+}
+
+.ts-title h1 {
+  flex: 0 1 auto;
+  min-width: 2.5em;
+  margin: 0;
+  overflow: hidden;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.08em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* "周目名，N 楼": in a narrow sidebar the playthrough name gives way before the card name does. */
+.ts-count {
+  flex: 0 4 auto;
+  min-width: 3.5em;
+  overflow: hidden;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ts-head-tools {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  margin-right: -8px;
+}
+
+/* ---------- manuscript */
+
+.ts-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 22px 16px 28px;
+  scrollbar-color: var(--ts-rule-strong) transparent;
+  scrollbar-width: thin;
+}
+
+.ts-manuscript {
+  display: flex;
+  flex-direction: column;
+  gap: 30px;
+}
+
+/* The signature: a pigment stripe in the margin marks who wrote each floor. */
+.ts-floor {
+  position: relative;
+  padding-left: 18px;
+}
+
+.ts-floor::before {
+  content: "";
+  position: absolute;
+  top: 5px;
+  bottom: 5px;
+  left: 0;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--hand);
+}
+
+.ts-opening::before {
+  opacity: 0.55;
+}
+
+.ts-action {
+  margin: 0 0 10px;
+  color: var(--ts-ink-muted);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.ts-who {
+  color: var(--ts-ink);
+  font-weight: 500;
+}
+
+.ts-prose {
+  color: var(--ts-ink);
+  font-family: var(--ts-serif);
+  font-size: 15.5px;
+  line-height: 1.9;
+  letter-spacing: 0.02em;
+  overflow-wrap: anywhere;
+}
+
+.ts-prose p {
+  margin: 0 0 0.7em;
+}
+
+.ts-prose p:last-child {
+  margin-bottom: 0;
+}
+
+.ts-colophon {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  margin: 12px 0 0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-floor-no,
+.ts-floor-note {
+  color: var(--ts-ink-muted);
+}
+
+/* Reasoning stays folded above the prose: plain text, a dashed margin rule, no ink of its own. */
+.ts-thought {
+  margin: 0 0 12px;
+}
+
+.ts-thought summary {
+  width: fit-content;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ts-thought summary:hover {
+  color: var(--ts-ink);
+}
+
+.ts-thought-body {
+  margin-top: 8px;
+  padding: 2px 0 2px 12px;
+  border-left: 1px dashed var(--ts-rule-strong);
+  color: var(--ts-ink-muted);
+  font-size: 13px;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+
+.ts-thought-body p {
+  margin: 0 0 0.55em;
+}
+
+.ts-thought-body p:last-child {
+  margin-bottom: 0;
+}
+
+/* Memory summary: a slip tucked under the prose, set apart from the reasoning's dashed rule. */
+.ts-summary {
+  margin: 14px 0 0;
+}
+
+.ts-summary summary {
+  width: fit-content;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ts-summary summary:hover {
+  color: var(--ts-ink);
+}
+
+.ts-summary-body {
+  margin-top: 6px;
+  padding: 8px 12px;
+  background: var(--ts-wash);
+  border-radius: 4px;
+  color: var(--ts-ink-muted);
+  font-family: var(--ts-serif);
+  font-size: 13px;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+
+.ts-summary-body p {
+  margin: 0 0 0.5em;
+}
+
+.ts-summary-body p:last-child {
+  margin-bottom: 0;
+}
+
+/* ---------- floor marginalia: drafts, edit, branch, rollback */
+
+.ts-floor-tools {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0 6px;
+  align-self: center; /* the drawn arrows have no text baseline to share with the colophon */
+  min-width: 0;
+  margin-left: auto;
+  margin-right: -6px;
+}
+
+.ts-mini {
+  padding: 1px 6px;
+  color: var(--ts-ink-muted);
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ts-mini:hover:not(:disabled) {
+  color: var(--ts-ink-bright);
+  background: var(--ts-wash);
+}
+
+.ts-mini:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+/* Quiet while reading: the floor's own commands come up to full ink only when
+   the reader reaches for that floor. Touch screens have no hover, so they stay visible. */
+.ts-tools {
+  display: inline-flex;
+  gap: 0 2px;
+  opacity: 0.4;
+  transition: opacity 160ms ease;
+}
+
+.ts-floor:hover .ts-tools,
+.ts-floor:focus-within .ts-tools {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .ts-tools { opacity: 1; }
+}
+
+/* Alternate drafts: one square seal per draft in its writer's pigment, the shown one inked. */
+.ts-cand {
+  display: inline-flex;
+  align-items: center;
+}
+
+/* The arrows are drawn like the title caret, not set in type: glyphs read as stray commas in Songti. */
+.ts-cand .ts-turn {
+  position: relative;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+}
+
+.ts-turn::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 0 1.5px 1.5px;
+}
+
+.ts-turn.is-prev::before {
+  transform: translate(-30%, -50%) rotate(45deg);
+}
+
+.ts-turn.is-next::before {
+  transform: translate(-70%, -50%) rotate(-135deg);
+}
+
+.ts-cand-dots {
+  display: inline-flex;
+  gap: 3px;
+  margin: 0 2px 0 1px;
+}
+
+.ts-cand-dot {
+  width: 6px;
+  height: 6px;
+  border: 1.25px solid var(--hand);
+  border-radius: 1.5px;
+  opacity: 0.7;
+}
+
+.ts-cand-dot.is-on {
+  background: var(--hand);
+  opacity: 1;
+}
+
+.ts-cand-at {
+  min-width: 2.8em;
+  color: var(--ts-ink);
+  font-family: var(--ts-serif);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.ts-floor > .ts-confirm {
+  margin-top: 10px;
+}
+
+.ts-confirm.is-calm {
+  border-color: var(--ts-rule-strong);
+}
+
+/* Rewriting a floor in place: the fields take the writer's pigment when focused. */
+.ts-redact {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ts-redact .ts-label {
+  margin-top: 0;
+}
+
+.ts-redact .ts-field {
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+}
+
+.ts-redact-input {
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.ts-redact-text {
+  max-height: 60vh;
+  font-family: var(--ts-serif);
+  font-size: 14.5px;
+  line-height: 1.8;
+}
+
+.ts-redact .ts-field:disabled {
+  opacity: 0.6;
+}
+
+/* Alternate greetings: turned like pages, only before the first floor exists. */
+.ts-greet {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.ts-greet .ts-btn {
+  padding: 2px 6px;
+  font-size: 12px;
+}
+
+.ts-greet-at {
+  min-width: 3.4em;
+  color: var(--ts-ink);
+  font-family: var(--ts-serif);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.ts-hand-tag {
+  color: var(--hand);
+  font-weight: 500;
+}
+
+.ts-opening .ts-hand-tag {
+  color: var(--ts-ink-muted);
+  font-weight: 400;
+}
+
+/* The model beside its writer: the same pigment, watered down, so it reads as part of the seal. */
+.ts-model-note {
+  color: color-mix(in srgb, var(--hand) 50%, var(--ts-ink-muted));
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+/* Pending: the stripe fills top to bottom like ink soaking into paper. */
+.ts-floor.is-pending::before {
+  background: linear-gradient(to bottom, var(--hand) 0 50%, var(--ts-rule) 50% 100%) 0 100% / 100% 200%;
+  animation: ts-steep 2.4s ease-in-out infinite alternate;
+}
+
+.ts-floor.is-stalled::before {
+  background: repeating-linear-gradient(to bottom, var(--ts-cinnabar) 0 6px, transparent 6px 10px);
+  animation: none;
+}
+
+@keyframes ts-steep {
+  to { background-position: 0 0; }
+}
+
+.ts-penning {
+  margin: 0;
+  color: var(--ts-ink-muted);
+  font-family: var(--ts-serif);
+  font-size: 15px;
+}
+
+/* A redraw hangs off the floor it redraws: no gap above, a reminder that the original stays. */
+.ts-manuscript > .ts-floor.is-redraft {
+  margin-top: -14px;
+}
+
+.ts-keep {
+  margin-top: 4px;
+  font-size: 12px;
+}
+
+.ts-gap,
+.ts-empty,
+.ts-loading {
+  margin: 0;
+  color: var(--ts-ink-muted);
+  font-size: 12.5px;
+}
+
+.ts-empty {
+  padding-left: 18px;
+}
+
+/* The author's note placement: one wrapping row of small controls under the note. */
+.ts-note-place {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 8px;
+}
+.ts-note-place .ts-hint { flex-basis: 100%; margin: 0; }
+.ts-note-num { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ts-ink-muted); }
+.ts-note-num .ts-number { width: 4.5em; }
+
+/* The fold above the earliest loaded floor: a note and the way back to older pages. */
+.ts-gap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+/* ---------- reply drafts and turns held for approval */
+
+/* An unreadable reply waits as a loose slip under the story: washed paper and a broken
+   pigment stripe, so it never reads as a floor that has been written in. */
+.ts-floor.is-salvage {
+  padding: 12px 12px 12px 18px;
+  background: var(--ts-wash);
+  border-radius: 6px;
+}
+
+.ts-floor.is-salvage::before {
+  top: 12px;
+  bottom: 12px;
+  left: 7px;
+  background: repeating-linear-gradient(to bottom, var(--hand) 0 7px, transparent 7px 11px);
+}
+
+.ts-salvage-mark {
+  margin: 0 0 8px;
+  color: var(--hand);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.ts-salvage {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* The label and the session it came from share one line, like the dock's thread line. */
+.ts-salvage-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 8px;
+  margin-top: 2px;
+}
+
+.ts-salvage-head .ts-label {
+  margin-top: 0;
+}
+
+.ts-salvage-head .ts-mini {
+  margin-right: -6px;
+}
+
+.ts-salvage-text {
+  width: 100%;
+  min-width: 0;
+  max-height: 55vh;
+  font-family: var(--ts-serif);
+  font-size: 14px;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+  resize: vertical;
+}
+
+.ts-salvage-text:disabled {
+  opacity: 0.6;
+}
+
+.ts-salvage-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 10px;
+}
+
+.ts-salvage-foot .ts-hint {
+  flex: 1 1 14em;
+  font-size: 12px;
+}
+
+.ts-salvage-foot .ts-mini {
+  margin-right: -6px;
+}
+
+/* The two ways to keep the reply hold the right edge; discarding lives in the colophon's margin. */
+.ts-salvage-actions {
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.ts-floor.is-salvage > .ts-colophon {
+  margin-top: 10px;
+}
+
+.ts-floor.is-salvage > .ts-confirm {
+  margin-top: 10px;
+}
+
+.ts-mini.is-danger {
+  color: color-mix(in srgb, var(--ts-cinnabar) 80%, var(--ts-ink-muted));
+}
+
+.ts-mini.is-danger:hover:not(:disabled) {
+  color: var(--ts-cinnabar);
+  background: color-mix(in srgb, var(--ts-cinnabar) 10%, transparent);
+}
+
+/* Held for approval: the stripe stops soaking in and waits in dots. */
+.ts-floor.is-pending.is-asking::before {
+  background: repeating-linear-gradient(to bottom, var(--hand) 0 3px, transparent 3px 8px);
+  animation: none;
+}
+
+.ts-floor.is-asking .ts-penning {
+  color: var(--ts-ink-bright);
+}
+
+/* Damaged files the backend set aside: a slip at the head of the page that scrolls away with it. */
+.ts-warn {
+  padding: 10px 12px 12px;
+  background: var(--ts-sheet);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+}
+
+.ts-warn-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ts-warn-title {
+  min-width: 0;
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.ts-warn-head .ts-btn {
+  flex: none;
+  margin: -4px -6px -4px 0;
+}
+
+.ts-warn-list {
+  margin: 6px 0 0;
+  padding-left: 1.2em;
+  color: var(--ts-ink-muted);
+  font-size: 12.5px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.ts-warn-list li::marker {
+  color: var(--ts-rule-strong);
+}
+
+.ts-warn > .ts-hint {
+  margin-top: 4px;
+}
+
+/* ---------- rich display */
+
+/* The card has rich display but it is switched off: one washed line, no alarm. */
+.ts-rich-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 10px;
+  padding: 7px 6px 7px 12px;
+  background: var(--ts-wash);
+  border-radius: 6px;
+}
+
+.ts-rich-hint p {
+  min-width: 0;
+  margin: 0;
+  color: var(--ts-ink-muted);
+  font-size: 12.5px;
+}
+
+.ts-rich-hint .ts-btn {
+  flex: none;
+  margin: -3px 0;
+  color: var(--ts-ink);
+}
+
+.ts-segments {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+/* Card HTML is a plate tipped into the manuscript: a sheet of its own, mounted with a margin,
+   and a perforated seam under the caption where the reader's page ends and the sandbox begins. */
+.ts-sandbox {
+  min-width: 0;
+  margin: 0;
+  background: var(--ts-sheet);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+}
+
+.ts-sandbox-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 10px;
+  padding: 4px 4px 4px 12px;
+  border-bottom: 1px dashed var(--ts-rule-strong);
+}
+
+.ts-sandbox-title {
+  min-width: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 12.5px;
+  letter-spacing: 0.04em;
+  overflow-wrap: anywhere;
+}
+
+/* The seal's square says what may run: hollow for static layout, inked when the panel's scripts run. */
+.ts-sandbox-seal {
+  color: var(--ts-ink-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.ts-sandbox-seal::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 5px;
+  border: 1px solid currentColor;
+  border-radius: 1px;
+}
+
+.ts-sandbox.is-widget .ts-sandbox-seal::before {
+  background: currentColor;
+}
+
+/* A bridged panel: the inked seal with a second, hollow one linked behind it, a panel that may
+   reach back to the study through its one guarded door. */
+.ts-sandbox.is-bridge .ts-sandbox-seal::before {
+  margin-right: 9px;
+  box-shadow: 4px -3px 0 -1px var(--ts-sheet), 4px -3px 0 0 currentColor;
+}
+
+.ts-sandbox-toggle {
+  margin-left: auto;
+}
+
+/* Height arrives from the frame's own report; the mount margin keeps the card's art off the plate edge. */
+.ts-sandbox-frame {
+  display: block;
+  width: calc(100% - 24px);
+  margin: 10px 12px 12px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color-scheme: inherit;
+}
+
+.ts-sandbox-src {
+  max-height: 22rem;
+  margin: 0;
+  padding: 10px 12px 12px;
+  overflow: auto;
+  color: var(--ts-ink);
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+}
+
+.ts-gauge .ts-tag {
+  align-self: center;
+}
+
+/* ---------- state ledger */
+
+.ts-ledger {
+  border-top: 1px solid var(--ts-rule);
+  padding-top: 12px;
+}
+
+.ts-ledger summary {
+  width: fit-content;
+  color: var(--ts-ink-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.ts-ledger summary:hover {
+  color: var(--ts-ink);
+}
+
+/* Sits on the summary's line at the far edge; the row itself lets clicks through to the summary. */
+.ts-ledger-tools {
+  display: flex;
+  justify-content: flex-end;
+  margin: -21px -6px 0 0;
+  pointer-events: none;
+}
+
+.ts-ledger-tools > * {
+  pointer-events: auto;
+}
+
+/* Nested groups indent behind a hairline; leaves inside one group share aligned columns. */
+.ts-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+  font-size: 12.5px;
+}
+
+/* fit-content caps the key column, so one long variable name wraps instead of starving its value. */
+.ts-leaves {
+  display: grid;
+  grid-template-columns: fit-content(42%) minmax(0, 1fr);
+  gap: 5px 14px;
+  margin: 0;
+}
+
+.ts-leaves dt {
+  min-width: 4em;
+  color: var(--ts-ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.ts-leaves dd {
+  margin: 0;
+  color: var(--ts-ink);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.ts-leaves .ts-tag,
+.ts-branch-key .ts-tag {
+  margin-left: 6px;
+  vertical-align: 1px;
+}
+
+.ts-branch {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ts-branch-key {
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 13px;
+  letter-spacing: 0.04em;
+  overflow-wrap: anywhere;
+}
+
+.ts-branch-key .ts-note {
+  font-family: var(--ts-sans);
+  font-size: 12px;
+  letter-spacing: 0;
+}
+
+.ts-branch-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-left: 3px;
+  padding-left: 12px;
+  border-left: 1px solid var(--ts-rule);
+}
+
+.ts-note {
+  margin-left: 8px;
+  color: var(--ts-ink-muted);
+}
+
+.ts-ledger > .ts-hint {
+  margin-top: 10px;
+}
+
+/* The ledger's own slot: redrawn alone on a quiet revision, invisible to the manuscript's gaps. */
+.ts-ledger-slot {
+  display: contents;
+}
+
+.ts-json-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+/* JSON is the one place a monospace face earns its keep: brackets and indents must line up. */
+.ts-json {
+  width: 100%;
+  min-width: 0;
+  min-height: 12em;
+  max-height: 60vh;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  tab-size: 2;
+  resize: vertical;
+}
+
+.ts-json:disabled {
+  opacity: 0.6;
+}
+
+/* ---------- dock */
+
+.ts-dock {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  padding: 12px 16px 14px;
+  background: var(--ts-sheet);
+  border-top: 1px solid var(--ts-rule);
+}
+
+.ts-dock > .ts-measure {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ts-hands {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.ts-hands legend {
+  margin-bottom: 6px;
+  padding: 0;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+}
+
+.ts-hand-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.ts-hand {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  padding: 6px 8px 6px 15px;
+  cursor: pointer;
+}
+
+.ts-hand + .ts-hand {
+  border-left: 1px solid var(--ts-rule);
+}
+
+.ts-hand::before {
+  content: "";
+  position: absolute;
+  top: 9px;
+  bottom: 9px;
+  left: 7px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--hand);
+  opacity: 0.4;
+}
+
+.ts-hand input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+
+.ts-hand-name {
+  overflow: hidden;
+  color: var(--ts-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ts-hand-state {
+  overflow: hidden;
+  color: var(--ts-ink-muted);
+  font-size: 11px;
+  text-overflow: ellipsis; /* a director-mode pill names its model, which may be long */
+  white-space: nowrap;
+}
+
+.ts-hand:hover {
+  background: var(--ts-wash);
+}
+
+.ts-hand:has(input:checked) {
+  background: color-mix(in srgb, var(--hand) 14%, transparent);
+}
+
+.ts-hand:has(input:checked)::before {
+  opacity: 1;
+}
+
+.ts-hand:has(input:checked) .ts-hand-name {
+  color: var(--ts-ink-bright);
+}
+
+.ts-hand:has(input:focus-visible) {
+  outline: 2px solid var(--hand);
+  outline-offset: -2px;
+}
+
+.ts-hand:has(input:disabled) {
+  cursor: not-allowed;
+}
+
+.ts-hand:has(input:disabled:not(:checked)) .ts-hand-name {
+  color: var(--ts-ink-muted);
+}
+
+.ts-hands:disabled .ts-hand {
+  cursor: default;
+}
+
+.ts-hands:disabled .ts-hand:hover {
+  background: transparent;
+}
+
+.ts-hands:disabled .ts-hand:has(input:checked) {
+  background: color-mix(in srgb, var(--hand) 14%, transparent);
+}
+
+.ts-write,
+.ts-bind,
+.ts-waiting,
+.ts-stalled,
+.ts-held,
+.ts-asking {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* The dock while a turn waits for approval: tinted with the writer's pigment, so it is
+   plainly not the ordinary "still writing" state, and the session link leads. */
+.ts-asking {
+  padding: 10px 12px 12px;
+  background: color-mix(in srgb, var(--hand) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--hand) 45%, var(--ts-rule));
+  border-radius: 6px;
+}
+
+.ts-asking-text {
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.ts-asking-actions > .ts-row-tools:last-child {
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.ts-thread {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-thread .ts-btn {
+  padding: 0 4px;
+  font-size: 12px;
+}
+
+.ts-draft {
+  width: 100%;
+  min-height: 4.6em;
+  max-height: 40vh;
+  padding: 9px 11px;
+  color: var(--ts-ink-bright);
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+  font-family: var(--ts-serif);
+  font-size: 14.5px;
+  line-height: 1.7;
+  resize: vertical;
+}
+
+.ts-draft::placeholder,
+.ts-field::placeholder {
+  color: var(--ts-ink-muted);
+}
+
+.ts-draft:focus,
+.ts-field:focus {
+  border-color: var(--hand);
+  outline: none;
+  box-shadow: 0 0 0 1px var(--hand);
+}
+
+.ts-draft:disabled {
+  opacity: 0.6;
+}
+
+/* A card filled the box: it takes the writer's pigment once and lets it soak away. Sending is still a click. */
+.ts-draft.is-filled {
+  border-color: var(--hand);
+  animation: ts-filled 1.6s ease-out;
+}
+
+@keyframes ts-filled {
+  from {
+    background-color: color-mix(in srgb, var(--hand) 14%, var(--ts-paper));
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--hand) 24%, transparent);
+  }
+
+  to {
+    background-color: var(--ts-paper);
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+.ts-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ts-row-end {
+  justify-content: flex-end;
+}
+
+/* The write row: secondary commands flow from the left and wrap in a narrow sidebar;
+   the send button always holds the right edge. */
+.ts-actions {
+  justify-content: flex-start;
+  gap: 6px 2px;
+}
+
+.ts-actions > .ts-btn:first-child {
+  margin-left: -8px;
+}
+
+.ts-actions > .ts-primary {
+  margin-left: auto;
+}
+
+.ts-hint {
+  margin: 0;
+  color: var(--ts-ink-muted);
+  font-size: 12.5px;
+}
+
+.ts-notice {
+  margin: 0;
+  padding-left: 10px;
+  border-left: 2px solid var(--ts-ink-muted);
+  color: var(--ts-ink);
+  font-size: 12.5px;
+}
+
+.ts-notice.is-error {
+  border-left-color: var(--ts-cinnabar);
+}
+
+.ts-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--ts-cinnabar) 45%, var(--ts-rule));
+  border-radius: 6px;
+}
+
+.ts-confirm p {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+/* ---------- binding a dedicated session */
+
+.ts-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding-left: 1.4em;
+  font-size: 12.5px;
+}
+
+.ts-steps li::marker {
+  color: var(--hand);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.ts-steps label {
+  display: block;
+}
+
+.ts-setup {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 7px 6px 7px 10px;
+  background: var(--ts-paper);
+  border: 1px dashed var(--ts-rule-strong);
+  border-radius: 6px;
+}
+
+.ts-setup-text {
+  flex: 1;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 13.5px;
+  user-select: all;
+}
+
+.ts-inline {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ts-inline .ts-field {
+  flex: 1;
+  min-width: 0;
+}
+
+/* ---------- controls */
+
+.ts-field {
+  padding: 6px 9px;
+  color: var(--ts-ink-bright);
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+  font: inherit;
+}
+
+.ts-btn,
+.ts-primary,
+.ts-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ts-btn {
+  padding: 5px 8px;
+  color: var(--ts-ink-muted);
+  background: transparent;
+  border: 0;
+}
+
+.ts-btn:hover:not(:disabled) {
+  color: var(--ts-ink-bright);
+  background: var(--ts-wash);
+}
+
+.ts-primary {
+  padding: 6px 14px;
+  color: var(--ts-on-pigment);
+  background: var(--hand);
+  border: 1px solid var(--hand);
+  font-weight: 600;
+}
+
+.ts-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--hand) 86%, var(--ts-ink-bright));
+}
+
+.ts-danger {
+  padding: 5px 12px;
+  color: var(--ts-cinnabar);
+  background: transparent;
+  border: 1px solid color-mix(in srgb, var(--ts-cinnabar) 55%, transparent);
+}
+
+.ts-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ts-cinnabar) 12%, transparent);
+}
+
+.ts-btn:disabled,
+.ts-primary:disabled,
+.ts-danger:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.ts-root :is(button, select, a, pre, main, summary):focus-visible,
+.ts-root .ts-check:focus-visible {
+  outline: 2px solid var(--hand);
+  outline-offset: 2px;
+}
+
+/* Selects inside forms: same field skin as text inputs, with a drawn chevron. */
+.ts-choice {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 28px 6px 9px;
+  color: var(--ts-ink-bright);
+  background:
+    linear-gradient(45deg, transparent 50%, var(--ts-ink-muted) 50%) no-repeat right 14px center / 5px 5px,
+    linear-gradient(-45deg, transparent 50%, var(--ts-ink-muted) 50%) no-repeat right 10px center / 5px 5px,
+    var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+  font: inherit;
+  appearance: none;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.ts-choice:hover:not(:disabled) {
+  border-color: var(--ts-rule-strong);
+}
+
+.ts-root .ts-choice:focus-visible {
+  border-color: var(--hand);
+  outline: none;
+  box-shadow: 0 0 0 1px var(--hand);
+}
+
+.ts-choice:disabled {
+  cursor: not-allowed;
+}
+
+/* A quieter outlined button for secondary commands: import, save a draft, create. */
+.ts-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 12px;
+  color: var(--ts-ink-bright);
+  background: transparent;
+  border: 1px solid var(--ts-rule-strong);
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ts-ghost:hover:not(:disabled) {
+  background: var(--ts-wash);
+  border-color: var(--ts-ink-muted);
+}
+
+.ts-ghost:disabled,
+.ts-file:disabled + .ts-ghost {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.ts-file:focus-visible + .ts-ghost {
+  outline: 2px solid var(--hand);
+  outline-offset: 2px;
+}
+
+.ts-link {
+  margin: 0 0 0 6px;
+  padding: 0;
+  color: var(--ts-ink);
+  background: none;
+  border: 0;
+  font: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--ts-rule-strong);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.ts-link:hover {
+  color: var(--ts-ink-bright);
+  text-decoration-color: currentColor;
+}
+
+.ts-row > .ts-link {
+  margin-left: 0;
+}
+
+.ts-tag {
+  flex: none;
+  padding: 0 6px;
+  color: var(--ts-ink-muted);
+  border: 1px solid var(--ts-rule-strong);
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 17px;
+  white-space: nowrap;
+}
+
+.ts-tag.is-ink {
+  color: var(--ts-ink-bright);
+  border-color: var(--ts-ink-muted);
+}
+
+.ts-excerpt {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  color: var(--ts-ink-muted);
+  font-size: 12.5px;
+  line-height: 1.65;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+/* Binding tip: hangs under its step in the writer's pigment. */
+.ts-tip {
+  margin: 6px 0 0;
+  padding-left: 10px;
+  border-left: 2px solid color-mix(in srgb, var(--hand) 70%, transparent);
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.ts-root .ts-scroll:focus-visible {
+  outline-offset: -2px;
+}
+
+/* ---------- director dispatch */
+
+/* Before a director exists: a blank slip in the same dashed rule as the old start-phrase slip,
+   sealed with a small square of the director's pigment. */
+.ts-director-setup {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px 14px;
+  background: var(--ts-paper);
+  border: 1px dashed var(--ts-rule-strong);
+  border-radius: 6px;
+}
+
+.ts-director-title {
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.ts-director-title::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 8px;
+  vertical-align: 0.18em;
+  background: var(--hand);
+  border-radius: 1px;
+}
+
+.ts-director-actions {
+  justify-content: flex-start;
+  gap: 6px 4px;
+  margin-top: 2px;
+}
+
+.ts-director-bind {
+  margin-top: 0;
+}
+
+/* Model, thinking depth and writer role for the next turn: one line of 28px controls,
+   two deliberate rows in a narrow sidebar (see the container rules at the end). */
+.ts-writer-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) auto minmax(0, 1fr) auto;
+  grid-template-areas: "model think role link";
+  align-items: center;
+  gap: 6px;
+}
+
+.ts-writer-bar.is-plain {
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) auto;
+  grid-template-areas: "model role link";
+}
+
+.ts-writer-model { grid-area: model; }
+.ts-writer-think { grid-area: think; }
+.ts-writer-role { grid-area: role; }
+
+.ts-writer-bar .ts-choice {
+  height: 28px;
+  padding: 0 24px 0 8px;
+  font-size: 12px;
+  line-height: 26px;
+  white-space: nowrap;
+}
+
+.ts-writer-bar .ts-writer-think {
+  width: auto;
+  min-width: 5.5rem;
+}
+
+.ts-writer-link {
+  grid-area: link;
+  justify-self: end;
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+}
+
+.ts-director-clear {
+  margin-left: -8px;
+}
+
+/* ---------- director execution mode: cross-engine sub-session or native subagent */
+
+/* With the mode switch shown, the writer heading and the switch share one row;
+   it wraps under the heading only when the panel is too narrow for both. */
+.ts-hands-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  margin-bottom: 6px;
+}
+
+.ts-hands-title {
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+}
+
+.ts-mode-switch {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+/* A two-cell rail cut from the same stock as the writer row below it. */
+.ts-mode-rail {
+  display: flex;
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.ts-mode {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ts-mode + .ts-mode {
+  border-left: 1px solid var(--ts-rule);
+}
+
+.ts-mode input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+
+.ts-mode:hover {
+  color: var(--ts-ink);
+  background: var(--ts-wash);
+}
+
+.ts-mode:has(input:checked) {
+  color: var(--ts-ink-bright);
+  background: color-mix(in srgb, var(--hand) 14%, transparent);
+}
+
+.ts-mode:has(input:focus-visible) {
+  outline: 2px solid var(--hand);
+  outline-offset: -2px;
+}
+
+.ts-mode:has(input:disabled) {
+  cursor: not-allowed;
+}
+
+.ts-mode:has(input:disabled:not(:checked)) {
+  color: color-mix(in srgb, var(--ts-ink-muted) 55%, transparent);
+  background: transparent;
+}
+
+/* Ruled out by the native-subagent mode, which is not the same as unavailable:
+   the cell is hatched like a struck-out ledger box and its pigment stripe all but fades. */
+.ts-hand-row .ts-hand.is-locked,
+.ts-hand-row .ts-hand.is-locked:hover {
+  background: repeating-linear-gradient(
+    135deg,
+    transparent 0 5px,
+    color-mix(in srgb, var(--ts-rule) 75%, transparent) 5px 6px
+  );
+  cursor: not-allowed;
+}
+
+.ts-hand.is-locked::before {
+  opacity: 0.15;
+}
+
+/* The director's own pill: "原生子代理 · 用完即毁" in two halves that never break inside. */
+.ts-hand-state.is-split {
+  white-space: normal;
+}
+
+.ts-hand-state.is-split > span {
+  white-space: nowrap;
+}
+
+/* A subagent tier that cannot change (any director but Antigravity) reads as a fixed value. */
+.ts-writer-bar .ts-writer-tier.is-fixed {
+  padding-right: 8px;
+  color: var(--ts-ink);
+  background-image: none;
+  cursor: default;
+}
+
+/* ---------- import */
+
+.ts-import {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 8px;
+}
+
+.ts-import h2 {
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+
+.ts-lede {
+  max-width: 34em;
+  margin: 0 0 6px;
+  color: var(--ts-ink-muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.ts-file {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+.ts-drop {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 26px 18px 24px 22px;
+  position: relative;
+  border: 1px dashed var(--ts-rule-strong);
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.ts-drop::before {
+  content: "";
+  position: absolute;
+  top: 20px;
+  bottom: 20px;
+  left: 0;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--ts-card);
+  opacity: 0;
+}
+
+.ts-drop strong {
+  overflow: hidden;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 15px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ts-drop span {
+  color: var(--ts-ink-muted);
+  font-size: 12.5px;
+}
+
+.ts-drop:hover,
+.ts-drop.is-over {
+  background: var(--ts-wash);
+  border-color: var(--ts-ink-muted);
+}
+
+.ts-drop.has-file {
+  border-style: solid;
+}
+
+.ts-drop.has-file::before {
+  opacity: 1;
+}
+
+.ts-file:focus-visible + .ts-drop {
+  outline: 2px solid var(--ts-ink-bright);
+  outline-offset: 2px;
+}
+
+.ts-label {
+  margin-top: 4px;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+}
+
+.ts-import .ts-field,
+.ts-import .ts-choice {
+  max-width: 16rem;
+}
+
+.ts-import .ts-excerpt {
+  max-width: 34em;
+}
+
+.ts-import .ts-primary {
+  --hand: var(--ts-ink-bright);
+}
+
+/* ---------- context preview sheet */
+
+.ts-sheet {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  overflow-y: auto;
+  padding: 14px 16px 20px;
+  background: var(--ts-paper);
+}
+
+.ts-sheet-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ts-sheet h2 {
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.ts-prompt {
+  margin: 6px 0 0;
+  padding: 12px 14px;
+  color: var(--ts-ink);
+  background: var(--ts-sheet);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+  font-family: var(--ts-serif);
+  font-size: 13px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Context size as an ink level against the budget; cinnabar only near the limit. */
+.ts-meter {
+  flex: none; /* an empty flex item would otherwise shrink to nothing in the stretched sheet */
+  height: 3px;
+  margin-top: 2px;
+  overflow: hidden;
+  background: var(--ts-rule);
+  border-radius: 2px;
+}
+
+.ts-meter > span {
+  display: block;
+  height: 100%;
+  background: var(--ts-ink-muted);
+}
+
+.ts-meter.is-high > span {
+  background: var(--ts-cinnabar);
+}
+
+.ts-gauge {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  margin: 0;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-gauge-size {
+  color: var(--ts-ink);
+}
+
+.ts-hits-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ts-hits {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ts-hits li {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0 6px;
+  max-width: 100%;
+  padding: 2px 8px;
+  color: var(--ts-ink);
+  border: 1px solid var(--ts-rule);
+  border-radius: 4px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.ts-hit-book {
+  color: var(--ts-ink-muted);
+}
+
+/* ---------- settings drawer
+   Slides over the manuscript from the right; the reading column never reflows. */
+
+.ts-desk-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.ts-scrim {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--ts-paper) 62%, transparent);
+  animation: ts-fade 160ms ease-out;
+}
+
+.ts-desk {
+  --hand: var(--ts-ink-bright);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 30rem;
+  height: 100%;
+  min-height: 0;
+  background: var(--ts-sheet);
+  border-left: 1px solid var(--ts-rule);
+  box-shadow: -28px 0 48px -36px rgba(0, 0, 0, 0.5);
+  animation: ts-desk-in 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes ts-desk-in {
+  from {
+    opacity: 0;
+    transform: translateX(18px);
+  }
+}
+
+@keyframes ts-fade {
+  from { opacity: 0; }
+}
+
+.ts-desk-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 10px 4px 18px;
+}
+
+.ts-desk-head h2 {
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+}
+
+.ts-tabs {
+  position: relative; /* the reader measures tab offsets against the strip itself */
+  display: flex;
+  flex: none;
+  gap: 2px;
+  padding: 0 10px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-behavior: smooth;
+  border-bottom: 1px solid var(--ts-rule);
+  scrollbar-width: none;
+}
+
+/* Seven tabs outrun a 360px sidebar: whichever edge has more tabs beyond it fades out. */
+.ts-tabs[data-fade="end"] {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+}
+
+.ts-tabs[data-fade="start"] {
+  -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to left, #000 calc(100% - 28px), transparent);
+}
+
+.ts-tabs[data-fade="both"] {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+}
+
+.ts-tab {
+  flex: none;
+  margin-bottom: -1px;
+  padding: 8px 8px 7px;
+  color: var(--ts-ink-muted);
+  background: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.ts-tab:hover {
+  color: var(--ts-ink);
+}
+
+.ts-tab[aria-selected="true"] {
+  color: var(--ts-ink-bright);
+  border-bottom-color: var(--ts-ink-bright);
+}
+
+.ts-root .ts-tab:focus-visible {
+  outline-offset: -2px;
+}
+
+.ts-desk-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px 18px 28px;
+  scrollbar-color: var(--ts-rule-strong) transparent;
+  scrollbar-width: thin;
+}
+
+.ts-desk-status {
+  flex: none;
+  padding: 10px 18px 12px;
+  border-top: 1px solid var(--ts-rule);
+}
+
+.ts-panel,
+.ts-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.ts-fields {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.ts-fields:disabled {
+  opacity: 0.6;
+}
+
+.ts-part {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ts-part h3 {
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+
+.ts-desk .ts-field {
+  width: 100%;
+  min-width: 0;
+}
+
+.ts-desk .ts-inline {
+  margin-top: 0;
+}
+
+.ts-note-box {
+  min-height: 5.5em;
+  max-height: 40vh;
+  font-family: var(--ts-serif);
+  font-size: 13.5px;
+  line-height: 1.65;
+  resize: vertical;
+}
+
+.ts-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 16px;
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.ts-facts dt {
+  color: var(--ts-ink-muted);
+}
+
+.ts-facts dd {
+  margin: 0;
+  color: var(--ts-ink);
+  overflow-wrap: anywhere;
+}
+
+/* Toggle rows: a small square seal is the switch, the line beside it is the label. */
+.ts-entries {
+  display: flex;
+  flex-direction: column;
+}
+
+.ts-entry {
+  display: flex;
+  flex: 1;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  margin-inline: -6px;
+  padding: 7px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.ts-entry:hover {
+  background: var(--ts-wash);
+}
+
+.ts-entry:has(.ts-check:disabled) {
+  cursor: default;
+}
+
+.ts-entry:has(.ts-check:disabled):hover {
+  background: transparent;
+}
+
+.ts-check {
+  display: grid;
+  flex: none;
+  place-content: center;
+  width: 15px;
+  height: 15px;
+  margin: 3px 0 0;
+  background: transparent;
+  border: 1.5px solid var(--ts-rule-strong);
+  border-radius: 3px;
+  appearance: none;
+  cursor: inherit;
+}
+
+.ts-check::after {
+  content: "";
+  width: 4px;
+  height: 8px;
+  margin-top: -2px;
+  border: solid var(--ts-sheet);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+  opacity: 0;
+}
+
+.ts-check:checked {
+  background: var(--ts-ink);
+  border-color: var(--ts-ink);
+}
+
+.ts-check:checked::after {
+  opacity: 1;
+}
+
+.ts-entry-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ts-entry-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 8px;
+  min-width: 0;
+}
+
+.ts-entry-name {
+  color: var(--ts-ink-bright);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.ts-entry:has(.ts-check:not(:checked)) .ts-entry-name {
+  color: var(--ts-ink-muted);
+}
+
+.ts-entry-meta {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/* Library shelves */
+.ts-importer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.ts-importer .ts-hint {
+  flex: 1 1 14em;
+}
+
+.ts-pick {
+  position: relative;
+  flex: none;
+}
+
+.ts-shelf {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--ts-rule);
+}
+
+.ts-shelf-item {
+  padding: 2px 0;
+  border-bottom: 1px solid var(--ts-rule);
+}
+
+.ts-shelf-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ts-shelf-row > .ts-btn {
+  flex: none;
+  margin-right: -8px;
+}
+
+.ts-shelf-row > .ts-entry {
+  margin-right: 0;
+}
+
+.ts-shelf-name {
+  display: grid;
+  flex: 1;
+  grid-template-columns: 14px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 1px 6px;
+  min-width: 0;
+  padding: 9px 4px 9px 0;
+  color: inherit;
+  background: none;
+  border: 0;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ts-shelf-name::before {
+  content: "";
+  grid-row: 1;
+  grid-column: 1;
+  align-self: center;
+  justify-self: center;
+  width: 6px;
+  height: 6px;
+  border: solid var(--ts-ink-muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+  transition: transform 160ms ease;
+}
+
+.ts-shelf-name[aria-expanded="true"]::before {
+  transform: rotate(45deg);
+}
+
+.ts-shelf-name > span {
+  grid-column: 2;
+}
+
+.ts-shelf-name:hover .ts-shelf-title {
+  text-decoration: underline;
+  text-decoration-color: var(--ts-rule-strong);
+  text-underline-offset: 4px;
+}
+
+.ts-shelf-name:disabled {
+  cursor: default;
+}
+
+.ts-shelf-title {
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 14.5px;
+  overflow-wrap: anywhere;
+}
+
+.ts-shelf-meta {
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-shelf .ts-confirm {
+  margin: 4px 0 10px;
+}
+
+.ts-detail {
+  display: flex;
+  flex-direction: column;
+  padding: 0 0 12px 20px;
+}
+
+/* Preset section headers read as quiet dividers, never as toggles. */
+.ts-sub {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0 2px;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+}
+
+.ts-sub::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--ts-rule);
+}
+
+.ts-detail > .ts-sub:first-child {
+  margin-top: 2px;
+}
+
+.ts-filter {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 2px 0 6px;
+}
+
+.ts-filter .ts-hint {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Personas */
+.ts-persona {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 0 4px;
+}
+
+.ts-row-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.ts-persona .ts-row-tools {
+  margin-left: -8px;
+}
+
+.ts-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 0 14px;
+}
+
+.ts-form .ts-label {
+  margin-top: 4px;
+}
+
+.ts-form .ts-row {
+  margin-top: 4px;
+}
+
+.ts-size {
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-size.is-over {
+  color: var(--ts-cinnabar);
+}
+
+/* Story drawer: memory and the archive */
+.ts-memory-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.ts-memory-row .ts-label {
+  margin-top: 0;
+}
+
+.ts-desk .ts-number {
+  width: 5.5em;
+}
+
+.ts-number:disabled {
+  opacity: 0.5;
+}
+
+.ts-archive {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Deleting a save sits apart, below a rule, at the very end of the drawer. */
+.ts-farewell {
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ts-rule);
+}
+
+.ts-farewell > .ts-btn {
+  margin-left: -8px;
+}
+
+.ts-btn.is-danger {
+  color: color-mix(in srgb, var(--ts-cinnabar) 80%, var(--ts-ink-muted));
+}
+
+.ts-btn.is-danger:hover:not(:disabled) {
+  color: var(--ts-cinnabar);
+  background: color-mix(in srgb, var(--ts-cinnabar) 10%, transparent);
+}
+
+/* ---------- stage seven: background upkeep, the plot plan, the table library and the archive
+   Nothing here shows until the reader turns a feature on; every colour is one of the inks above. */
+
+/* A background job: a slim slip above the writer row. Its stripe steeps like a floor being
+   written, in the pigment of the engine doing the work. */
+.ts-bg-bar {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  padding: 0 0 10px 14px;
+  border-bottom: 1px solid var(--ts-rule);
+}
+
+.ts-bg-bar::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  bottom: 13px;
+  left: 0;
+  width: 3px;
+  border-radius: 2px;
+  background: linear-gradient(to bottom, var(--hand) 0 50%, var(--ts-rule) 50% 100%) 0 100% / 100% 200%;
+  animation: ts-steep 2.4s ease-in-out infinite alternate;
+}
+
+/* Waiting on the reader: tinted like the approval dock, the stripe held still. */
+.ts-bg-bar.is-asking {
+  padding: 8px 10px 8px 18px;
+  background: color-mix(in srgb, var(--hand) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--hand) 45%, var(--ts-rule));
+  border-radius: 6px;
+}
+
+.ts-bg-bar.is-asking::before {
+  top: 9px;
+  bottom: 9px;
+  left: 7px;
+  background: var(--hand);
+  animation: none;
+}
+
+.ts-bg-bar.is-error::before,
+.ts-bg-bar.is-stopping::before {
+  background: repeating-linear-gradient(to bottom, var(--ts-cinnabar) 0 4px, transparent 4px 7px);
+  animation: none;
+}
+
+.ts-bg-text {
+  flex: 1 1 14em;
+  min-width: 0;
+}
+
+.ts-bg-lead {
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.ts-bg-bar.is-asking .ts-bg-lead {
+  font-weight: 600;
+}
+
+.ts-bg-bar.is-error .ts-bg-lead {
+  color: var(--ts-cinnabar);
+  overflow-wrap: anywhere;
+}
+
+.ts-bg-note {
+  margin: 1px 0 0;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ts-bg-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  margin-left: auto;
+  margin-right: -6px;
+}
+
+.ts-mini.is-lead {
+  color: var(--ts-ink-bright);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hand) 60%, var(--ts-rule-strong));
+}
+
+/* QRF on: one quiet line under the input, a hollow ring in the writer's pigment. */
+.ts-qrf-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  margin-top: -4px;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+}
+
+.ts-qrf-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ts-ink);
+  white-space: nowrap;
+}
+
+.ts-qrf-mark::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border: 1.5px solid var(--hand);
+  border-radius: 50%;
+}
+
+.ts-qrf-note {
+  white-space: nowrap;
+}
+
+.ts-qrf-only {
+  margin-left: auto;
+  margin-right: -6px;
+}
+
+/* The plan for the next turn: a slip tucked into the spine of the manuscript. The double
+   rule on its binding edge is the one ornament stage seven allows itself. */
+.ts-qrf-card {
+  position: relative;
+  min-width: 0;
+  padding-left: 16px;
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+}
+
+.ts-qrf-card::before {
+  content: "";
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  left: 6px;
+  width: 4px;
+  border-left: 1.5px solid var(--hand);
+  border-right: 1px solid color-mix(in srgb, var(--hand) 40%, transparent);
+}
+
+.ts-qrf-card > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 12px 6px 2px;
+  list-style: none;
+  cursor: pointer;
+}
+
+.ts-qrf-card > summary::-webkit-details-marker {
+  display: none;
+}
+
+.ts-qrf-card > summary::after {
+  content: "";
+  flex: none;
+  align-self: center;
+  width: 6px;
+  height: 6px;
+  margin-left: 2px;
+  border: solid var(--ts-ink-muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+  transition: transform 160ms ease;
+}
+
+.ts-qrf-card[open] > summary::after {
+  transform: translateY(1px) rotate(-135deg);
+}
+
+.ts-root .ts-qrf-card > summary:focus-visible {
+  outline-offset: -2px;
+}
+
+.ts-qrf-title {
+  flex: none;
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+
+.ts-qrf-gist {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ts-ink-muted);
+  font-family: var(--ts-serif);
+  font-size: 12.5px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ts-qrf-card[open] .ts-qrf-gist {
+  visibility: hidden;
+}
+
+.ts-qrf-count {
+  flex: none;
+  color: var(--ts-ink-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ts-qrf-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 12px 10px 2px;
+}
+
+.ts-qrf-text {
+  max-height: min(14em, 32vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  color: var(--ts-ink);
+  font-family: var(--ts-serif);
+  font-size: 13.5px;
+  line-height: 1.75;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ts-rule-strong) transparent;
+}
+
+/* In the drawer the slip lies open on the desk: no fold, the same binding edge. */
+.ts-qrf-card.is-flat {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 12px 10px 18px;
+}
+
+.ts-qrf-codes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin: 0;
+}
+
+.ts-qrf-codes-label {
+  margin-right: 2px;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+}
+
+/* A chronicle code, stamped like a small square seal. */
+.ts-seal {
+  padding: 0 5px;
+  color: var(--ts-ink-bright);
+  border: 1px solid color-mix(in srgb, var(--hand) 55%, var(--ts-rule-strong));
+  border-radius: 2px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  line-height: 17px;
+  white-space: nowrap;
+}
+
+.ts-root :is(.ts-qrf-text, .ts-ruby-text, .ts-table-wrap):focus-visible {
+  outline: 2px solid var(--hand);
+  outline-offset: 2px;
+}
+
+/* 记忆库: the template card, the knobs and the overwrite question */
+.ts-db-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 12px 10px;
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+}
+
+.ts-db-name {
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.ts-db-stats {
+  margin: 0;
+  color: var(--ts-ink);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-knobs {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr));
+  gap: 10px 14px;
+  margin-top: 2px;
+}
+
+.ts-knob {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ts-knob-name {
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+}
+
+.ts-knob-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ts-desk .ts-knob .ts-number {
+  width: 6.5em;
+  flex: none;
+}
+
+.ts-knob-unit {
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.ts-db-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.ts-archive > .ts-db-reset {
+  margin-left: auto;
+  margin-right: -8px;
+}
+
+/* Overwriting the library: the one loud card in the drawer, in vermilion, with the counts. */
+.ts-confirm-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  background: color-mix(in srgb, var(--ts-cinnabar) 7%, var(--ts-paper));
+  border: 1px solid color-mix(in srgb, var(--ts-cinnabar) 55%, var(--ts-rule));
+  border-left-width: 3px;
+  border-radius: 6px;
+}
+
+.ts-confirm-box p {
+  margin: 0;
+  color: var(--ts-ink);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.ts-confirm-box .ts-confirm-title {
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* 记忆库: the tables. Sheet tabs read like index tabs on a ledger. */
+.ts-db-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ts-db-tab {
+  padding: 3px 9px;
+  color: var(--ts-ink-muted);
+  background: transparent;
+  border: 1px solid var(--ts-rule);
+  border-radius: 4px;
+  font: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ts-db-tab:hover {
+  color: var(--ts-ink);
+  border-color: var(--ts-rule-strong);
+}
+
+.ts-db-tab[aria-pressed="true"] {
+  color: var(--ts-ink-bright);
+  background: var(--ts-wash);
+  border-color: var(--ts-ink-muted);
+}
+
+.ts-db-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+}
+
+.ts-db-bar > .ts-mini {
+  margin-right: -6px;
+}
+
+/* The table scrolls inside its own frame, both ways, so the drawer never does sideways. */
+.ts-table-wrap {
+  max-width: 100%;
+  max-height: min(34rem, 62vh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ts-rule-strong) transparent;
+}
+
+.ts-db-table {
+  min-width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ts-db-table th,
+.ts-db-table td {
+  padding: 0;
+  border-bottom: 1px solid var(--ts-rule);
+  text-align: left;
+  vertical-align: top;
+}
+
+.ts-db-table tbody tr:last-child > * {
+  border-bottom: 0;
+}
+
+.ts-db-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 6px 10px;
+  color: var(--ts-ink-muted);
+  background: var(--ts-sheet);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* The code column stays put while the reader scrolls across; it carries the row's commands. */
+.ts-db-key {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--ts-sheet);
+  border-right: 1px solid var(--ts-rule);
+}
+
+.ts-db-table thead .ts-db-key {
+  z-index: 3;
+}
+
+.ts-db-table tbody .ts-db-key {
+  min-width: 6.5em;
+  padding: 6px 6px 6px 10px;
+  font-weight: 400;
+}
+
+.ts-db-id {
+  display: block;
+  color: var(--ts-ink-bright);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.ts-db-ops {
+  display: flex;
+  margin: 2px 0 0 -6px;
+}
+
+.ts-db-ops .ts-mini {
+  padding: 0 6px;
+  font-size: 11.5px;
+}
+
+.ts-db-lock.is-on {
+  color: var(--ts-ink-bright);
+}
+
+/* A locked row is sealed: a filled square beside 已锁, and the row sits on a faint wash. */
+.ts-db-lock.is-on::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 4px;
+  vertical-align: 0.1em;
+  background: currentColor;
+  border-radius: 1px;
+}
+
+.ts-db-table tr.is-locked > td {
+  background: var(--ts-wash);
+}
+
+.ts-db-table tr.is-asking > td {
+  background: color-mix(in srgb, var(--ts-cinnabar) 8%, transparent);
+}
+
+.ts-db-table tr.is-asking > .ts-db-key {
+  background: color-mix(in srgb, var(--ts-cinnabar) 10%, var(--ts-sheet));
+}
+
+.ts-db-cell {
+  min-width: 8em;
+  max-width: 20em;
+}
+
+.ts-cell {
+  display: block;
+  width: 100%;
+  min-height: 2.6em;
+  padding: 6px 10px;
+  color: var(--ts-ink);
+  background: none;
+  border: 0;
+  border-radius: 0;
+  font: inherit;
+  text-align: left;
+  cursor: text;
+}
+
+.ts-cell-text {
+  display: -webkit-box;
+  overflow: hidden;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+}
+
+.ts-cell-text:empty::before {
+  content: "—";
+  color: var(--ts-ink-muted);
+}
+
+.ts-cell:hover:not(:disabled) {
+  background: var(--ts-wash);
+}
+
+.ts-cell:disabled {
+  cursor: default;
+}
+
+/* Inside the scrolling frame an outside ring would be clipped: draw focus within the cell. */
+.ts-root .ts-table-wrap :is(.ts-cell, .ts-mini):focus-visible {
+  outline-offset: -2px;
+}
+
+.ts-db-cell.is-code {
+  min-width: 5.5em;
+  padding: 7px 10px;
+  white-space: nowrap;
+}
+
+.ts-db-cell.is-editing {
+  min-width: 15em;
+  padding: 6px;
+  background: var(--ts-sheet);
+}
+
+.ts-cell-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ts-desk .ts-cell-input {
+  min-height: 3.2em;
+  font-size: 12.5px;
+  line-height: 1.55;
+  resize: vertical;
+}
+
+.ts-db-table .ts-db-empty {
+  padding: 12px 10px;
+  color: var(--ts-ink-muted);
+}
+
+.ts-db-add {
+  align-self: flex-start;
+}
+
+.ts-db-form {
+  padding: 10px 12px 12px;
+  background: var(--ts-paper);
+  border: 1px dashed var(--ts-rule-strong);
+  border-radius: 6px;
+}
+
+.ts-desk .ts-db-input {
+  min-height: 2.3em;
+  font-size: 12.5px;
+  line-height: 1.55;
+  resize: vertical;
+}
+
+/* Execution logs: folded under the snapshots, newest first. */
+.ts-log > summary {
+  padding: 2px 0;
+  color: var(--ts-ink-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.ts-log > summary:hover {
+  color: var(--ts-ink);
+}
+
+.ts-log-list {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--ts-rule);
+}
+
+.ts-log-item {
+  display: grid;
+  grid-template-columns: 7em minmax(0, 1fr);
+  gap: 0 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--ts-rule);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.ts-log-time {
+  color: var(--ts-ink-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ts-log-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ts-log-label {
+  color: var(--ts-ink);
+  overflow-wrap: anywhere;
+}
+
+.ts-log-meta,
+.ts-log-why {
+  color: var(--ts-ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.ts-log-why {
+  white-space: pre-line;
+}
+
+.ts-log-item.is-fail .ts-log-meta {
+  color: var(--ts-cinnabar);
+}
+
+/* 规划与分析: the RUBY task list and archive entries */
+.ts-task-head {
+  margin-top: 6px;
+}
+
+.ts-task-head .ts-label {
+  margin-top: 0;
+}
+
+.ts-task-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--ts-rule);
+}
+
+.ts-task {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--ts-rule);
+}
+
+.ts-task-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ts-task > .ts-mini {
+  flex: none;
+  margin-right: -6px;
+}
+
+.ts-task.is-off .ts-entry-name {
+  color: var(--ts-ink-muted);
+}
+
+.ts-ruby-row > .ts-btn {
+  margin-right: 0;
+  padding-inline: 6px;
+}
+
+.ts-ruby-row > .ts-btn:last-child {
+  margin-right: -6px;
+}
+
+.ts-ruby-text {
+  max-height: 18em;
+  margin: 0 0 10px 25px;
+  padding: 8px 10px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  color: var(--ts-ink);
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+  font-family: var(--ts-serif);
+  font-size: 13px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ts-rule-strong) transparent;
+}
+
+/* ---------- stage eight: the asset editors, chat variables, context preprocessing, chunked uploads
+   Every editor is a proof slip pulled from the shelf: the paper inset with the drawer's double
+   binding rule. Nothing new in colour; vermilion stays with deletion and errors. */
+
+/* A chunked upload: the same ink level as the context gauge, filling chunk by chunk. */
+.ts-upload {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ts-upload .ts-meter {
+  margin-top: 0;
+}
+
+.ts-upload .ts-hint {
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-importer-tools {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* The slip. */
+.ts-slip {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  margin: 4px 0 10px;
+  padding: 10px 12px 12px 18px;
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+}
+
+.ts-slip::before {
+  content: "";
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  left: 6px;
+  width: 4px;
+  border-left: 1.5px solid var(--ts-ink-muted);
+  border-right: 1px solid color-mix(in srgb, var(--ts-ink-muted) 40%, transparent);
+  pointer-events: none;
+}
+
+.ts-slip-title {
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  overflow-wrap: anywhere;
+}
+
+.ts-slip-field,
+.ts-slip-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ts-slip-field > .ts-label,
+.ts-slip-cell > .ts-label {
+  margin-top: 0;
+}
+
+.ts-slip-field > .ts-hint {
+  font-size: 12px;
+}
+
+/* Short fields share a row when there is room: two columns in the sidebar, more on a wide page. */
+.ts-slip-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(7.5rem, 1fr));
+  gap: 8px 10px;
+}
+
+.ts-desk .ts-slip-cell .ts-number {
+  width: 100%;
+}
+
+.ts-slip .ts-sub {
+  margin-top: 8px;
+}
+
+.ts-slip-foot {
+  margin-top: 2px;
+}
+
+.ts-slip .ts-tip {
+  margin-top: 0;
+}
+
+/* Regex text is code: a monospace face, so brackets and escapes line up. */
+.ts-code {
+  font-family: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+textarea.ts-code {
+  min-height: 4em;
+  max-height: 30vh;
+  resize: vertical;
+}
+
+/* Word lists, variable values, the trial: plain lines, not prose, so no serif. */
+.ts-list-box,
+.ts-trial-box {
+  min-height: 3.6em;
+  max-height: 30vh;
+  font-family: var(--ts-sans);
+  font-size: 13px;
+  line-height: 1.6;
+  resize: vertical;
+}
+
+/* Library entries with their own tools: the switch keeps the line, 编辑 and 删除 sit at its end. */
+.ts-entry-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ts-entry-line > .ts-entry {
+  min-width: 0;
+  margin-right: 0;
+}
+
+.ts-entry-tools {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding-top: 6px;
+}
+
+.ts-entry-line > .ts-entry-tools {
+  margin-right: -6px;
+}
+
+.ts-shelf-row > .ts-entry-tools {
+  padding-top: 0;
+  margin-right: -8px;
+}
+
+.ts-shelf-row > .ts-entry-tools > .ts-btn {
+  padding-inline: 6px;
+}
+
+.ts-entry-item.is-editing > .ts-entry-line .ts-entry-name {
+  color: var(--ts-ink-bright);
+  text-decoration: underline;
+  text-decoration-color: var(--ts-rule-strong);
+  text-underline-offset: 4px;
+}
+
+.ts-entry-item > .ts-confirm {
+  margin: 4px 0 8px;
+}
+
+/* "+ 新增…" opens a list: a quiet line aligned with the entries' text. */
+.ts-detail-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0 0 2px -6px;
+}
+
+/* The card's own lorebook, opened under its switch in 本故事. */
+.ts-subdesk {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
+  padding: 4px 0 4px 12px;
+  border-left: 1px solid var(--ts-rule);
+}
+
+.ts-subdesk > .ts-hint:last-child {
+  margin-top: 4px;
+}
+
+/* The card editor's greetings. */
+.ts-greeting {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ts-greeting-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ts-greeting-head > .ts-label {
+  margin-top: 0;
+}
+
+.ts-greeting-head > .ts-mini {
+  margin-right: -6px;
+}
+
+/* 记忆库: chat variables, a ledger of name and value. */
+.ts-vars {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--ts-rule);
+}
+
+.ts-var {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 7px 0 8px;
+  border-bottom: 1px solid var(--ts-rule);
+}
+
+.ts-var-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ts-var-key {
+  min-width: 0;
+  color: var(--ts-ink-bright);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.ts-var-line > .ts-entry-tools {
+  padding-top: 0;
+  margin-right: -6px;
+}
+
+.ts-var-value {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  color: var(--ts-ink);
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.ts-var-value.is-empty {
+  color: var(--ts-ink-muted);
+}
+
+.ts-var-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.ts-archive > .ts-var-clear {
+  margin-left: auto;
+  margin-right: -8px;
+}
+
+/* 规划与分析: context preprocessing. Off, each is a single switch; on, its settings hang
+   beneath the switch, indented so they read as belonging to it. */
+.ts-prep {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ts-prep + .ts-prep {
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ts-rule);
+}
+
+.ts-subfields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.ts-subfields:disabled {
+  opacity: 0.6;
+}
+
+.ts-subfields > :not(legend, .ts-entry),
+.ts-prep > .ts-trial {
+  margin-left: 25px;
+}
+
+.ts-trial {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding-top: 4px;
+}
+
+.ts-trial > .ts-label {
+  margin-top: 0;
+}
+
+/* The proof: the filtered text set on ruled manuscript paper, the rewritten words stamped above. */
+.ts-proof {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px 12px;
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+}
+
+.ts-proof-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 12px;
+  margin: 0;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-proof-hits {
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.ts-proof-words {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin: 0;
+}
+
+.ts-proof-text {
+  max-height: 16em;
+  margin: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  color: var(--ts-ink);
+  /* One rule per line of text: the lines are drawn from the content edge and scroll with it. */
+  background-image: repeating-linear-gradient(to bottom, transparent 0 calc(1.8em - 1px), var(--ts-rule) calc(1.8em - 1px) 1.8em);
+  background-origin: content-box;
+  background-attachment: local;
+  font-family: var(--ts-serif);
+  font-size: 13.5px;
+  line-height: 1.8;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ts-rule-strong) transparent;
+}
+
+.ts-root .ts-proof-text:focus-visible {
+  outline: 2px solid var(--hand);
+  outline-offset: 2px;
+}
+
+/* In the sidebar the settings hang less deep, so the text fields keep their width. */
+@container ts (max-width: 420px) {
+  .ts-subfields > :not(legend, .ts-entry),
+  .ts-prep > .ts-trial {
+    margin-left: 12px;
+  }
+
+  .ts-slip {
+    padding-right: 10px;
+    padding-left: 16px;
+  }
+
+  .ts-slip::before {
+    left: 5px;
+  }
+}
+
+@container ts (max-width: 340px) {
+  .ts-subfields > :not(legend, .ts-entry),
+  .ts-prep > .ts-trial {
+    margin-left: 0;
+  }
+
+  .ts-subdesk {
+    padding-left: 8px;
+  }
+
+  .ts-slip-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ---------- v0.9: the card bridge, the background executor, the external API and helper scripts
+   All off by default; nothing here draws until the reader turns something on or opens it. */
+
+/* 本故事: the bridge's terms, what a panel may and may not do, as two plain lines. */
+.ts-bridge > .ts-sub:first-of-type {
+  margin-top: 6px;
+}
+
+.ts-bridge-terms {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 3px 10px;
+  margin: 0 0 2px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.ts-bridge-terms dt {
+  color: var(--ts-ink-muted);
+}
+
+.ts-bridge-terms dd {
+  margin: 0;
+  color: var(--ts-ink);
+  overflow-wrap: anywhere;
+}
+
+/* 规划与分析: who does the background work. Two seals and the rule between them: this story on
+   the left, the one doing its work on the right, inked and joined when that work has somewhere to go. */
+.ts-exec-line {
+  position: relative;
+  margin: 2px 0 0;
+  padding-left: 36px;
+  color: var(--ts-ink);
+  font-size: 12.5px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.ts-exec-line::before {
+  content: "";
+  position: absolute;
+  top: 6.5px;
+  left: 0;
+  width: 23px;
+  height: 7px;
+  background:
+    linear-gradient(var(--ts-ink-muted), var(--ts-ink-muted)) left center / 7px 7px no-repeat,
+    repeating-linear-gradient(to right, var(--ts-ink-muted) 0 2px, transparent 2px 4px) 8px center / 14px 1px no-repeat;
+}
+
+.ts-exec-line::after {
+  content: "";
+  position: absolute;
+  top: 6.5px;
+  left: 22px;
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--ts-ink-muted);
+  border-radius: 1px;
+}
+
+.ts-exec-line.is-ready::before {
+  background:
+    linear-gradient(var(--ts-ink), var(--ts-ink)) left center / 7px 7px no-repeat,
+    linear-gradient(var(--ts-ink-muted), var(--ts-ink-muted)) 7px center / 15px 1px no-repeat;
+}
+
+.ts-exec-line.is-ready::after {
+  background: var(--hand);
+  border-color: var(--hand);
+}
+
+/* The shared API settings fold away under a perforated seam, the same seam that marks where a
+   sandboxed plate begins: below it, the study talks to the outside. */
+.ts-ext {
+  min-width: 0;
+  margin-top: 6px;
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+}
+
+.ts-ext > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 12px;
+  list-style: none;
+  cursor: pointer;
+}
+
+.ts-ext > summary::-webkit-details-marker {
+  display: none;
+}
+
+.ts-ext > summary::after {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-left: 2px;
+  border: solid var(--ts-ink-muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+  transition: transform 160ms ease;
+}
+
+.ts-ext[open] > summary {
+  border-bottom: 1px dashed var(--ts-rule-strong);
+}
+
+.ts-ext[open] > summary::after {
+  transform: translateY(1px) rotate(-135deg);
+}
+
+.ts-root .ts-ext > summary:focus-visible {
+  outline-offset: -2px;
+}
+
+.ts-ext-title {
+  flex: 1;
+  min-width: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.ts-ext-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px 12px;
+  border: 0;
+}
+
+.ts-ext-body:disabled {
+  opacity: 0.6;
+}
+
+.ts-ext-body > .ts-entries {
+  margin-block: -4px;
+}
+
+.ts-ext .ts-inline {
+  flex-wrap: wrap;
+}
+
+.ts-ext .ts-inline > .ts-field {
+  flex: 1 1 10em;
+}
+
+.ts-ext .ts-inline > .ts-ghost {
+  flex: none;
+}
+
+.ts-ext .ts-slip-field > .ts-choice,
+.ts-ext .ts-slip-field > .ts-notice {
+  margin-top: 4px;
+}
+
+/* The key: never shown, only whether one is kept and its mask. */
+.ts-key-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 8px;
+  margin-top: 2px;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+}
+
+.ts-key-state {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ts-key-mask {
+  color: var(--ts-ink-bright);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.03em;
+}
+
+.ts-key-line > .ts-mini {
+  margin-right: -6px;
+}
+
+.ts-slip-field > .ts-key-line + .ts-hint:empty {
+  display: none;
+}
+
+.ts-ext .ts-confirm {
+  margin-top: 6px;
+}
+
+/* 全局助手脚本: the same switch-and-tools lines as library entries, the code in a taller box. */
+.ts-helpers {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+textarea.ts-helper-code {
+  min-height: 11em;
+  max-height: 50vh;
+  tab-size: 2;
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
+}
+
+@container ts (max-width: 340px) {
+  .ts-exec-line {
+    padding-left: 34px;
+  }
+
+  .ts-ext > summary,
+  .ts-ext-body {
+    padding-inline: 10px;
+  }
+}
+
+/* ---------- wide page and narrow sidebar */
+
+@container ts (min-width: 720px) {
+  .ts-head { padding: 18px 32px 14px; }
+  .ts-scroll { padding: 36px 32px 48px; }
+  .ts-dock { padding: 14px 32px 18px; }
+  .ts-title h1 { font-size: 21px; }
+  .ts-prose { font-size: 16.5px; line-height: 1.95; }
+  .ts-floor { padding-left: 24px; }
+  .ts-floor.is-salvage { padding: 14px 16px 14px 24px; }
+  .ts-floor.is-salvage::before { left: 9px; top: 14px; bottom: 14px; }
+  .ts-manuscript { gap: 38px; }
+  .ts-desk-head { padding: 18px 14px 6px 24px; }
+  .ts-tabs { padding-inline: 16px; }
+  .ts-desk-body { padding: 20px 24px 32px; }
+  .ts-desk-status { padding-inline: 24px; }
+}
+
+/* In the sidebar the drawer is the whole panel; an edge and shadow would only add noise. */
+@container ts (max-width: 480px) {
+  .ts-desk {
+    border-left: 0;
+    box-shadow: none;
+  }
+}
+
+/* Below about 520px three selects on one line would cut the role name short: the model takes
+   the first row, the role the second, and thinking and the director link stack in a right column. */
+@container ts (max-width: 520px) {
+  .ts-writer-bar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "model think"
+      "role link";
+  }
+
+  .ts-writer-bar.is-plain {
+    grid-template-columns: minmax(0, 1fr) auto; /* outranks the wide .is-plain columns */
+    grid-template-areas:
+      "model model"
+      "role link";
+  }
+}
+
+/* A sidebar-width drawer: tighter tabs, narrower cells, and the job bar's commands
+   drop under its text instead of squeezing it. */
+@container ts (max-width: 420px) {
+  .ts-tab { padding-inline: 7px; }
+  .ts-db-cell { min-width: 7em; max-width: 15em; }
+  .ts-db-cell.is-editing { min-width: 12em; }
+  .ts-db-table tbody .ts-db-key { min-width: 5.5em; padding-left: 8px; }
+  .ts-bg-actions { flex-basis: 100%; }
+  .ts-log-item { grid-template-columns: minmax(0, 1fr); }
+  .ts-ruby-text { margin-left: 0; }
+}
+
+/* Below about 440px a third of the writer row cannot hold "原生子代理 · 用完即毁" on one line:
+   the two halves stack and the dot goes, rather than the text being cut short. */
+@container ts (max-width: 440px) {
+  .ts-hand-state.is-split > span {
+    display: block;
+  }
+
+  .ts-hand-state.is-split > .ts-hand-sep {
+    display: none;
+  }
+}
+
+@container ts (max-width: 340px) {
+  .ts-head,
+  .ts-scroll,
+  .ts-dock { padding-inline: 12px; }
+  .ts-hand { padding-left: 13px; }
+  .ts-hand::before { left: 6px; }
+  .ts-hand-state { display: none; }
+  .ts-desk-head { padding-left: 14px; }
+  .ts-tabs { padding-inline: 6px; }
+  .ts-tab { padding-inline: 6px; }
+  .ts-desk-body { padding-inline: 14px; }
+  .ts-desk-status { padding-inline: 14px; }
+  .ts-detail { padding-left: 10px; }
+  .ts-branch-body { padding-left: 9px; }
+  .ts-floor-tools { margin-right: -4px; }
+  .ts-floor.is-salvage { padding-right: 10px; padding-left: 16px; }
+  .ts-floor.is-salvage::before { left: 6px; }
+  .ts-asking { padding-inline: 10px; }
+  .ts-director-setup { padding-inline: 10px; }
+  .ts-sandbox-head { padding-left: 8px; }
+  .ts-sandbox-frame { width: calc(100% - 16px); margin: 8px; }
+  .ts-sandbox-src { padding-inline: 8px; }
+  .ts-bg-bar.is-asking { padding-right: 8px; }
+  .ts-qrf-note { display: none; }
+  .ts-knobs { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .ts-confirm-box { padding-inline: 10px 12px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* Stalled and approval stripes keep their own patterns; only the soaking stripe stands still. */
+  .ts-floor.is-pending:not(.is-stalled, .is-asking)::before {
+    animation: none;
+    background: repeating-linear-gradient(to bottom, var(--hand) 0 6px, transparent 6px 10px);
+  }
+
+  .ts-desk,
+  .ts-scrim {
+    animation: none;
+  }
+
+  .ts-shelf-name::before,
+  .ts-tools,
+  .ts-qrf-card > summary::after,
+  .ts-ext > summary::after {
+    transition: none;
+  }
+
+  /* A filled input box keeps its pigment edge for the moment and skips the soak. */
+  .ts-draft.is-filled {
+    animation: none;
+  }
+
+  /* The background stripe stands still, half inked, still reading as "in progress". */
+  .ts-bg-bar:not(.is-asking, .is-error, .is-stopping)::before {
+    animation: none;
+    background: repeating-linear-gradient(to bottom, var(--hand) 0 6px, transparent 6px 10px);
+  }
+
+  .ts-tabs {
+    scroll-behavior: auto;
+  }
+}
+
+/* ---------- avatars and floor illustrations */
+
+/* A face is a small round seal pressed beside a name; with no picture it shows the name's first glyph. */
+.ts-face {
+  display: inline-block;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  object-fit: cover;
+  vertical-align: middle;
+  border: 1px solid var(--ts-rule-strong);
+  background: var(--ts-sheet);
+}
+.ts-face.is-mini { width: 20px; height: 20px; margin-right: 6px; }
+.ts-face.is-large { width: 64px; height: 64px; }
+.ts-face.is-empty {
+  display: inline-grid;
+  place-items: center;
+  color: var(--ts-ink-muted);
+  font-family: var(--ts-serif);
+  font-size: 26px;
+}
+.ts-action .ts-face { margin-right: 6px; }
+.ts-colophon .ts-face { align-self: center; }
+
+.ts-face-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin: 10px 0 4px;
+}
+
+/* An illustration sits in the page like a tipped-in plate: full measure, a hairline frame. */
+.ts-plate-image {
+  margin: 14px 0 6px;
+}
+.ts-plate-image img {
+  display: block;
+  max-width: 100%;
+  max-height: 70vh;
+  margin: 0 auto;
+  border: 1px solid var(--ts-rule);
+  border-radius: 4px;
+  background: var(--ts-sheet);
+}
+.ts-plate-image figcaption {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+}

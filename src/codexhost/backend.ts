@@ -1,0 +1,2321 @@
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync,
+  readSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { z } from 'zod';
+import { proxyChatApi } from '../agy/external-api-proxy.js';
+import { withHelperScriptIds } from '../core/helper-scripts.js';
+import type { ImportedSwipe, RegexScript, TavernHelperScript } from '../core/types.js';
+import { ExternalRuns, maskApiKey, normalizeExternalApi, readApiKey, testExternalModels, writeApiKey,
+  type ExternalTask, type ModelOverrides, type ProxyFn } from './external-api.js';
+import { normalizeAnalyzerConfigData } from '../core/analyzer-config.js';
+import { resolvePlotPlannerConfig, resolveTableDatabaseConfig } from '../core/table-db-types.js';
+import { BUILTIN_SENSITIVE_WORDS, filterSensitiveWordsToBopomofo } from '../core/bopomofo-filter.js';
+import { BUILTIN_PADDING_CORPUS } from '../core/prompt-padding.js';
+import { archiveJson, parseArchive, stChatJsonl } from './archive.js';
+import { clearInbox, IMAGE_LIMIT, ImageStore, imageTask, placeReference, takeInbox, type ImageBrief } from './images.js';
+import * as editors from './editors.js';
+import * as addons from './memory-addons.js';
+import type { BackgroundJob, BackgroundJobKind } from './store.js';
+import { parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
+import { parseLorebookJson } from '../core/lorebook-engine.js';
+import { extractMemorySummary, stripMemorySummaryTags } from '../core/memory-engine.js';
+import { parseSillyTavernChatJsonl } from '../core/st-chat-importer.js';
+import { applyMvuUpdates, findMvuBlocks } from '../core/mvu-engine.js';
+import { parsePresetJson } from '../core/preset-parser.js';
+import { parseRegexImportJson } from '../core/regex-parser.js';
+import { resolveRegexScripts } from '../core/regex-engine.js';
+import { composePrompt, ensureHostEjsLoaded, hasEjsInStory, macroContext, renderDisplayText, renderOpening, resolveInitState,
+  isHostEjsLoaded, tableTakesOver, VIEW_LIMIT, viewError } from './composer.js';
+import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrary, readStories,
+  MODEL_OPTION, resources, storeCard, storyDefaults, THREAD_ID, writeJson, writerMetadata,
+  IMAGE_DEFAULTS, IMAGE_HARNESSES, normalizeImageSettings, type ImageTarget,
+  type Card, type Candidate, type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig } from './store.js';
+import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
+  readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
+
+export const SETUP = '酒馆专用会话，请仅回复「就绪」，不要调用工具。';
+type Reply = {
+  threads?: { threadId: string; harnessId: string; title: string; status?: string; turnId?: string }[];
+  threadId?: string; harnessId?: string; turnId?: string; status?: string;
+  turn?: { turnId: string; status: string }; result?: { availability: string; text?: string };
+  totalTurns?: number; turns?: {messages: {role:string; text:string}[]}[];
+  cancelled?: boolean; pendingQuestions?: unknown[]; harnesses?: string[];
+  inspection?: {status?: string; catalog?: unknown; models?: unknown}; catalog?: unknown;
+};
+export type Runner = (args: string[], input?: string, timeoutMs?: number) => Promise<Reply>;
+const macCli = '/Applications/codexhost.app/Contents/MacOS/codexhost';
+const RPC_BUDGET_MS = 8_000;
+
+// Host 0.47.1 kills the backend after 10 s. Share one deadline across all CLI calls in an RPC.
+function rpcRunner(run: Runner) {
+  const deadline = performance.now() + RPC_BUDGET_MS;
+  return async (args: string[], input?: string): Promise<Reply> => {
+    const remaining = Math.floor(deadline - performance.now());
+    const timeout = new Error('CodexHost 操作超时，请检查会话。');
+    if (remaining <= 0) throw timeout;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(timeout), remaining);
+    });
+    try {
+      const reply = await Promise.race([run(args, input, remaining), expired]);
+      if (performance.now() >= deadline) throw timeout;
+      return reply;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+export function cli(executable = process.env.CODEXHOST_CLI_PATH || (existsSync(macCli) ? macCli : 'codexhost')): Runner {
+  return (args, input, timeoutMs = RPC_BUDGET_MS) => new Promise((resolve, reject) => {
+    if (timeoutMs <= 0) return reject(new Error('CodexHost 操作超时，请检查会话。'));
+    const child = execFile(executable, [...args, '--format', 'json'],
+      { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, encoding:'utf8' }, (err, stdout, stderr) => {
+        if (err) {
+          let code = 'CLI';
+          try {
+            const name = JSON.parse(stderr).error.code;
+            if (typeof name === 'string' && /^[A-Z_]{2,48}$/.test(name)) code = name;
+          } catch { /* Never expose command arguments or stderr to the page. */ }
+          switch (code) {
+            case 'THREAD_BUSY': return reject(new Error('写作会话正忙，请稍候或在原会话确认上一轮已结束。'));
+            case 'THREAD_NOT_FOUND':
+            case 'NOT_FOUND': return reject(new Error('找不到该写作会话，请核对链接或重新绑定。'));
+            case 'RUNTIME_UNREACHABLE': return reject(new Error('无法连接本机 CodexHost 服务，请确认 CodexHost 正在运行。'));
+          }
+          return reject(new Error('CodexHost 连接失败（' + code + '），请检查本机服务和会话。'));
+        }
+        try { resolve(JSON.parse(stdout)); }
+        catch { reject(new Error('CodexHost 返回了无效数据。')); }
+      });
+    child.stdin?.on('error', () => reject(new Error('CodexHost 未能接收输入。')));
+    child.stdin?.end(input);
+  });
+}
+
+type Revision = Pick<Story, 'id' | 'revision'>;
+type Dispatch = Revision & WriterConfig & Partial<Pick<Story,
+  'dispatchMode' | 'directorMode' | 'subagentTier' | 'writerRole'>> & { harness: string; thread?: string; input?: string };
+type DirectorSetup = WriterConfig & { mode: 'create' | 'bind' | 'clear' | 'installRoles'; thread?: string; harness?: string };
+type Selection = Dispatch & { input: string };
+type AddonConfig = { [K in 'sensitiveFilterConfig' | 'promptPaddingConfig' | 'tableDbConfig' |
+  'plotPlannerConfig' | 'analyzerSettings']?: Partial<Story[K]> };
+type Configuration = Revision & AddonConfig & Partial<Pick<Story,
+  'dispatchMode' | 'directorMode' | 'subagentTier' | 'writerRole' | 'writerModels' |
+  'memoryLongTermMode' | 'memoryEnabled' | 'recentFullFloors' | 'playthroughName' | 'preferredHarness' |
+  'presetId' | 'lorebookIds' | 'embeddedLorebookEnabled' | 'personaId' | 'player' |
+  'authorsNote' | 'authorsNoteEnabled' | 'authorsNoteDepth' | 'authorsNoteRole' | 'authorsNoteInterval' |
+  'greetingIndex' | 'ejsEnabled' | 'richDisplayEnabled' |
+  'backgroundExecutor' | 'richBridgeEnabled'>>;
+type Create = { json?: string; png?: string; player?: string; personaId?: string };
+type Import = { json: string; name?: string };
+type Ref = { id: string };
+
+const IPC_LIMIT = 2 * 1024 * 1024;
+const REPLY_LIMIT = 256 * 1024;
+const NO_SUBAGENT_OUTPUT = '原生子代理未产出正文文件，未写入。请打开导演会话查看或放弃本轮。';
+const DRAFT_BLOCKED = '当前有待处理草稿，请先提交或放弃。';
+const TRANSFER_LIMIT = 1.5 * 1024 * 1024;
+const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+
+function checkedResponse<T>(value: T): T {
+  const json = JSON.stringify(value);
+  if (Buffer.byteLength(json) >= IPC_LIMIT) throw Error('响应过大，超过 2 MiB 通信限制，请精简内容。');
+  // Strip any stray undefined own properties so CodexHost's strict JSON IPC check never rejects.
+  return JSON.parse(json) as T;
+}
+
+function inRange(value: number, min: number, max: number, label: string) {
+  if (!Number.isInteger(value) || value < min || value > max) throw Error(label + '无效。');
+  return value;
+}
+
+function playthroughName(value: string) {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (!name || [...name].length > 64) throw Error('周目名不能为空或超过 64 字。');
+  return name;
+}
+
+function editedText(value: string, kib: number, label: string) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (!text || Buffer.byteLength(text) > kib * 1024) throw Error(`${label}不能为空或超过 ${kib} KiB。`);
+  return text;
+}
+
+function checkedState(state: Story['initState']) {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) throw Error('状态必须是普通对象。');
+  function validate(value: unknown) {
+    if (typeof value === 'function') throw Error('状态必须是 JSON 数据。');
+    if (!value || typeof value !== 'object') return;
+    const proto = Object.getPrototypeOf(value);
+    if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) throw Error('状态必须是普通对象。');
+    for (const [key, child] of Object.entries(value)) {
+      if (['__proto__', 'constructor', 'prototype'].includes(key)) throw Error('状态含有不安全的键。');
+      validate(child);
+    }
+  }
+  validate(state);
+  const json = JSON.stringify(state);
+  if (Buffer.byteLength(json) > 128 * 1024) throw Error('状态超过 128 KiB。');
+  return JSON.parse(json) as Story['initState'];
+}
+
+function flag(value: boolean) {
+  if (typeof value !== 'boolean') throw Error('开关值无效。');
+  return value;
+}
+
+function mergedSettings<T extends object>(current: T, patch: Partial<T>, resolve?: (value: T) => T): T {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw Error('记忆设置无效。');
+  const next = { ...current, ...patch };
+  const normalized = resolve ? resolve(next) : next;
+  for (const key of Object.keys(patch) as Array<keyof T>) {
+    const value = patch[key];
+    if (!Object.hasOwn(current, key) || typeof value !== typeof current[key] ||
+        (typeof value === 'number' && value !== normalized[key]) ||
+        (typeof value === 'string' && Buffer.byteLength(value) >
+          (key === 'customTemplateJson' ? 768 * 1024 : key === 'customPrompt' ? 32 * 1024 : 512)))
+      throw Error('记忆设置无效。');
+  }
+  return normalized;
+}
+
+function playerName(value: string) {
+  const name = value.trim();
+  if (!name || [...name].length > 64) throw Error('称呼不能为空或超过 64 字。');
+  return name;
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' ? value as Record<string, unknown> : {};
+}
+
+function modelsFor(reply: Reply) {
+  const catalog = reply.inspection?.catalog ?? reply.catalog;
+  const rows = record(catalog).models ?? reply.inspection?.models ?? catalog;
+  if (!Array.isArray(rows)) return [];
+  const string = (v: unknown) => typeof v === 'string' ? v.trim() : '';
+  return rows.flatMap(row => {
+    const m = record(row);
+    const id = string(record(m.ref).id) || string(m.id) || string(m.modelId) || string(m.ref) || string(row);
+    if (!id) return [];
+    const label = string(m.label) || string(m.resolvedModelLabel) || string(m.name) || id;
+    const options = m.supportedThinkingOptionIds ?? m.thinkingOptions ?? m.supportedThinkingOptions;
+    const thinkingOptions = Array.isArray(options)
+      ? options.map(o => string(o) || string(record(o).id)).filter(Boolean) : [];
+    return [{ id, label, thinkingOptions }];
+  });
+}
+
+function target(h: string): Harness {
+  const match = harnesses.find(item=>item===h);
+  if (!match) throw Error('不支持此后端。');
+  return match;
+}
+function localThreadId(raw?: string): string {
+  const ref = typeof raw === 'string' ? raw.trim() : '';
+  const id = ref.startsWith('thread://')
+    ? /^thread:\/\/([^/?#]+)(?:\?hostId=local)?$/.exec(ref)?.[1]
+    : ref.replace(/^codex:\/\/threads\//, '');
+  if (!id || !THREAD_ID.test(id)) throw Error('请输入本机线程 ID 或链接。');
+  return id;
+}
+function option(value: string | undefined, label: string) {
+  if (value !== undefined && (typeof value !== 'string' || !MODEL_OPTION.test(value))) throw Error(label + '无效。');
+  return value;
+}
+function writerConfig(config: WriterConfig): WriterConfig {
+  if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error('模型配置无效。');
+  const model = option(config.model, '模型'), thinking = option(config.thinking, '思考档位');
+  return { ...(model && { model }), ...(thinking && { thinking }) };
+}
+function writerSlug(value: string) {
+  if (typeof value !== 'string' || !ROLE_SLUG.test(value)) throw Error('写手角色无效。');
+  return value;
+}
+function dispatchMode(value: Story['dispatchMode']) {
+  if (value !== 'director' && value !== 'direct') throw Error('派发模式无效。');
+  return value;
+}
+function directorMode(value: Story['directorMode']) {
+  if (value !== 'thread' && value !== 'subagent') throw Error('导演执行模式无效。');
+  return value;
+}
+function subagentTier(value: Story['subagentTier']) {
+  if (!SUBAGENT_TIERS.includes(value)) throw Error('子代理档位无效。');
+  return value;
+}
+function privateDir(path: string) {
+  mkdirSync(path, { recursive: true, mode: 0o700 });
+  if (!lstatSync(path).isDirectory()) throw Error('工作目录无效。');
+  chmodSync(path, 0o700);
+}
+type Directed = Pending | BackgroundJob;
+type BackgroundMeta = Pick<BackgroundJob, 'targetOrdinal' | 'sheetUids' | 'inputHash' | 'taskId' | 'presetId' |
+  'imageTarget' | 'imageBase'>;
+// An image job skips the analyzer's role and model and is delegated to the chosen image harness.
+type Delegate = { harness: Harness; model?: string; thinking?: string };
+function listedWriter(req: Directed, list: Reply) {
+  return list.threads?.find(t => t.title === req.writerTaskName && t.harnessId === req.harness &&
+    typeof t.threadId === 'string' && THREAD_ID.test(t.threadId) && t.threadId !== req.directorThread);
+}
+
+function dispatchedWriter(req: Directed, list: Reply, director: Reply) {
+  const child = listedWriter(req, list);
+  if (child) return { writerThread: child.threadId, writerTurnId: child.turnId };
+  const receipt = /^\[TAVERN_DISPATCHED\][ \t]+turnKey=(\S+)[ \t]+writerThread=(\S+)(?:[ \t]+writerTurn=(\S+))?[ \t]*$/m
+    .exec(director.result?.text ?? '');
+  if (!receipt || receipt[1] !== req.key || !THREAD_ID.test(receipt[2]) || receipt[2] === req.directorThread ||
+      (receipt[3] && !THREAD_ID.test(receipt[3]))) return;
+  return { writerThread: receipt[2], writerTurnId: receipt[3] };
+}
+
+function directorId(req: Directed) {
+  const thread = req.directorThread;
+  if (!thread || ('thread' in req && thread !== req.thread) || !THREAD_ID.test(thread)) throw Error('导演线程无效。');
+  return thread;
+}
+
+function listChildren(req: Directed, run: Runner) {
+  return run(['thread', 'list', '--parent', directorId(req), '--limit', '10']);
+}
+function check(reply:Reply, harness:Harness, thread:string) {
+  if (reply.harnessId !== harness || reply.threadId !== thread) throw Error('线程或后端不匹配。');
+}
+function narrative(raw: string) {
+  const { summary, strippedText, matchedTag } = extractMemorySummary(raw);
+  const text = (matchedTag !== 'memory_summary' && /<memory_summary\b/i.test(raw)
+    ? stripMemorySummaryTags(raw) : strippedText).trim();
+  if (!text) throw new FloorError('正文为空，未写入。');
+  return { text, memorySummary: summary || undefined };
+}
+
+function stripUpdates(text: string) {
+  return text.replace(/<update(?:variable)?\b[\s\S]*?(?:<\/update(?:variable)?>|$)/gi, '')
+    .replace(/<\/update(?:variable)?>/gi, '').trim();
+}
+
+class FloorError extends Error {
+  constructor(message = '状态更新格式或路径有误，未写入。请修正更新或仅保留正文。', readonly protectedPath = false) {
+    super(message);
+  }
+}
+
+type Turn = Omit<Draft, 'dispatchKind' | 'mode' | 'rawText' | 'proseText' | 'reason'> & { startedAt?: number };
+
+const UPDATE_TAG = /<\/?update(?:variable)?\b/gi;
+const LODASH_CALL = /_\.(?:set|add|unset|assign|insert|remove)\s*\(/g;
+const UNSAFE_PATH = /__proto__|constructor|prototype/;
+const READONLY_PATH = /(?:^|[/.[\]'"])_/;
+
+// A block that runs no command may hold only tagged commentary, such as MVU's <Analysis> on a turn
+// where nothing changed, or an empty patch. Loose text there is a malformed update.
+function commentaryOnly(body: string) {
+  return /^(?:\[\s*\])?$/.test(body.replace(/<([a-z][\w-]*)\b[^>]*>[\s\S]*?<\/\1>/gi, '').trim());
+}
+
+// The output contract asks for one <update> holding a JSON Patch array, checked op by op. Cards written
+// for MVU use <UpdateVariable> and lodash calls (_.set and friends) instead; the shared engine runs
+// those. Either way every command must apply, so a malformed or unsafe one never vanishes silently:
+// the reply becomes a draft.
+function parseFloor(baseState: Story['initState'], turn: Turn, text: string,
+  names: { userName: string; charName: string }): Floor {
+  const blocks = findMvuBlocks(text);
+  if ((text.match(UPDATE_TAG)?.length ?? 0) !== blocks.length * 2) throw new FloorError();
+  const bodies = blocks.map(b => text.slice(b.bodyStart, b.bodyEnd));
+  let patch: unknown;
+  if (blocks.length === 1 && /^<update\b/i.test(text.slice(blocks[0].start)) && bodies[0].trim().startsWith('[')) {
+    try { patch = JSON.parse(bodies[0]); } catch { throw new FloorError(); }
+    if (!Array.isArray(patch) || patch.some(op=>!op || !['add','replace','remove'].includes(op.op) ||
+      typeof op.path!=='string' || !op.path.startsWith('/') || UNSAFE_PATH.test(op.path) ||
+      (op.op !== 'remove' && !Object.hasOwn(op,'value')))) throw new FloorError();
+  }
+  if (!patch) blocks.forEach((b, i) => {
+    let found = 0;
+    applyMvuUpdates({}, text.slice(b.start, b.end), { onCommand: () => found++ });
+    if (!found && !commentaryOnly(bodies[i])) throw new FloorError();
+  });
+  let commands = 0, calls = 0, unsafe = false;
+  const update = applyMvuUpdates(baseState, text, { ...names, onCommand: ({ type, args, full_match }) => {
+    commands++;
+    if (full_match.startsWith('_.')) calls++;
+    // The path, and for a keyed insert the key, may name an object's prototype.
+    if ([args[0], type === 'insert' && args.length >= 3 ? args[1] : ''].some(arg => UNSAFE_PATH.test(String(arg))))
+      unsafe = true;
+  } });
+  if (update.rejectedPaths.some(path => READONLY_PATH.test(path)))
+    throw new FloorError('状态更新包含只读路径，未写入。请移除该操作或仅保留正文。', true);
+  const expected = Array.isArray(patch) ? patch.length : commands;
+  const written = bodies.reduce((n, body) => n + (body.match(LODASH_CALL)?.length ?? 0), 0);
+  if (update.appliedCount !== expected || update.rejectedPaths.length || unsafe || (!patch && calls !== written))
+    throw new FloorError();
+  if (jsonBytes(update.statData) + Buffer.byteLength(text) > REPLY_LIMIT)
+    throw new FloorError('结果过大，未写入。请精简正文或状态更新。');
+  return { ...turn, ...narrative(update.cleanedText), state: update.statData };
+}
+
+function completedFloors(s: Story, mode: Draft['mode'], turn: Turn, text: string, ignoreUpdate = false) {
+  const floors = s.floors.slice();
+  const previous = mode === 'regenerate' ? floors.pop() : undefined;
+  const baseState = floors.at(-1)?.state ?? s.initState;
+  const floor = ignoreUpdate
+    ? { ...turn, ...narrative(stripUpdates(text)), state: baseState }
+    : parseFloor(baseState, turn, text, { userName: turn.player ?? s.player, charName: s.card.name });
+  if (previous) {
+    const candidates = [...candidatesOf(previous), ...candidatesOf(floor)];
+    floors.push(activateCandidate(floor, candidates, candidates.length - 1));
+  } else {
+    floors.push(floor);
+  }
+  return floors;
+}
+
+type Preset = Library['presets'][number];
+type Lorebook = Library['lorebooks'][number];
+
+function presetSummary({ id, name, prompts }: Preset) {
+  return { id, name, promptCount: prompts.length, enabledCount: prompts.filter(p => p.enabled && !p.unused).length };
+}
+
+function presetDetail({ id, name, prompts }: Preset) {
+  return { id, name, prompts: prompts.map(p => ({
+    identifier: p.identifier, name: p.name, role: p.role, enabled: p.enabled && !p.unused,
+    marker: p.marker, injectionPosition: p.injectionPosition, injectionDepth: p.injectionDepth,
+    isSectionHeader: p.isSectionHeader, content: p.content, injectionOrder: p.injectionOrder,
+  })) };
+}
+
+function lorebookSummary({ id, name, entries }: Lorebook) {
+  return { id, name, entryCount: entries.length };
+}
+
+function lorebookDetail({ id, name, entries }: Lorebook) {
+  return { id, name, entries: entries.map(editors.entryDetail) };
+}
+
+function embeddedBook(s: Story): Lorebook {
+  return s.card.embeddedLorebook ?? parseLorebookJson({}, s.card.name + ' - 内置世界书', 'embedded');
+}
+
+function regexDetail(r: Library['regexScripts'][number]) {
+  const { id, scriptName, findRegex, replaceString, disabled, placement, minDepth = null, maxDepth = null,
+    markdownOnly = false, promptOnly = false, substituteRegex = 0, trimStrings = [] } = r;
+  return { id, scriptName, findRegex, replaceString, disabled, placement, minDepth, maxDepth,
+    markdownOnly, promptOnly, substituteRegex, trimStrings };
+}
+
+const helperInput = z.object({
+  id: z.string().min(1).optional(),
+  name: z.string().trim().min(1).refine(name => [...name].length <= 120),
+  content: z.string().refine(text => Buffer.byteLength(text) <= 128 * 1024),
+  info: z.string().refine(text => Buffer.byteLength(text) <= 2048).optional(),
+  enabled: z.boolean().optional(),
+}).strict();
+
+function helperSummary({ id, name, enabled, info, content }: TavernHelperScript) {
+  return { id: id!, name, enabled, info: info ?? '', bytes: Buffer.byteLength(content) };
+}
+
+function helperView(s: Story, data: Library, preset: Preset | null) {
+  const global = data.helperScripts, presetScripts = preset?.tavernHelperScripts ?? [], card = s.card.tavernHelperScripts ?? [];
+  const active = [];
+  const send = s.richDisplayEnabled && s.richBridgeEnabled;
+  for (const [source, scripts] of [['global', global], ['preset', presetScripts], ['card', card]] as const) {
+    for (const { id, name, enabled, content } of scripts) {
+      if (enabled === true) active.push({ id, name, source, content });
+    }
+  }
+  const summary = {
+    helperScriptSummary: { globalCount: global.length, presetCount: presetScripts.length, cardCount: card.length, enabledCount: active.length },
+    cardHelperScripts: card.map(helperSummary),
+  };
+  if (!send) return summary;
+  // Count escaped JSON after resolving ID collisions. Never send a partially cut script.
+  const activeHelperScripts = [];
+  let budget = 256 * 1024 - 2;
+  for (const item of withHelperScriptIds(active)) {
+    const bytes = jsonBytes(item) + (activeHelperScripts.length ? 1 : 0);
+    if (bytes > budget) continue;
+    activeHelperScripts.push(item);
+    budget -= bytes;
+  }
+  return { ...summary, activeHelperScripts };
+}
+
+export class Studio {
+  private readonly file: string;
+  private stories: Story[];
+  private readonly libraryFile: string;
+  private data: Library;
+  private readonly warnings: string[] = [];
+  private readonly activeStops = new Set<string>();
+  readonly downloads = new editors.Downloads();
+  readonly images: ImageStore;
+  private readonly inboxDir: string;
+  private readonly workspaceDir: string;
+  private readonly handoffDir: string;
+  private readonly externalRuns = new ExternalRuns();
+  constructor(private readonly dir: string, private run: Runner = cli(), private codexhostDir?: string,
+    private proxy: ProxyFn = proxyChatApi) {
+    mkdirSync(dir,{recursive:true});
+    this.workspaceDir = resolve(dir, 'workspace');
+    this.handoffDir = resolve(dir, 'handoff');
+    this.images = new ImageStore(join(dir, 'images'));
+    // Inside the workspace a delegated image agent works in, so its sandbox lets it write there.
+    this.inboxDir = join(this.workspaceDir, 'images-inbox');
+    this.file=join(dir,'stories-v1.json');
+    this.libraryFile = join(dir, 'library-v1.json');
+    this.stories = readStories(this.file, this.warnings);
+    this.data = readLibrary(this.libraryFile, this.warnings);
+    // A recovered library may no longer contain resources referenced by intact stories.
+    const presets = new Set(this.data.presets.map(p => p.id));
+    const books = new Set(this.data.lorebooks.map(b => b.id));
+    const personas = new Set(this.data.personas.map(p => p.id));
+    for (const s of this.stories) {
+      if (s.presetId !== null && !presets.has(s.presetId)) s.presetId = null;
+      if (s.personaId !== null && !personas.has(s.personaId)) s.personaId = null;
+      s.lorebookIds = s.lorebookIds.filter(id => books.has(id));
+    }
+    this.collectImages();
+  }
+  // Images no story or persona refers to any more: a removed avatar, a rolled-back floor, a deleted story.
+  private collectImages() {
+    const used = new Set<string>();
+    for (const persona of this.data.personas) if (persona.avatar) used.add(persona.avatar);
+    for (const s of this.stories) {
+      if (s.card.avatarImage) used.add(s.card.avatarImage);
+      for (const f of s.floors) for (const c of candidatesOf(f)) if (c.image) used.add(c.image);
+    }
+    this.images.collect(used);
+  }
+  // Every playthrough of a card shows the same avatar. Only `base` changes revision: it is the
+  // story the request named; its siblings keep theirs, so their open turns are not disturbed.
+  private saveCardAvatar(base: Story, avatar: string | undefined) {
+    const withAvatar = (card: Card): Card => {
+      const { avatarImage: _, ...rest } = card;
+      return avatar ? { ...rest, avatarImage: avatar } : rest;
+    };
+    const story = { ...base, card: withAvatar(base.card) };
+    const next = [story, ...this.stories.filter(x => x.id !== base.id)
+      .map(x => x.cardId === base.cardId ? { ...x, card: withAvatar(x.card) } : x)];
+    writeJson(this.file, next);
+    this.stories = next;
+    return story;
+  }
+  private savePersonaAvatar(personaId: string, avatar: string | undefined) {
+    byId(this.data.personas, personaId, '人设');
+    this.updateLibrary({ personas: this.data.personas.map(p => {
+      if (p.id !== personaId) return p;
+      const { avatar: _, ...rest } = p;
+      return avatar ? { ...rest, avatar } : rest;
+    }) });
+  }
+  private save(story: Story) {
+    const next = [story, ...this.stories.filter(s => s.id !== story.id)];
+    writeJson(this.file, next);
+    this.stories = next;
+    return story;
+  }
+  list(stories = this.stories) {
+    return stories.map(s => ({ id: s.id, cardId: s.cardId, name: s.card.name, playthroughName: s.playthroughName,
+      count: s.floors.length, presetId: s.presetId, preferredHarness: s.preferredHarness }));
+  }
+  presetList() { return { presets: this.data.presets.map(presetSummary) }; }
+  lorebookList() { return { lorebooks: this.data.lorebooks.map(lorebookSummary) }; }
+  personaList() {
+    const { personas, activePersonaId } = this.data;
+    return { personas, activePersonaId };
+  }
+  regexList() {
+    return { regexScripts: this.data.regexScripts.map(regexDetail) };
+  }
+  directorStatus() {
+    return { director: this.data.director ?? null, rolesInstalled: areManagedRolesInstalled(this.codexhostDir),
+      defaultConfig: DEFAULT_DIRECTOR, writerRoles: listWriterRoles(this.codexhostDir) };
+  }
+  async setupDirector(p: DirectorSetup) {
+    const run = rpcRunner(this.run);
+    if (p.mode === 'clear') {
+      this.updateLibrary({ director: undefined });
+      return this.directorStatus();
+    }
+    if (!['installRoles', 'create', 'bind'].includes(p.mode)) throw Error('导演设置模式无效。');
+    ensureManagedRoles(this.codexhostDir);
+    if (p.mode === 'installRoles') return this.directorStatus();
+    const config = writerConfig(p);
+    if (p.mode === 'create') {
+      privateDir(this.workspaceDir);
+      const harness = target(p.harness ?? DEFAULT_DIRECTOR.harness);
+      if (harness === 'antigravity') {
+        config.model ??= DEFAULT_DIRECTOR.model;
+        config.thinking ??= DEFAULT_DIRECTOR.thinking;
+      }
+      const { model, thinking } = config;
+      const reply = await run(['delegate', 'start', '--role', 'story-director', '--harness', harness,
+        ...(model ? ['--model', model] : []), ...(thinking ? ['--thinking', thinking] : []),
+        '--task-name', '酒馆导演', '--cwd', this.workspaceDir, '--watch', 'false', '--task', DIRECTOR_SETUP]);
+      const thread = localThreadId(reply.threadId);
+      check(reply, harness, thread);
+      this.updateLibrary({ director: { thread, harness, ...config, createdAt: Date.now() } });
+    } else {
+      const thread = localThreadId(p.thread);
+      const reply = await run(['thread', 'read', thread]);
+      const harness = target(p.harness ?? reply.harnessId ?? '');
+      check(reply, harness, thread);
+      this.updateLibrary({ director: { thread, harness, ...config, createdAt: Date.now() } });
+    }
+    return this.directorStatus();
+  }
+  getExternalApi() {
+    const key = readApiKey(this.dir);
+    return { settings: this.data.externalApi, hasApiKey: !!key, apiKeyMask: maskApiKey(key) };
+  }
+  saveExternalApi(p: { settings?: Partial<Library['externalApi']>; apiKey?: string; clearApiKey?: boolean }) {
+    const current = this.data.externalApi;
+    const settings = normalizeExternalApi(current, p.settings === undefined ? {} : p.settings);
+    if (p.apiKey !== undefined && typeof p.apiKey !== 'string') throw Error('密钥格式无效。');
+    const oldKey = readApiKey(this.dir);
+    const key = p.clearApiKey !== undefined && flag(p.clearApiKey) ? '' : p.apiKey?.trim() ?? oldKey;
+    if (key && (settings.url.includes(key) || settings.model.includes(key)))
+      throw Error('请仅在密钥栏中填写凭据。');
+    if (oldKey && key === oldKey && current.url && p.apiKey === undefined &&
+        (!settings.url || new URL(current.url).origin !== new URL(settings.url).origin)) throw Error('更换外部 API 站点时请重新填写或清除密钥。');
+    if (p.apiKey !== undefined || p.clearApiKey) writeApiKey(this.dir, key);
+    try { this.updateLibrary({ externalApi: settings }); }
+    catch (error) {
+      if (key !== oldKey) writeApiKey(this.dir, oldKey);
+      throw error;
+    }
+    return this.getExternalApi();
+  }
+  testExternalModels(p: ModelOverrides = {}) {
+    return testExternalModels(this.data.externalApi, readApiKey(this.dir), p, this.proxy);
+  }
+  helperList() { return { helperScripts: this.data.helperScripts }; }
+  saveHelper(raw: unknown) {
+    const parsed = helperInput.safeParse(raw);
+    if (!parsed.success) throw Error('助手脚本无效，名称须为 1–120 字，正文最多 128 KiB，说明最多 2 KiB。');
+    const p = parsed.data, scripts = this.data.helperScripts;
+    const old = p.id ? byId(scripts, p.id, '助手脚本') : null;
+    const script = { id: old?.id ?? randomUUID(), name: p.name, content: p.content,
+      enabled: p.enabled ?? old?.enabled ?? false, info: p.info ?? old?.info ?? '' };
+    const helperScripts = old ? scripts.map(item => item === old ? script : item) : [...scripts, script];
+    if (jsonBytes(helperScripts) > 512 * 1024) throw Error('全局助手脚本库超过 512 KiB。');
+    this.updateLibrary({ helperScripts });
+    return { script, helperScripts };
+  }
+  toggleHelper({ id, enabled }: Ref & { enabled: boolean }) {
+    const old = byId(this.data.helperScripts, id, '助手脚本');
+    const script = { ...old, enabled: flag(enabled) };
+    const helperScripts = this.data.helperScripts.map(item => item === old ? script : item);
+    this.updateLibrary({ helperScripts });
+    return { script, helperScripts };
+  }
+  deleteHelper({ id }: Ref) {
+    const old = byId(this.data.helperScripts, id, '助手脚本');
+    this.updateLibrary({ helperScripts: this.data.helperScripts.filter(item => item !== old) });
+    return this.helperList();
+  }
+  toggleCardHelper(p: Revision & { scriptId: string; enabled: boolean }) {
+    const s = this.idle(p), scripts = s.card.tavernHelperScripts ?? [];
+    const enabled = flag(p.enabled);
+    if (!scripts.some(script => script.id === p.scriptId)) throw Error('卡片助手脚本不存在。');
+    const tavernHelperScripts = scripts.map(script => script.id === p.scriptId ? { ...script, enabled } : script);
+    return this.saveCard(s, { ...s.card, tavernHelperScripts });
+  }
+  library() {
+    const { defaultConfig, ...status } = this.directorStatus();
+    return {
+      ...status, defaultDirector: defaultConfig, ...this.imageSettingsView(),
+      externalApi: this.getExternalApi(), helperScripts: this.data.helperScripts.map(helperSummary),
+      paddingCorpus: BUILTIN_PADDING_CORPUS.map(({ id, title }) => ({ id, title })),
+      builtinSensitiveWordCount: BUILTIN_SENSITIVE_WORDS.length,
+      stories: this.list(), setup: SETUP, warnings: [...this.warnings], ...this.presetList(), ...this.lorebookList(),
+      ...this.personaList(), ...this.regexList(),
+    };
+  }
+  private updateLibrary(changes: Partial<Library>, revise?: (s: Story) => Story) {
+    const data = { ...this.data, ...changes };
+    if (revise) {
+      const stories = this.stories.map(s => {
+        const next = revise(s);
+        if (next === s) return s;
+        const revised = { ...next, revision: s.revision + 1 };
+        // A dispatched turn already has a baseline. Do not reinitialize it or
+        // include its pending input and archive in the initial snapshot guard.
+        if (s.pending || s.draft || s.floors.length) {
+          if (s.personaId !== null && next.personaId === s.personaId && changes.personas)
+            this.checkInitialView(revised, data);
+          return revised;
+        }
+        return this.prepare(revised, data);
+      });
+      // Remove references first so an interrupted deletion cannot leave a dangling ID.
+      if (stories.some((s, i) => s !== this.stories[i])) {
+        writeJson(this.file, stories);
+        this.stories = stories;
+      }
+    }
+    writeJson(this.libraryFile, data);
+    this.data = data;
+  }
+  importPreset({ json, name }: Import) {
+    const raw = JSON.parse(json);
+    const preset = parsePresetJson(raw, {
+      id: randomUUID(), name: name?.trim() || (typeof raw?.name === 'string' && raw.name.trim()) || undefined,
+    });
+    if (preset.tavernHelperScripts) preset.tavernHelperScripts = withHelperScriptIds(preset.tavernHelperScripts);
+    checkSize(preset, '预设');
+    this.updateLibrary({ presets: [...this.data.presets, preset] });
+    return preset;
+  }
+  getPreset({ id }: Ref) { return byId(this.data.presets, id, '预设'); }
+  togglePrompt({ id, identifier, enabled }: Ref & { identifier: string; enabled: boolean }) {
+    const preset = this.getPreset({ id });
+    if (!preset.prompts.some(p => p.identifier === identifier)) throw Error('预设条目不存在。');
+    const prompts = preset.prompts.map(p => p.identifier !== identifier ? p :
+      { ...p, enabled: flag(enabled), unused: enabled ? false : p.unused });
+    return this.savePreset(preset, { ...preset, prompts });
+  }
+  editPrompt(p: Ref, remove: boolean) {
+    const preset = this.getPreset(p);
+    return this.savePreset(preset, editors.editPrompt(preset, p, remove));
+  }
+  private savePreset(preset: Preset, next: Preset) {
+    checkSize(next, '预设');
+    this.updateLibrary({ presets: this.data.presets.map(p => p === preset ? next : p) });
+    return next;
+  }
+  deletePreset({ id }: Ref) {
+    const preset = this.getPreset({ id });
+    this.updateLibrary({ presets: this.data.presets.filter(p => p !== preset) },
+      s => s.presetId === id ? { ...s, presetId: null } : s);
+    return { id };
+  }
+  importLorebook({ json, name }: Import) {
+    const book = parseLorebookJson(JSON.parse(json), name?.trim() || undefined, randomUUID());
+    if (name?.trim()) book.name = name.trim();
+    checkSize(book, '世界书');
+    this.updateLibrary({ lorebooks: [...this.data.lorebooks, book] });
+    return book;
+  }
+  getLorebook({ id }: Ref) { return byId(this.data.lorebooks, id, '世界书'); }
+  createLorebook({ name }: { name: string }) {
+    return this.importLorebook({ json: '{}', name: editors.bookName(name) });
+  }
+  toggleEntry({ id, uid, enabled }: Ref & { uid: string | number; enabled: boolean }) {
+    return this.editEntry({ id, uid: String(uid), enabled }, 'toggle');
+  }
+  editEntry(p: Ref & editors.EntryChange, op: 'save' | 'delete' | 'toggle') {
+    const book = this.getLorebook(p);
+    const next = editors.editBook(book, op, p);
+    checkSize(next, '世界书');
+    this.updateLibrary({ lorebooks: this.data.lorebooks.map(b => b === book ? next : b) });
+    return next;
+  }
+  deleteLorebook({ id }: Ref) {
+    const book = this.getLorebook({ id });
+    this.updateLibrary({ lorebooks: this.data.lorebooks.filter(b => b !== book) },
+      s => s.lorebookIds.includes(id) ? { ...s, lorebookIds: s.lorebookIds.filter(x => x !== id) } : s);
+    return { id };
+  }
+  savePersona({ id, name, description }: Omit<Persona, 'id'> & { id?: string }) {
+    const old = id === undefined ? undefined : byId(this.data.personas, id, '人设');
+    if (typeof description !== 'string' || Buffer.byteLength(description) > 8 * 1024)
+      throw Error('人设描述不能超过 8 KiB。');
+    const persona = { id: old?.id ?? randomUUID(), name: playerName(name), description };
+    const personas = old ? this.data.personas.map(p => p === old ? persona : p) : [...this.data.personas, persona];
+    this.updateLibrary({ personas }, s => old && s.personaId === old.id
+      ? { ...s, player: s.player === old.name ? persona.name : s.player } : s);
+    return persona;
+  }
+  activatePersona({ id }: Ref) {
+    const persona = byId(this.data.personas, id, '人设');
+    this.updateLibrary({ activePersonaId: id });
+    return persona;
+  }
+  deletePersona({ id }: Ref) {
+    if (id === this.data.activePersonaId) throw Error('不能删除当前默认人设。');
+    const persona = byId(this.data.personas, id, '人设');
+    this.updateLibrary({ personas: this.data.personas.filter(p => p !== persona) },
+      s => s.personaId === id ? { ...s, personaId: null } : s);
+    return { id };
+  }
+  importRegex({ json }: Import) {
+    const limit = 512 * 1024;
+    if (Buffer.byteLength(json) > limit) throw Error('单次导入的正则超过 512 KiB。');
+    const ids = new Set(this.data.regexScripts.map(r => r.id));
+    const imported = parseRegexImportJson(JSON.parse(json)).map(r => {
+      const id = r.id?.trim() && !ids.has(r.id) ? r.id : randomUUID();
+      ids.add(id);
+      return { ...r, id };
+    });
+    const regexScripts = [...this.data.regexScripts, ...imported];
+    this.saveRegexLibrary(regexScripts);
+    return imported;
+  }
+  saveRegex(p: unknown) {
+    const rules = this.data.regexScripts;
+    const next = editors.editRegex(rules, p);
+    this.saveRegexLibrary(rules.some(r => r.id === next.id)
+      ? rules.map(r => r.id === next.id ? next : r) : [...rules, next]);
+    return regexDetail(next);
+  }
+  private saveRegexLibrary(regexScripts: Library['regexScripts']) {
+    if (jsonBytes(regexScripts) > 512 * 1024) throw Error('正则库累计超过 512 KiB。');
+    this.updateLibrary({ regexScripts });
+  }
+  toggleRegex({ id, disabled }: Ref & { disabled: boolean }) {
+    const rule = byId(this.data.regexScripts, id, '正则');
+    const next = { ...rule, disabled: flag(disabled) };
+    this.saveRegexLibrary(this.data.regexScripts.map(r => r === rule ? next : r));
+    return next;
+  }
+  deleteRegex({ id }: Ref) {
+    const rule = byId(this.data.regexScripts, id, '正则');
+    this.updateLibrary({ regexScripts: this.data.regexScripts.filter(r => r !== rule) });
+    return { id };
+  }
+  async catalog() {
+    const run = rpcRunner(this.run);
+    const results = await Promise.allSettled(harnesses.map(h => run(['harness', 'inspect', h])));
+    return { harnesses: harnesses.map((id, i) => {
+      const result = results[i];
+      const reply = result.status === 'fulfilled' ? result.value : undefined;
+      if (!reply || (reply.harnessId && reply.harnessId !== id)) return { id, ready: false, models: [] };
+      return { id, ready: reply.inspection?.status === 'ready', models: modelsFor(reply) };
+    }) };
+  }
+  async available() {
+    return (await this.catalog()).harnesses.filter(h => h.ready).map(h => h.id);
+  }
+  private checkInitialView(s: Story, data: Library) {
+    const initial = view({ ...s, pending: undefined, draft: undefined, floors: [] }, data);
+    if (Buffer.byteLength(JSON.stringify(initial)) > VIEW_LIMIT) throw viewError();
+  }
+  private prepare(s: Story, data = this.data) {
+    const { books } = resources(s, data);
+    if (!s.floors.length) {
+      s.initState = resolveInitState(s.card, books, s.embeddedLorebookEnabled, s.greetingIndex, s.player);
+    }
+    this.checkInitialView(s, data);
+    return s;
+  }
+  async ensureEjs() {
+    await ensureHostEjsLoaded();
+  }
+  private opening(s: Story) {
+    const { books, persona } = resources(s, this.data);
+    return renderOpening(s, persona, books);
+  }
+  private table(s: Story) { return addons.readTableDbState(this.dir, s, this.warnings); }
+  private archive(s: Story) { return addons.readAnalyzerState(this.dir, s, this.warnings); }
+  private memory(s: Story, input?: string) {
+    const plan = s.pendingPlotPlan;
+    return { tableDbState: s.tableDbConfig.enabled ? this.table(s) : null,
+      rubyLorebook: s.analyzerSettings.enabled ? this.archive(s).chatLorebook : null,
+      plotPlan: s.plotPlannerConfig.enabled && plan && input && plan.inputHash === addons.hashText(input.trim()) ? plan : null };
+  }
+  async ensureEjsForStory(s: Story) {
+    if (s.ejsEnabled && !isHostEjsLoaded() && hasEjsInStory(s, this.data, this.memory(s))) await this.ensureEjs();
+  }
+  private initialStory({json,png,player,personaId}: Create): Story {
+    if (!json && !png) throw Error('请选择角色卡。');
+    const bytes = png ? Buffer.from(png, 'base64') : null;
+    const card = storeCard(bytes ? parseCharacterCardPng(bytes) : parseCharacterCardJson(JSON.parse(json!)));
+    // As in SillyTavern, a PNG card's picture is the character's avatar.
+    if (bytes && bytes.length <= IMAGE_LIMIT) {
+      try { card.avatarImage = this.images.save(bytes); } catch { /* A card without a usable picture keeps none. */ }
+    }
+    const persona = this.data.personas.find(p => p.id === personaId);
+    const name = persona?.name || [...(player?.trim() ?? '')].slice(0, 64).join('') ||
+      byId(this.data.personas, this.data.activePersonaId, '默认人设').name;
+    const id = randomUUID();
+    return {
+      ...storyDefaults(), id, cardId: id, revision: 0, card, player: name,
+      personaId: persona?.id ?? null, floors: [], bindings: {},
+    };
+  }
+  create(p: Create) {
+    return this.save(this.prepare(this.initialStory(p)));
+  }
+  async createForHost(p: Create, uploaded = false) {
+    if (!uploaded && jsonBytes(p) >= IPC_LIMIT) throw Error('角色卡超过 2 MiB，请使用分片上传。');
+    const story = this.initialStory(p);
+    await this.ensureEjsForStory(story);
+    const view = this.view(this.prepare(story));
+    const result = uploaded ? { view, stories: this.list([story, ...this.stories]) } : view;
+    checkedResponse(result);
+    this.save(story);
+    return result;
+  }
+  // Older floors for the reader, read-only: the page ends just before `before` (a 1-based floor index).
+  floorsPage(p: Ref & { before: number }) {
+    const s = this.get(p);
+    const before = inRange(p.before, 2, s.floors.length + 1, '楼层');
+    const { preset, persona, globalRegex } = resources(s, this.data);
+    const { floors, hasRich } = floorItems(s, resolveRegexScripts(globalRegex, preset, s.card), persona, before - 1);
+    return { id: s.id, revision: s.revision, floors, ...(hasRich && { hasRichDisplay: true }) };
+  }
+  view(s: Story) {
+    return view(s, this.data, s.tableDbConfig.enabled ? this.table(s) : null,
+      s.analyzerSettings.enabled ? this.archive(s) : null);
+  }
+  private configuredStory(s: Story, p: Configuration) {
+    const next = { ...s, revision: s.revision + 1 };
+    if (p.dispatchMode !== undefined) next.dispatchMode = dispatchMode(p.dispatchMode);
+    if (p.directorMode !== undefined) next.directorMode = directorMode(p.directorMode);
+    if (p.subagentTier !== undefined) next.subagentTier = subagentTier(p.subagentTier);
+    if (p.writerRole !== undefined) next.writerRole = writerSlug(p.writerRole);
+    if (p.writerModels !== undefined) {
+      if (!p.writerModels || typeof p.writerModels !== 'object' || Array.isArray(p.writerModels))
+        throw Error('写手模型配置无效。');
+      next.writerModels = {};
+      for (const [h, config] of Object.entries(p.writerModels)) next.writerModels[target(h)] = writerConfig(config);
+    }
+    if (p.sensitiveFilterConfig !== undefined) next.sensitiveFilterConfig = editors.filterConfig(s, p.sensitiveFilterConfig);
+    if (p.promptPaddingConfig !== undefined) next.promptPaddingConfig = editors.paddingConfig(s, p.promptPaddingConfig);
+    if (p.ejsEnabled !== undefined) next.ejsEnabled = flag(p.ejsEnabled);
+    if (p.richDisplayEnabled !== undefined) next.richDisplayEnabled = flag(p.richDisplayEnabled);
+    if (p.richBridgeEnabled !== undefined) next.richBridgeEnabled = flag(p.richBridgeEnabled);
+    if (p.backgroundExecutor !== undefined) {
+      if (p.backgroundExecutor !== 'director' && p.backgroundExecutor !== 'external_api') throw Error('后台执行器无效。');
+      next.backgroundExecutor = p.backgroundExecutor;
+    }
+    if (p.memoryLongTermMode !== undefined) {
+      if (!['light_summary', 'table_db_takeover', 'hybrid_both'].includes(p.memoryLongTermMode))
+        throw Error('长期记忆模式无效。');
+      next.memoryLongTermMode = p.memoryLongTermMode;
+    }
+    if (p.tableDbConfig !== undefined) {
+      next.tableDbConfig = mergedSettings(s.tableDbConfig, p.tableDbConfig, resolveTableDatabaseConfig);
+      if (next.tableDbConfig.customTemplateJson !== s.tableDbConfig.customTemplateJson) {
+        addons.parseTemplate(next.tableDbConfig.customTemplateJson ?? '');
+        if (addons.hasTableDbDataToProtect(this.table(s))) throw Error('请通过导入模板确认覆盖。');
+      }
+    }
+    if (p.plotPlannerConfig !== undefined) {
+      next.plotPlannerConfig = mergedSettings(s.plotPlannerConfig, p.plotPlannerConfig, resolvePlotPlannerConfig);
+      if (!next.plotPlannerConfig.enabled) delete next.pendingPlotPlan;
+    }
+    if (p.analyzerSettings !== undefined) {
+      next.analyzerSettings = mergedSettings(s.analyzerSettings, p.analyzerSettings);
+      const id = next.analyzerSettings.activePresetId;
+      if (id && !addons.effectiveAnalyzerConfig(next).config?.presets.some(preset => preset.id === id))
+        throw Error('分析方案不存在。');
+    }
+    if (p.memoryEnabled !== undefined) next.memoryEnabled = flag(p.memoryEnabled);
+    if (p.recentFullFloors !== undefined)
+      next.recentFullFloors = inRange(p.recentFullFloors, 1, 50, '保留全文楼层数（1–50）');
+    if (p.playthroughName !== undefined) next.playthroughName = playthroughName(p.playthroughName);
+    if (p.preferredHarness !== undefined)
+      next.preferredHarness = p.preferredHarness === null ? null : target(p.preferredHarness);
+    if (p.presetId !== undefined) next.presetId = p.presetId;
+    if (p.lorebookIds !== undefined) {
+      if (!Array.isArray(p.lorebookIds)) throw Error('世界书列表无效。');
+      next.lorebookIds = [...new Set(p.lorebookIds)];
+    }
+    if (p.embeddedLorebookEnabled !== undefined) next.embeddedLorebookEnabled = flag(p.embeddedLorebookEnabled);
+    if (p.personaId !== undefined) {
+      next.personaId = p.personaId;
+      if (p.personaId !== null) next.player = byId(this.data.personas, p.personaId, '人设').name;
+    }
+    if (p.player !== undefined) next.player = playerName(p.player);
+    if (p.authorsNote !== undefined) {
+      if (typeof p.authorsNote !== 'string' || Buffer.byteLength(p.authorsNote) > 16 * 1024)
+        throw Error('作者注释不能超过 16 KiB。');
+      next.authorsNote = p.authorsNote;
+    }
+    if (p.authorsNoteEnabled !== undefined) next.authorsNoteEnabled = flag(p.authorsNoteEnabled);
+    if (p.authorsNoteDepth !== undefined)
+      next.authorsNoteDepth = p.authorsNoteDepth === null ? null : inRange(p.authorsNoteDepth, 0, 99, '作者注释深度（0–99）');
+    if (p.authorsNoteRole !== undefined) {
+      if (!['system', 'user', 'assistant'].includes(p.authorsNoteRole)) throw Error('作者注释角色无效。');
+      next.authorsNoteRole = p.authorsNoteRole;
+    }
+    if (p.authorsNoteInterval !== undefined)
+      next.authorsNoteInterval = inRange(p.authorsNoteInterval, 0, 99, '作者注释间隔（0–99）');
+    if (p.greetingIndex !== undefined) {
+      if (s.floors.length) throw Error('已有楼层，不能切换开场白。');
+      if (!Number.isInteger(p.greetingIndex) || p.greetingIndex < 0 ||
+          p.greetingIndex > (s.card.alternateGreetings?.length ?? 0)) throw Error('开场白序号无效。');
+      next.greetingIndex = p.greetingIndex;
+    }
+    return next;
+  }
+  async configureForHost(p: Configuration) {
+    const next = this.configuredStory(this.idle(p), p);
+    await this.ensureEjsForStory(next);
+    // Re-check the revision and bindings after the asynchronous load.
+    return this.view(this.configure(p));
+  }
+  configure(p: Configuration) {
+    const s = this.idle(p);
+    const next = this.configuredStory(s, p);
+    if (!s.floors.length && next.greetingIndex === s.greetingIndex && next.player === s.player &&
+        next.embeddedLorebookEnabled === s.embeddedLorebookEnabled &&
+        JSON.stringify(next.lorebookIds) === JSON.stringify(s.lorebookIds)) {
+      this.checkInitialView(next, this.data);
+    } else this.prepare(next);
+    if (next.tableDbConfig.customTemplateJson !== s.tableDbConfig.customTemplateJson) {
+      const db = addons.newTableDb(next);
+      if (next.tableDbConfig.customTemplateJson) next.tableDbConfig.customTemplateJson = addons.exportTemplate(db);
+      this.saveTable(next, db);
+      return next;
+    }
+    if (next.tableDbConfig.customTemplateName !== s.tableDbConfig.customTemplateName) {
+      const db = this.table(s);
+      db.templateName = next.tableDbConfig.customTemplateName || addons.newTableDb(next).templateName;
+      this.saveTable(next, db);
+      return next;
+    }
+    return this.save(next);
+  }
+  get(p:{id:string}) {
+    const s=this.stories.find(x=>x.id===p.id);
+    if (!s) throw Error('存档不存在。');
+    return s;
+  }
+  private idle(p: Revision) {
+    const s=this.get(p);
+    if (s.backgroundJob) throw Error('后台分析任务正在进行，请等待完成或先停止。');
+    if (s.draft) throw Error(DRAFT_BLOCKED);
+    if (s.pending || s.revision!==p.revision) throw Error('存档正在生成或已更新，请刷新。');
+    return s;
+  }
+  filterPreview(p: Ref & { text: string; config?: Partial<Story['sensitiveFilterConfig']> }) {
+    const s = this.get(p);
+    const config = p.config === undefined ? s.sensitiveFilterConfig : editors.filterConfig(s, p.config);
+    return filterSensitiveWordsToBopomofo(editors.previewText(p.text), config, { forceEnable: true });
+  }
+  editVars(p: Revision & { key?: string; value?: string }, op: 'set' | 'delete' | 'clear') {
+    const s = this.idle(p);
+    const next = { ...s, revision: s.revision + 1, chatVariables: editors.variables(s, op, p.key, p.value) };
+    this.checkInitialView(next, this.data);
+    const result = checkedResponse(this.view(next));
+    this.save(next);
+    return result;
+  }
+  getCard(p: Ref) { return editors.cardDetail(this.get(p).card); }
+  getEmbedded(p: Ref) { return { ...lorebookDetail(embeddedBook(this.get(p))), id: 'embedded' }; }
+  async editCard(p: Revision & { patch: unknown }) {
+    const s = this.idle(p);
+    const card = editors.patchCard(s.card, p.patch);
+    return { view: await this.saveCard(s, card), card: editors.cardDetail(card) };
+  }
+  async editEmbedded(p: Revision & editors.EntryChange, op: 'save' | 'toggle' | 'delete') {
+    const s = this.idle(p);
+    const embeddedLorebook = editors.editBook(embeddedBook(s), op, p);
+    const view = await this.saveCard(s, { ...s.card, embeddedLorebook });
+    return { view, lorebook: { ...lorebookDetail(embeddedLorebook), id: 'embedded' } };
+  }
+  private async saveCard(s: Story, card: Story['card']) {
+    checkSize(card, '卡片文本');
+    const next = { ...s, card, revision: s.revision + 1,
+      greetingIndex: Math.min(s.greetingIndex, card.alternateGreetings?.length ?? 0) };
+    await this.ensureEjsForStory(next);
+    this.idle(s);
+    const result = checkedResponse(this.view(this.prepare(next)));
+    this.save(next);
+    return result;
+  }
+  private newPlaythrough(s: Story, count: number, name?: string, greetingIndex = s.greetingIndex) {
+    const used = new Set(this.stories.filter(x => x.cardId === s.cardId).map(x => x.playthroughName));
+    let label = count ? '第 ' + count + ' 楼分支' : '周目 1';
+    for (let n = 2; used.has(label); n++) label = '周目 ' + n;
+    const copy = structuredClone({ ...s, floors: s.floors.slice(0, count), bindings: {}, pending: undefined });
+    return this.prepare({ ...copy, id: randomUUID(), revision: 0, greetingIndex, pendingPlotPlan: undefined,
+      playthroughName: name === undefined ? label : playthroughName(name) });
+  }
+  private addPlaythrough<T extends object>(story: Story, details: T) {
+    const response = checkedResponse({ ...details, story: this.view(story), stories: this.list([story, ...this.stories]) });
+    this.save(story);
+    return response;
+  }
+  branch(p: Revision & { fromFloor?: number; playthroughName?: string }) {
+    const s = this.idle(p);
+    const count = p.fromFloor === undefined ? 0 : inRange(p.fromFloor, 0, s.floors.length, '分支楼层');
+    const branch = this.newPlaythrough(s, count, p.playthroughName);
+    try {
+      addons.cloneTableDbState(this.dir, s, branch);
+      addons.cloneAnalyzerState(this.dir, s, branch);
+      if (count < s.floors.length) addons.syncAddonsAfterFloorChange(this.dir, branch, this.opening(branch));
+      return this.addPlaythrough(branch, {});
+    } catch (error) {
+      addons.deleteTableDbState(this.dir, branch.id);
+      addons.deleteAnalyzerState(this.dir, branch.id);
+      throw error;
+    }
+  }
+  deleteStory(p: Ref) {
+    const s = this.get(p);
+    if (s.backgroundJob) throw Error('后台分析任务正在进行，请等待完成或先停止。');
+    if (s.draft) throw Error(DRAFT_BLOCKED);
+    if (s.pending) throw Error('请先停止或放弃当前生成，再删除周目。');
+    const next = this.stories.filter(x => x !== s);
+    const response = checkedResponse({ deletedId: s.id, stories: this.list(next) });
+    writeJson(this.file, next);
+    this.stories = next;
+    addons.deleteTableDbState(this.dir, s.id);
+    addons.deleteAnalyzerState(this.dir, s.id);
+    this.collectImages();
+    return response;
+  }
+  importChat(p: Revision & { jsonl: string; playthroughName?: string }, uploaded = false) {
+    const maxBytes = uploaded ? editors.CHAT_LIMIT : TRANSFER_LIMIT;
+    // A chunked archive may include the whole input plus the existing story and per-turn metadata.
+    const archiveLimit = uploaded ? maxBytes + IPC_LIMIT : IPC_LIMIT;
+    const s = this.idle(p);
+    if (typeof p.jsonl !== 'string' || Buffer.byteLength(p.jsonl) > maxBytes)
+      throw Error('请提供不超过 ' + maxBytes / 1024 / 1024 + ' MiB 的 JSONL 聊天记录。');
+    let chat;
+    try {
+      chat = parseSillyTavernChatJsonl(p.jsonl, {
+        greetings: [s.card.firstMessage, ...(s.card.alternateGreetings ?? [])],
+        fallbackUserName: s.player, maxBytes, includeSwipes: true,
+      });
+    } catch {
+      throw Error('无法解析聊天记录，请检查 SillyTavern JSONL 文件是否含有效消息。');
+    }
+    if (!chat.turns.length) throw Error('去除开场白后没有可导入的楼层。');
+    const story = this.newPlaythrough(s, 0, p.playthroughName, chat.greetingIndex);
+    let state = story.initState;
+    let bytes = jsonBytes(story);
+    const harness = s.preferredHarness ?? 'claude-code';
+    // A swipe without its own MVU data leaves the state as it was before this floor.
+    const candidate = (swipe: ImportedSwipe, base: Story['initState']): Candidate => ({
+      harness, imported: true, text: swipe.narrative, state: swipe.statData ?? base,
+      ...(swipe.memorySummary && { memorySummary: swipe.memorySummary }),
+      ...(swipe.thought && { reasoning: swipe.thought }),
+    });
+    for (const turn of chat.turns) {
+      const base = state;
+      state = turn.statData ?? state;
+      // Keep each message's own speaker: a chat may switch personas midway.
+      const player = [...(turn.userName?.trim() ?? '')].slice(0, 64).join('');
+      let floor: Floor = {
+        key: randomUUID(), thread: '', input: turn.userMessage ?? '', turnId: turn.turnId,
+        startedAt: Date.parse(turn.createdAt), ...(player && { player }), ...candidate(turn, base),
+      };
+      if (turn.swipes) floor = activateCandidate(floor,
+        turn.swipes.map((swipe, i) => i === turn.swipeIndex ? candidatesOf(floor)[0] : candidate(swipe, base)),
+        turn.swipeIndex!);
+      // Account for repeated MVU snapshots before building a potentially huge archive.
+      bytes += jsonBytes(floor) + (story.floors.length ? 1 : 0);
+      if (bytes > archiveLimit) throw Error('导入楼层或整本存档超过 ' + archiveLimit / 1024 / 1024 + ' MiB。');
+      story.floors.push(floor);
+    }
+    return this.addPlaythrough(story, { importedFloors: story.floors.length,
+      skippedLines: chat.skippedInvalidLines + chat.skippedSystemCount });
+  }
+  importArchive(p: Revision & { json: string; playthroughName?: string }, uploaded = false) {
+    const maxBytes = uploaded ? editors.CHAT_LIMIT : TRANSFER_LIMIT;
+    const s = this.idle(p);
+    if (typeof p.json !== 'string' || Buffer.byteLength(p.json) > maxBytes)
+      throw Error('请提供不超过 ' + maxBytes / 1024 / 1024 + ' MiB 的存档文件。');
+    const restored = parseArchive(p.json);
+    if (!restored.floors.length) throw Error('存档里没有楼层。');
+    const greetings = 1 + (s.card.alternateGreetings?.length ?? 0);
+    const greeting = restored.greetingIndex !== undefined && restored.greetingIndex < greetings
+      ? restored.greetingIndex : s.greetingIndex;
+    const story = this.newPlaythrough(s, 0, p.playthroughName, greeting);
+    if (restored.initState) story.initState = restored.initState;
+    story.chatVariables = restored.chatVariables ?? {};
+    story.floors = restored.floors;
+    if (jsonBytes(story) > (uploaded ? maxBytes + IPC_LIMIT : IPC_LIMIT))
+      throw Error('还原后的存档超过 ' + (uploaded ? maxBytes + IPC_LIMIT : IPC_LIMIT) / 1024 / 1024 + ' MiB。');
+    // An archive of another card still restores; the reader says whose it was.
+    return this.addPlaythrough(story, { importedFloors: story.floors.length,
+      ...(restored.cardName && restored.cardName !== s.card.name && { archiveCardName: restored.cardName }) });
+  }
+  private exportFile(s: Story, format: 'archive' | 'jsonl') {
+    const { persona, books } = resources(s, this.data);
+    const opening = renderOpening(s, persona, books);
+    const base = (s.card.name + '-' + s.playthroughName).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_');
+    return format === 'jsonl'
+      ? { filename: base + '.jsonl', text: stChatJsonl(s, opening) }
+      : { filename: base + '.json', text: archiveJson(s, { opening,
+        floors: s.floors.map(f => ({ ...f, candidates: candidatesOf(f), activeCandidate: f.activeCandidate ?? 0 })) }) };
+  }
+  // Single-shot export for archives that fit one Host message; exportBegin has no such ceiling.
+  exportStory(p: Ref) {
+    const { filename, text: json } = this.exportFile(this.get(p), 'archive');
+    const bytes = Buffer.byteLength(json);
+    if (bytes > TRANSFER_LIMIT) throw Error('导出存档超过 1.5 MiB，请改用分片导出。');
+    return checkedResponse({ filename, json, bytes });
+  }
+  exportBegin(p: Ref & { format?: unknown }) {
+    if (p.format !== undefined && p.format !== 'archive' && p.format !== 'jsonl') throw Error('导出格式无效。');
+    const { filename, text } = this.exportFile(this.get(p), p.format ?? 'archive');
+    return this.downloads.begin(text, filename);
+  }
+  preview(p:Selection) { return this.previewDetail(p).prompt; }
+  previewDetail(p:Selection) {
+    const s = this.idle(p);
+    return composePrompt(s, p.input, this.data, { ...this.memory(s, p.input), ...this.writerBudget(s, p) });
+  }
+  // A director's writer starts fresh every turn, so its history fills what the task file allows, less
+  // the role instructions that may be written in front of it. A bound thread keeps the short window.
+  private writerBudget(s: Story, p: Dispatch) {
+    if (!(p.dispatchMode === 'director' || (!p.thread && s.dispatchMode === 'director'))) return {};
+    const inline = (p.directorMode ?? s.directorMode) === 'subagent';
+    const writerRole = p.writerRole ?? s.writerRole ?? 'story-writer';
+    let reserve = 0;
+    if (inline || writerRole === 'story-writer') {
+      try { reserve = Buffer.byteLength(readRoleInstructions(writerRole, this.codexhostDir)) + 2; }
+      catch { /* The dispatch reports a missing role itself, where it needs one. */ }
+    }
+    return { fillHistory: true, byteLimit: REPLY_LIMIT - reserve };
+  }
+  async bind(p:Selection) {
+    const run = rpcRunner(this.run);
+    const s=this.idle(p), h=target(p.harness);
+    const thread = localThreadId(p.thread);
+    const reply=await run(['thread','read',thread,'--view','messages','--from','1','--to','1']);
+    check(reply,h,thread);
+    const users = reply.turns?.[0]?.messages.filter(m => m.role === 'user');
+    if (reply.totalTurns!==1 || reply.status!=='completed' || !reply.turn?.turnId ||
+      users?.length !== 1 || users[0].text !== SETUP) throw Error('请使用仅含指定启动语的全新专用会话。');
+    if (this.get(p)!==s || this.stories.some(x=>x.id!==s.id && Object.values(x.bindings).some(b=>b.thread===thread)))
+      throw Error('存档已变更或此线程已绑定其他存档。');
+    return this.save({...s,bindings:{...s.bindings,[h]:{thread,cursor:reply.turn.turnId}}});
+  }
+  start(p: Selection) { return this.dispatch(p, 'append'); }
+  regenerate(p: Dispatch) { return this.dispatch(p, 'regenerate'); }
+  private async composeTurn(s: Story, input: string, retry: boolean,
+    budget: { fillHistory?: boolean; byteLimit?: number } = {}) {
+    const historyFloors = retry ? s.floors.slice(0, -1) : s.floors;
+    await this.ensureEjsForStory(s);
+    const memory = this.memory(s, input);
+    const composed = composePrompt(s, input, this.data, {
+      ...memory, ...budget, historyFloors, baseState: historyFloors.at(-1)?.state ?? s.initState,
+    });
+    return { ...composed, takeover: tableTakesOver(s, memory) };
+  }
+  private async dispatch(p: Dispatch, mode: 'append' | 'regenerate') {
+    const run = rpcRunner(this.run);
+    const s=this.idle(p), h=target(p.harness), binding=s.bindings[h];
+    const retry = mode === 'regenerate';
+    if (retry && !s.floors.length) throw Error('暂无可重抽的楼层。');
+    const input = retry ? s.floors.at(-1)!.input : p.input ?? '';
+    if (p.dispatchMode !== undefined) dispatchMode(p.dispatchMode);
+    if (p.dispatchMode === 'director' || (!p.thread && s.dispatchMode === 'director'))
+      return this.dispatchDirector(s, p, h, mode, input, run);
+    if (!binding || binding.thread!==localThreadId(p.thread)) throw Error('请先绑定专用会话。');
+    const { prompt, matchedLore } = await this.composeTurn(s, input, retry);
+    const current=await run(['thread','read',binding.thread]);
+    check(current,h,binding.thread);
+    if (this.get(p)!==s || current.status!=='completed' || current.turn?.turnId!==binding.cursor)
+      throw Error('存档或线程已变更，请刷新或更换专用会话。');
+    const pending:Pending={key:randomUUID(),harness:h,thread:binding.thread,input,mode,player:s.player,
+      startedAt:Date.now(),matchedLoreCount:matchedLore.length};
+    // Persist before dispatch. If the CLI times out, never replay an ambiguous send.
+    this.save({...s,pending,preferredHarness:retry ? h : s.preferredHarness});
+    const ack=await run(['thread','send',binding.thread,'--message-file','-','--watch','false'],prompt);
+    check(ack,h,binding.thread);
+    const reserved = this.get(p);
+    if (reserved.pending!==pending || !ack.turnId || ack.turnId===binding.cursor || ack.status!=='running')
+      throw Error('发送状态不明，请检查写作线程。');
+    return this.save({...reserved,preferredHarness:h,pending:{...pending,turnId:ack.turnId}});
+  }
+  private prepareHandoff(tier: boolean) {
+    // These paths are embedded literally in a single line and quoted by the director.
+    if (/[\x00-\x1f\x7f-\x9f\u2028\u2029"$`\\]| (?:taskFile|outFile)=/.test(this.handoffDir))
+      throw Error('调度目录含不安全字符。');
+    ensureManagedRoles(this.codexhostDir);
+    if (!tier) privateDir(this.workspaceDir);
+    privateDir(this.handoffDir);
+  }
+  private async directorPreflight(director: NonNullable<Library['director']>, run: Runner) {
+    const current = await run(['thread', 'read', director.thread]);
+    check(current, director.harness, director.thread);
+    if (current.pendingQuestions?.length) throw Error('酒馆导演会话正在等待你的确认，请先打开导演会话处理。');
+    if (current.status === 'running') throw Error('酒馆导演正在收尾上一轮调度，请稍候几秒再试。');
+    if (!lstatSync(this.handoffDir).isDirectory()) throw Error('交接目录无效。');
+    return current;
+  }
+  private async dispatchDirector(s: Story, p: Dispatch, h: Harness, mode: Draft['mode'], input: string, run: Runner) {
+    const director = this.data.director;
+    if (!director) throw Error('请先启动或绑定酒馆导演会话。');
+    const execMode = directorMode(p.directorMode ?? s.directorMode ?? 'thread');
+    if (execMode === 'subagent' && h !== director.harness)
+      throw Error('原生子代理模式不允许切换后端，请使用与导演相同的后端。');
+    const tier = execMode === 'subagent' ? subagentTier(p.subagentTier ?? s.subagentTier ?? 'inherit') : undefined;
+    if (tier && h !== 'antigravity' && tier !== 'inherit') throw Error('此后端的原生子代理仅支持 inherit 档位。');
+    this.prepareHandoff(!!tier);
+    const writerRole = writerSlug(p.writerRole ?? s.writerRole ?? 'story-writer');
+    const config: WriterConfig = tier ? { model: 'subagent:' + tier } : writerConfig({
+      model: p.model ?? s.writerModels[h]?.model ?? (h === 'antigravity' ? DEFAULT_DIRECTOR.model : undefined),
+      thinking: p.thinking ?? s.writerModels[h]?.thinking,
+    });
+    const { prompt, matchedLore, takeover } = await this.composeTurn(s, input, mode === 'regenerate',
+      this.writerBudget(s, p));
+    // Inline the managed writer during takeover so thread delegation cannot append its static summary rule again.
+    const inlineWriter = takeover && writerRole === 'story-writer';
+    let instructions = tier || inlineWriter ? readRoleInstructions(writerRole, this.codexhostDir) : '';
+    if (inlineWriter)
+      instructions = instructions.replace('、<memory_summary>本楼摘要</memory_summary>', '');
+    const task = instructions ? instructions + '\n\n' + prompt : prompt;
+    if (Buffer.byteLength(task) > REPLY_LIMIT) throw Error('角色指令与本轮任务合计超过 256 KiB，请精简。');
+    const current = await this.directorPreflight(director, run);
+    if (this.get(s) !== s || this.data.director !== director) throw Error('存档或导演会话已变更，请刷新。');
+    const key = randomUUID(), handoffFile = key + '.md';
+    const taskFile = join(this.handoffDir, handoffFile);
+    const pending: Pending = { key, mode, input, player: s.player, harness: h, thread: director.thread, dispatchKind: 'director',
+      directorMode: execMode, directorThread: director.thread, directorHarness: director.harness,
+      writerRole, ...config, handoffFile, startedAt: Date.now(), matchedLoreCount: matchedLore.length };
+    const next = { ...s, pending, preferredHarness: h, writerRole, directorMode: execMode };
+    let directive: string;
+    if (tier) {
+      pending.stage = 'writing';
+      pending.outputFile = key + '.out.md';
+      const outFile = join(this.handoffDir, pending.outputFile);
+      if (lstatSync(outFile, { throwIfNoEntry: false })) throw Error('原生子代理输出文件已存在，拒绝覆盖。');
+      next.subagentTier = tier;
+      directive = `[TAVERN_SUBAGENT_DISPATCH] turnKey=${key} tier=${tier} taskFile=${taskFile} outFile=${outFile}\n` +
+        '请按 story-director 原生子代理模式派发并写完立刻销毁子代理，不要读取 taskFile 或 outFile，不要自行撰写正文。';
+    } else {
+      pending.stage = 'dispatching';
+      pending.writerTaskName = '酒馆写手-' + key.slice(0, 8);
+      next.writerModels = { ...s.writerModels, [h]: config };
+      directive = `[TAVERN_DISPATCH] turnKey=${key} role=${inlineWriter ? 'none' : writerRole} harness=${h}` +
+        ` model=${config.model ?? 'default'} thinking=${config.thinking ?? 'default'}` +
+        ` taskName=${pending.writerTaskName} cwd=${this.workspaceDir} taskFile=${taskFile}\n` +
+        '请按 story-director 规则直接派发该写手子会话，不要读取 taskFile，不要自行撰写正文。';
+    }
+    writeFileSync(taskFile, task, { mode: 0o600, flag: 'wx' });
+    try {
+      this.save(next);
+    } catch (error) {
+      this.removeHandoff(pending);
+      throw error;
+    }
+    const ack = await run(['thread', 'send', director.thread, '--message-file', '-', '--watch', 'false'], directive);
+    check(ack, director.harness, director.thread);
+    const reserved = this.get(p);
+    if (reserved.pending !== pending || typeof ack.turnId !== 'string' || !ack.turnId ||
+        ack.turnId === current.turn?.turnId || ack.status !== 'running')
+      throw Error('发送状态不明，请检查导演会话。');
+    return this.save({ ...reserved, pending: { ...pending, turnId: ack.turnId, directorTurnId: ack.turnId } });
+  }
+  private dispatchExternalBackground(s: Story, kind: BackgroundJobKind, label: string, task: ExternalTask, meta: BackgroundMeta) {
+    const settings = normalizeExternalApi(this.data.externalApi, {});
+    if (!settings.enabled) throw Error('请先启用外部 API。');
+    if (!settings.url) throw Error('请填写外部 API 地址。');
+    if (!task.modelOverride?.trim() && !settings.model) throw Error('请指定外部 API 模型。');
+    const apiKey = readApiKey(this.dir);
+    const key = randomUUID();
+    const saved = this.saveRequest(s, { ...meta, key, kind, label, executor: 'external_api', stage: 'writing',
+      directorMode: s.directorMode, harness: 'antigravity', directorThread: '', startedAt: Date.now() });
+    this.externalRuns.start(key, { ...task, settings, apiKey }, this.proxy);
+    return saved;
+  }
+  private async dispatchBackground(s: Story, kind: BackgroundJobKind, label: string,
+    analysis: ExternalTask & { prompt: string }, meta: BackgroundMeta, run: Runner, delegate?: Delegate) {
+    this.idle(s);
+    if (!delegate && s.backgroundExecutor === 'external_api') return this.dispatchExternalBackground(s, kind, label, analysis, meta);
+    const { prompt } = analysis;
+    const director = this.data.director;
+    if (!director) throw Error('请先启动或绑定酒馆导演会话。');
+    // A delegated worker always gets its own session: a native subagent runs only on the director's harness.
+    const native = !delegate && directorMode(s.directorMode) === 'subagent';
+    this.prepareHandoff(native);
+    const task = native ? readRoleInstructions('story-analyzer', this.codexhostDir) + '\n\n' + prompt : prompt;
+    if (Buffer.byteLength(task) > REPLY_LIMIT) throw Error('分析任务超过 256 KiB，请精简。');
+    const current = await this.directorPreflight(director, run);
+    if (this.get(s) !== s || this.data.director !== director) throw Error('存档或导演会话已变更，请刷新。');
+    const key = randomUUID(), handoffFile = key + '.md', taskFile = join(this.handoffDir, handoffFile);
+    const { thread, harness } = director;
+    const ag = harness === 'antigravity';
+    const job: BackgroundJob = { ...meta, key, kind, label, directorMode: native ? 'subagent' : 'thread',
+      harness: delegate?.harness ?? harness, ...(delegate && delegate.harness !== harness && { directorHarness: harness }),
+      directorThread: thread, handoffFile, startedAt: Date.now(), stage: native ? 'writing' : 'dispatching' };
+    let directive: string;
+    if (native) {
+      job.outputFile = key + '.out.md';
+      const outFile = join(this.handoffDir, job.outputFile);
+      if (lstatSync(outFile, { throwIfNoEntry: false })) throw Error('原生子代理输出文件已存在，拒绝覆盖。');
+      directive = `[TAVERN_SUBAGENT_DISPATCH] turnKey=${key} tier=${ag ? 'flash' : 'inherit'} taskFile=${taskFile} outFile=${outFile}\n` +
+        '请按 story-director 原生子代理模式派发分析子代理并写完立刻销毁，不要读取 taskFile 或 outFile，不要自行产出结果。';
+    } else if (delegate) {
+      job.writerTaskName = '酒馆配图-' + key.slice(0, 8);
+      directive = `[TAVERN_DISPATCH] turnKey=${key} role=none harness=${delegate.harness}` +
+        ` model=${delegate.model ?? 'default'} thinking=${delegate.thinking ?? 'default'}` +
+        ` taskName=${job.writerTaskName} cwd=${this.workspaceDir} taskFile=${taskFile}\n` +
+        '请按 story-director 规则直接派发该配图子会话，不要读取 taskFile，不要自行产出结果。';
+    } else {
+      job.writerTaskName = '酒馆分析-' + key.slice(0, 8);
+      directive = `[TAVERN_DISPATCH] turnKey=${key} role=story-analyzer harness=${harness}` +
+        ` model=${ag ? 'gemini-4-carbon' : director.model ?? 'default'} thinking=${ag ? 'low' : director.thinking ?? 'default'}` +
+        ` taskName=${job.writerTaskName} cwd=${this.workspaceDir} taskFile=${taskFile}\n` +
+        '请按 story-director 规则直接派发该分析子会话，不要读取 taskFile，不要自行产出结果。';
+    }
+    writeFileSync(taskFile, task, { mode: 0o600, flag: 'wx' });
+    try { this.saveRequest(s, job); }
+    catch (error) { this.removeHandoff(job); throw error; }
+    const ack = await run(['thread', 'send', thread, '--message-file', '-', '--watch', 'false'], directive);
+    check(ack, harness, thread);
+    const reserved = this.get(s);
+    if (reserved.backgroundJob !== job || typeof ack.turnId !== 'string' || !THREAD_ID.test(ack.turnId) ||
+        ack.turnId === current.turn?.turnId || ack.status !== 'running') throw Error('发送状态不明，请检查导演会话。');
+    return this.saveRequest(reserved, { ...job, directorTurnId: ack.turnId });
+  }
+
+  async fillStart(p: Revision & { mode?: 'due' | 'full'; sheetUid?: string }) {
+    const run = rpcRunner(this.run), s = this.idle(p);
+    if (!s.tableDbConfig.enabled) throw Error('请先启用 TableDB。');
+    if (p.mode !== undefined && p.mode !== 'due' && p.mode !== 'full') throw Error('填表模式无效。');
+    const task = addons.buildTableFillTask(s, this.table(s), this.opening(s), p);
+    if (!task) return s;
+    const { targetOrdinal, sheetUids } = task;
+    return this.dispatchBackground(s, 'table_fill', 'TableDB 填表', task, { targetOrdinal, sheetUids }, run);
+  }
+  async planStart(p: Revision & { input: string }) {
+    const run = rpcRunner(this.run), s = this.idle(p);
+    if (!s.plotPlannerConfig.enabled) throw Error('请先启用 QRF。');
+    const task = addons.buildQrfTask(s, editedText(p.input, 64, '行动'),
+      s.tableDbConfig.enabled && s.plotPlannerConfig.includeTableDbContext ? this.table(s) : null,
+      s.analyzerSettings.enabled ? this.archive(s) : null, this.opening(s));
+    return this.dispatchBackground(s, 'qrf_plan', 'QRF 剧情规划', task, { inputHash: task.inputHash }, run);
+  }
+  clearPlan(p: Revision) {
+    const s = this.idle(p);
+    return this.save({ ...s, revision: s.revision + 1, pendingPlotPlan: undefined });
+  }
+  async runStart(p: Revision & { taskId?: number; force?: boolean }) {
+    const run = rpcRunner(this.run), s = this.idle(p);
+    if (!s.analyzerSettings.enabled || !addons.effectiveAnalyzerConfig(s).config) throw Error('请先配置并启用 RUBY。');
+    if (p.taskId !== undefined) inRange(p.taskId, 0, Number.MAX_SAFE_INTEGER, '任务编号');
+    if (p.force !== undefined) flag(p.force);
+    const task = addons.buildRubyTask(s, this.archive(s), s.tableDbConfig.enabled ? this.table(s) : null,
+      this.opening(s), resources(s, this.data).books, p);
+    if (!task) return s;
+    const { label, targetOrdinal, taskId, presetId } = task;
+    return this.dispatchBackground(s, 'ruby_analyze', label, task, { targetOrdinal, taskId, presetId }, run);
+  }
+
+  imageSettings(p: unknown) {
+    const v = p && typeof p === 'object' && !Array.isArray(p) ? p as Record<string, unknown> : {};
+    if (v.harness !== undefined && !IMAGE_HARNESSES.includes(v.harness as typeof IMAGE_HARNESSES[number]))
+      throw Error('配图后端只能是 Antigravity 或 Codex。');
+    for (const key of ['model', 'thinking'] as const)
+      if (v[key] !== undefined && v[key] !== '' && (typeof v[key] !== 'string' || !MODEL_OPTION.test(v[key] as string)))
+        throw Error('配图模型或思考强度无效。');
+    if (v.style !== undefined && (typeof v.style !== 'string' || [...v.style].length > 300)) throw Error('画风描述不能超过 300 字。');
+    const current = this.data.imageGen;
+    // A new harness starts from its own light default unless the request names a model.
+    const switched = v.harness !== undefined && v.harness !== current.harness;
+    const imageGen = normalizeImageSettings({ ...current, ...(switched && { model: undefined, thinking: undefined }),
+      ...v, ...(v.model === '' && { model: undefined }), ...(v.thinking === '' && { thinking: undefined }) });
+    this.updateLibrary({ imageGen });
+    return this.imageSettingsView();
+  }
+  private imageSettingsView() {
+    const { harness, model, thinking, style } = this.data.imageGen;
+    const fallback: { model: string; thinking?: string } = IMAGE_DEFAULTS[harness];
+    return { imageGen: { harness, style, model: model ?? fallback.model, thinking: thinking ?? fallback.thinking ?? '',
+      defaults: IMAGE_DEFAULTS } };
+  }
+  async imageStart(p: Revision & { target?: unknown; floorIndex?: number; note?: unknown }) {
+    const run = rpcRunner(this.run), s = this.idle(p);
+    if (p.note !== undefined && (typeof p.note !== 'string' || [...p.note].length > 300)) throw Error('补充要求不能超过 300 字。');
+    const settings = this.data.imageGen;
+    const fallback: { model: string; thinking?: string } = IMAGE_DEFAULTS[settings.harness];
+    const delegate: Delegate = { harness: settings.harness, model: settings.model ?? fallback.model,
+      thinking: settings.thinking ?? fallback.thinking };
+    const clip = (text: string, chars: number) => [...text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()]
+      .slice(0, chars).join('');
+    privateDir(this.workspaceDir);
+    privateDir(this.inboxDir);
+    const imageBase = 'img-' + randomUUID();
+    const refs = (ids: (string | undefined)[]) => settings.harness !== 'antigravity' ? [] : ids
+      .map((id, i) => placeReference(this.images, id, this.inboxDir, `${imageBase}-ref${i}`)).filter((x): x is string => !!x);
+    let target: ImageTarget, label: string, brief: Omit<ImageBrief, 'harness' | 'outBase' | 'style' | 'note'>;
+    const { card } = s;
+    if (p.target === 'card') {
+      target = { kind: 'card' };
+      label = '生成角色头像';
+      brief = { subject: `「${card.name}」的角色头像：胸像，面向观众，背景简洁`, aspect: '1:1', references: [],
+        material: [`【角色】${card.name}`, `【设定】${clip(card.description, 1500)}`,
+          card.personality && `【性格】${clip(card.personality, 300)}`].filter(Boolean).join('\n') };
+    } else if (p.target === 'persona') {
+      if (s.personaId === null) throw Error('这个故事没有选人设，请先在「玩家」里选一个人设再生成头像。');
+      const persona = byId(this.data.personas, s.personaId, '人设');
+      target = { kind: 'persona', personaId: persona.id };
+      label = '生成玩家头像';
+      brief = { subject: `玩家角色「${persona.name}」的头像：胸像，面向观众，背景简洁`, aspect: '1:1', references: [],
+        material: [`【角色】${persona.name}`, `【设定】${clip(persona.description || '（没有写设定，请按名字和故事气质自由发挥）', 1500)}`,
+          `【所在的故事】${card.name}：${clip(card.scenario || card.description, 300)}`].join('\n') };
+    } else if (p.target === 'floor') {
+      const i = inRange(p.floorIndex as number, 1, s.floors.length, '楼层') - 1;
+      const floor = s.floors[i];
+      target = { kind: 'floor', floorKey: floor.key, candidate: floor.activeCandidate ?? 0 };
+      label = `第 ${i + 1} 楼配图`;
+      const persona = s.personaId === null ? undefined : this.data.personas.find(x => x.id === s.personaId);
+      brief = { subject: `故事第 ${i + 1} 楼的场景插画：选这一段最有画面感的时刻`, aspect: '16:9',
+        references: refs([card.avatarImage, persona?.avatar]),
+        material: [`【角色】${card.name}：${clip(card.description, 600)}`,
+          floor.input && `【${floor.player ?? s.player}的行动】${clip(floor.input, 300)}`,
+          `【本楼正文】${clip(floor.text, 2000)}`].filter(Boolean).join('\n') };
+    } else throw Error('配图对象无效。');
+    const prompt = imageTask({ ...brief, harness: settings.harness, outBase: join(this.inboxDir, imageBase),
+      style: settings.style, note: typeof p.note === 'string' ? p.note.trim() : '' });
+    try {
+      return await this.dispatchBackground(s, 'image_gen', label, { prompt } as ExternalTask & { prompt: string },
+        { imageTarget: target, imageBase }, run, delegate);
+    } catch (error) {
+      if (this.get(s).backgroundJob?.imageBase !== imageBase) clearInbox(this.inboxDir, imageBase);
+      throw error;
+    }
+  }
+  // An image travels in chunks: a large PNG is more than one Host message once it is base64.
+  imageOpen(p: { imageId?: unknown }) {
+    const { buffer, mime } = this.images.read(p?.imageId);
+    return { ...this.downloads.begin(buffer, String(p.imageId)), mime };
+  }
+  imageClear(p: Revision & { target?: unknown; floorIndex?: number }) {
+    const s = this.idle(p);
+    if (p.target === 'card') return this.view(this.saveCardAvatar({ ...s, revision: s.revision + 1 }, undefined));
+    if (p.target === 'persona') {
+      if (s.personaId === null) throw Error('这个故事没有选人设。');
+      this.savePersonaAvatar(s.personaId, undefined);
+      return this.view(this.save({ ...this.get(s), revision: s.revision + 1 }));
+    }
+    if (p.target !== 'floor') throw Error('配图对象无效。');
+    const i = inRange(p.floorIndex as number, 1, s.floors.length, '楼层') - 1;
+    const floor = s.floors[i];
+    const index = floor.activeCandidate ?? 0;
+    const candidates = candidatesOf(floor).map((c, n) => {
+      if (n !== index) return c;
+      const { image: _, ...rest } = c;
+      return rest;
+    });
+    return this.view(this.save({ ...s, revision: s.revision + 1, floors: s.floors.map((f, n) =>
+      n === i ? activateCandidate(f, candidates, index) : f) }));
+  }
+  // An uploaded picture for the card (shared by its playthroughs) or for a persona.
+  attachAvatar(p: { id?: string; revision?: number; personaId?: string; target?: unknown }, data: string) {
+    const buffer = Buffer.from(data, 'base64');
+    if (p.target === 'persona') {
+      if (typeof p.personaId !== 'string') throw Error('请指定人设。');
+      byId(this.data.personas, p.personaId, '人设');
+      this.savePersonaAvatar(p.personaId, this.images.save(buffer));
+      return this.personaList();
+    }
+    if (p.target !== 'card' || typeof p.id !== 'string' || typeof p.revision !== 'number') throw Error('请提供存档编号和版本。');
+    const s = this.idle({ id: p.id, revision: p.revision });
+    return this.view(this.saveCardAvatar({ ...s, revision: s.revision + 1 }, this.images.save(buffer)));
+  }
+  // The agent's reply is only a receipt; the picture is the file it was told to write.
+  private finishImage(current: Story, job: BackgroundJob, raw: string) {
+    const { imageTarget: target, imageBase } = job;
+    if (!target || !imageBase || !/^img-[0-9a-f-]{36}$/.test(imageBase)) throw Error('配图任务记录不完整。');
+    const buffer = takeInbox(this.inboxDir, imageBase);
+    if (!buffer) {
+      const why = /IMAGE_FAILED[ \t]+(.+)/.exec(raw)?.[1]?.trim();
+      throw Error('配图助手没有交回图片' + (why ? '：' + [...why].slice(0, 200).join('') : '。请打开配图会话查看，或放弃本轮。'));
+    }
+    const id = this.images.save(buffer);
+    const next = { ...current, backgroundJob: undefined, revision: current.revision + 1 };
+    if (target.kind === 'card') return { story: this.saveCardAvatar(next, id), summary: '角色头像已更新。' };
+    if (target.kind === 'persona') {
+      if (this.data.personas.some(x => x.id === target.personaId)) {
+        this.savePersonaAvatar(target.personaId, id);
+        return { story: this.save(next), summary: '玩家头像已更新。' };
+      }
+      return { story: this.save(next), summary: '人设已被删除，这张头像没有保存。' };
+    }
+    const i = next.floors.findIndex(f => f.key === target.floorKey);
+    const floor = next.floors[i];
+    if (!floor || target.candidate >= candidatesOf(floor).length)
+      return { story: this.save(next), summary: '那一楼已经不在了，这张配图没有保存。' };
+    const candidates = candidatesOf(floor).map((c, n) => n === target.candidate ? { ...c, image: id } : c);
+    next.floors = next.floors.map((f, n) => n === i ? activateCandidate(f, candidates, f.activeCandidate ?? 0) : f);
+    return { story: this.save(next), summary: `第 ${i + 1} 楼的配图已生成。` };
+  }
+  async syncBackground(p: Ref) {
+    const started = performance.now(), run = rpcRunner(this.run);
+    const s = this.get(p), job = s.backgroundJob;
+    if (!job || this.activeStops.has(job.key)) return { view: this.view(s) };
+    if (job.stopping) throw Error('停止结果未确认，请重试停止或放弃本轮。');
+    let completed: Record<string, unknown> | undefined;
+    const failExternal = (reason: string): never => {
+      addons.logExternalFailure(this.dir, s, job, reason);
+      this.save({ ...s, backgroundJob: undefined });
+      this.externalRuns.take(job.key);
+      throw Error(reason);
+    };
+    const complete = (current: Story, req: BackgroundJob, raw: string) => {
+      // A bad model response is terminal. Disk errors must leave the result available for retry.
+      function apply<T>(fn: () => T): T {
+        if (req.executor !== 'external_api') return fn();
+        try { return fn(); }
+        catch { return failExternal('外部模型返回的分析结果格式无效，请检查提示词后重试。'); }
+      }
+      const executor = req.executor === 'external_api' ? req.executor : req.directorMode;
+      if (Buffer.byteLength(raw) > REPLY_LIMIT) throw Error('结果超过 256 KiB，未写入。');
+      if (req.kind === 'image_gen') {
+        const { story, summary } = this.finishImage(current, req, raw);
+        completed = { kind: req.kind, label: req.label, summary };
+        this.removeHandoff(req);
+        this.collectImages();
+        return story;
+      }
+      const next = { ...current, backgroundJob: undefined, revision: current.revision + 1 };
+      const { kind, label, targetOrdinal, sheetUids, inputHash, taskId, presetId } = req;
+      if (kind === 'qrf_plan' && inputHash) {
+        next.pendingPlotPlan = apply(() => addons.finishQrfOutput(current, raw, inputHash));
+        completed = { kind, label, recalledCodes: next.pendingPlotPlan.recalledCodes, summary: '剧情细纲已就绪。' };
+      } else if (kind === 'table_fill' && targetOrdinal && sheetUids?.length) {
+        const db = this.table(current);
+        if (db.lastJob?.key !== req.key) {
+          const result = apply(() => addons.applyTableFillOutput(db, raw, targetOrdinal, sheetUids, executor,
+            current.tableDbConfig.specialIndexLockEnabled));
+          db.lastJob = { key: req.key, result };
+          addons.writeTableDbState(this.dir, db);
+        }
+        completed = { kind, label, ...db.lastJob.result };
+      } else if (kind === 'ruby_analyze' && taskId !== undefined && presetId && targetOrdinal !== undefined) {
+        const archive = this.archive(current);
+        if (archive.lastJob?.key !== req.key) {
+          const task = addons.rubyTask(current, taskId, presetId);
+          const result = apply(() => addons.applyRubyOutput(current, archive, task, raw, targetOrdinal, executor));
+          archive.lastJob = { key: req.key, result };
+          addons.writeAnalyzerState(this.dir, archive);
+        }
+        completed = { kind, label, ...archive.lastJob.result };
+      } else throw Error('后台任务记录不完整。');
+      const saved = this.save(next);
+      if (req.executor === 'external_api') this.externalRuns.take(req.key);
+      else this.removeHandoff(req);
+      return saved;
+    };
+    if (job.executor === 'external_api') {
+      const result = this.externalRuns.peek(job.key);
+      if (!result) throw Error('外部分析任务已中断或结果已过期，请放弃本轮后重试。');
+      if (result.status === 'running') return { view: this.view(s) };
+      if (result.status === 'failed') return failExternal(result.error);
+      const saved = complete(s, job, result.text);
+      return { view: this.view(saved), completed };
+    }
+    const story = await this.syncDirector(p, job, run, started, complete);
+    return { view: this.view(story), ...(completed && { completed }) };
+  }
+  async stopBackground(p: Ref & { key: string }) {
+    const s = this.get(p), job = s.backgroundJob;
+    if (!job || job.key !== p.key) throw Error('后台任务已更新。');
+    if (job.executor === 'external_api') return this.forgetBackground(p);
+    if (this.activeStops.has(job.key)) throw Error('正在停止后台任务。');
+    const stopping = this.saveRequest(s, { ...job, stopping: true });
+    this.activeStops.add(job.key);
+    try { return await this.stopDirector(stopping, rpcRunner(this.run)); }
+    finally { this.activeStops.delete(job.key); }
+  }
+  async discardBackground(p: Ref & { key: string }) {
+    const job = this.get(p).backgroundJob;
+    if (!job || job.key !== p.key) throw Error('后台任务已更新。');
+    if (job.executor === 'external_api') return this.forgetBackground(p);
+    // Try to stop a verified live turn. Explicit discard must also work after a lost receipt or failed stop.
+    if (!job.stopping) {
+      try { return await this.stopBackground(p); }
+      catch {
+        if (this.get(p).backgroundJob?.key !== p.key) return this.get(p);
+      }
+    }
+    return this.forgetBackground(p);
+  }
+  private forgetBackground(p: Ref & { key: string }) {
+    const s = this.get(p), job = s.backgroundJob;
+    if (!job || job.key !== p.key) throw Error('后台任务已更新。');
+    if (job.executor === 'external_api') this.externalRuns.abort(job.key);
+    const saved = this.save({ ...s, backgroundJob: undefined });
+    if (job.executor !== 'external_api') this.removeHandoff(job);
+    return saved;
+  }
+
+  getTableDb(p: Ref) {
+    return addons.tableDbWirePayload(this.table(this.get(p)));
+  }
+  private saveTable(next: Story, db: ReturnType<typeof addons.readTableDbState>) {
+    const previous = this.table(this.get(next));
+    addons.writeTableDbState(this.dir, db);
+    try { this.save(next); }
+    catch (error) {
+      addons.writeTableDbState(this.dir, previous);
+      throw error;
+    }
+    return { view: this.view(next), tabledb: addons.tableDbWirePayload(db) };
+  }
+  editTable(p: Revision & addons.RowEdit, op: Parameters<typeof addons.editTable>[1]) {
+    const s = this.idle(p), db = this.table(s);
+    const rowId = addons.editTable(db, op, p, s.tableDbConfig.specialIndexLockEnabled);
+    return { rowId, ...this.saveTable({ ...s, revision: s.revision + 1 }, db) };
+  }
+  exportTemplate(p: Ref & { includeDataRows?: boolean }) {
+    const db = this.table(this.get(p));
+    const json = addons.exportTemplate(db, p.includeDataRows === undefined ? false : flag(p.includeDataRows));
+    return { json, filename: 'TableDB.json', bytes: Buffer.byteLength(json) };
+  }
+  replaceTable(p: Revision & { json?: string; name?: string; useDefault?: boolean; confirmOverwrite?: boolean }, reset: boolean) {
+    const s = this.idle(p), current = this.table(s);
+    const keep = reset && p.useDefault !== undefined && !flag(p.useDefault);
+    const json = reset ? (keep ? s.tableDbConfig.customTemplateJson ?? '' : '') : editedText(p.json ?? '', 768, '模板');
+    const name = reset ? (keep ? s.tableDbConfig.customTemplateName : '') : p.name?.trim() ?? '';
+    const db = addons.newTableDb(s, json, name);
+    if (Buffer.byteLength(db.templateName) > 512) throw Error('模板名过长。');
+    const info = { templateName: db.templateName, sheetCount: db.sheetOrder.length };
+    if (addons.hasTableDbDataToProtect(current) && p.confirmOverwrite !== true)
+      return { needsConfirm: true as const, stats: addons.tableDbStats(current), ...info };
+    const tableDbConfig = { ...s.tableDbConfig, customTemplateJson: json ? addons.exportTemplate(db) : '',
+      customTemplateName: json ? db.templateName : '' };
+    const next = { ...s, revision: s.revision + 1, tableDbConfig, pendingPlotPlan: undefined };
+    return { needsConfirm: false as const, ...info, ...this.saveTable(next, db) };
+  }
+  rollbackTable(p: Revision & { ordinal: number }) {
+    const s = this.idle(p), db = this.table(s);
+    const result = addons.rollbackTable(db, inRange(p.ordinal, 0, addons.currentStoryOrdinal(s, this.opening(s)), '楼层'));
+    return { ...result, ...this.saveTable({ ...s, revision: s.revision + 1 }, db) };
+  }
+
+  getAnalyzer(p: Ref) {
+    const s = this.get(p);
+    return addons.analyzerWirePayload(s, this.archive(s));
+  }
+  analyzerConfig(p: Revision & { json?: string }, clear: boolean) {
+    const s = this.idle(p);
+    const next = { ...s, revision: s.revision + 1, analyzerSettings: { ...s.analyzerSettings, activePresetId: '' } };
+    if (clear) delete next.customAnalyzerConfig;
+    else {
+      const raw = JSON.parse(editedText(p.json ?? '', 512, 'RUBY 配置'));
+      const config = normalizeAnalyzerConfigData(raw?.RubyAnalyzer ?? raw?.rubyAnalyzer ?? raw?.periodicAnalyzer ?? raw);
+      if (!config || jsonBytes(config) > 512 * 1024) throw Error('RUBY 配置无效或过大。');
+      next.customAnalyzerConfig = config;
+    }
+    return this.save(next);
+  }
+  private saveAnalyzer(s: Story, state: addons.AnalyzerState) {
+    const previous = this.archive(s);
+    addons.writeAnalyzerState(this.dir, state);
+    const next = { ...s, revision: s.revision + 1 };
+    try { this.save(next); }
+    catch (error) {
+      addons.writeAnalyzerState(this.dir, previous);
+      throw error;
+    }
+    return { view: this.view(next), analyzer: addons.analyzerWirePayload(next, state) };
+  }
+  editAnalyzer(p: Revision & { uid: string | number; enabled?: boolean }, remove: boolean) {
+    const s = this.idle(p), state = this.archive(s);
+    const entries = state.chatLorebook.entries, index = entries.findIndex(e => e.uid === String(p.uid));
+    if (index < 0) throw Error('档案条目不存在。');
+    if (remove) entries.splice(index, 1);
+    else entries[index].enabled = p.enabled === undefined ? !entries[index].enabled : flag(p.enabled);
+    return this.saveAnalyzer(s, state);
+  }
+  rollbackAnalyzer(p: Revision & { ordinal?: number; snapshotId?: string }) {
+    const s = this.idle(p), state = this.archive(s);
+    if (p.ordinal !== undefined) inRange(p.ordinal, 0, addons.currentStoryOrdinal(s, this.opening(s)), '楼层');
+    const index = p.snapshotId === undefined ? undefined : state.snapshots.findIndex(snap => snap.id === p.snapshotId);
+    addons.rollbackAnalyzer(s, state, p.ordinal, index);
+    return this.saveAnalyzer(s, state);
+  }
+
+  private removeHandoff(req: Directed) {
+    if (typeof req.key !== 'string' || !THREAD_ID.test(req.key) ||
+        !lstatSync(this.handoffDir, { throwIfNoEntry: false })?.isDirectory()) return;
+    if (req.handoffFile === req.key + '.md') rmSync(join(this.handoffDir, req.handoffFile), { force: true });
+    if (req.outputFile === req.key + '.out.md') rmSync(join(this.handoffDir, req.outputFile), { force: true });
+    if ('kind' in req && req.imageBase && /^img-[0-9a-f-]{36}$/.test(req.imageBase)) clearInbox(this.inboxDir, req.imageBase);
+  }
+  private readSubagentOutput(req: Directed) {
+    if (typeof req.key !== 'string' || !THREAD_ID.test(req.key) || req.outputFile !== req.key + '.out.md' ||
+        !lstatSync(this.handoffDir, { throwIfNoEntry: false })?.isDirectory())
+      throw Error('原生子代理输出文件路径无效。');
+    const path = join(this.handoffDir, req.outputFile);
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (!info) throw Error(NO_SUBAGENT_OUTPUT);
+    if (!info.isFile() || info.nlink !== 1) throw Error('原生子代理输出必须是普通文件，不允许符号链接或硬链接。');
+    if (info.size > REPLY_LIMIT) throw Error('结果超过 256 KiB，未写入。');
+    // Recheck the opened inode and bound reads even if the output changes after lstat.
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size)
+        throw Error('原生子代理输出文件已变更，请重试。');
+      const buffer = Buffer.alloc(info.size + 1);
+      let length = 0;
+      while (length < buffer.length) {
+        const count = readSync(fd, buffer, length, buffer.length - length, length);
+        if (!count) break;
+        length += count;
+      }
+      const after = fstatSync(fd);
+      if (length !== info.size || after.nlink !== 1 || after.size !== info.size || after.ctimeMs !== info.ctimeMs) throw Error('原生子代理输出文件已变更，请重试。');
+      const text = buffer.toString('utf8', 0, length);
+      if (!text.trim()) throw Error(NO_SUBAGENT_OUTPUT);
+      return text;
+    } finally {
+      closeSync(fd);
+    }
+  }
+  private async readPending(req: Pending, run: Runner) {
+    const reply=await run(['thread','read',req.thread]);
+    check(reply,req.harness,req.thread);
+    if (reply.turn?.turnId!==req.turnId) throw Error('线程已切换回合，拒绝写入或取消。');
+    return reply;
+  }
+  async sync(p: Ref, { recoverProtectedPaths = false } = {}) {
+    const started = performance.now();
+    const run = rpcRunner(this.run);
+    const s = this.get(p), req = s.pending;
+    if (!req) return s;
+    if (req.stopping) {
+      if (this.activeStops.has(req.key)) return s;
+      throw Error('停止结果未确认，请重试停止或放弃本轮。');
+    }
+    // A lost director ack is recoverable by task name / turn key without replaying the send.
+    if (req.dispatchKind === 'director') return this.syncDirector(p, req, run, started);
+    if (!req.turnId) throw Error('未收到发送回执，请先检查原线程，必要时放弃本轮。');
+    const reply = await this.readPending(req, run);
+    // Reference cleanup keeps the pending object. Stop, discard and commit replace it.
+    const current = this.get(p);
+    if (current.pending !== req) return current;
+    if (reply.pendingQuestions?.length) {
+      if (req.blockedReason === 'approval') return current;
+      return this.save({ ...current, pending: { ...req, blockedReason: 'approval' } });
+    }
+    if (req.blockedReason && (reply.status === 'running' || reply.status === 'completed')) {
+      const { blockedReason, ...pending } = req;
+      this.save({ ...current, pending });
+    }
+    if (reply.status === 'running') return this.get(p);
+    if (reply.status!=='completed' || reply.turn?.status!=='completed' ||
+        reply.result?.availability!=='available' || !reply.result.text?.trim()) throw Error('未取得成功的最终正文，未写入。');
+    return this.completeTurn(current, req, req.thread, req.turnId, reply.result.text, recoverProtectedPaths);
+  }
+  private async readDirector(req: Directed, run: Runner) {
+    const thread = directorId(req);
+    const reply = await run(['thread', 'read', thread]);
+    check(reply, 'kind' in req ? req.directorHarness ?? req.harness : req.directorHarness ?? target(reply.harnessId ?? ''), thread);
+    if (req.directorMode === 'subagent' && req.directorTurnId && reply.turn?.turnId &&
+        req.directorTurnId !== reply.turn.turnId) throw Error('导演会话已切换回合，拒绝写入或取消。');
+    return reply;
+  }
+  private async readWriter(req: Directed, run: Runner) {
+    const thread = req.writerThread;
+    if (!thread || thread === req.directorThread || ('thread' in req && thread === req.thread) || !THREAD_ID.test(thread))
+      throw Error('写手线程无效。');
+    const reply = await run(['thread', 'read', thread]);
+    check(reply, req.harness, thread);
+    if (req.writerTurnId && reply.turn?.turnId && req.writerTurnId !== reply.turn.turnId)
+      throw Error('写手线程已切换回合，拒绝写入或取消。');
+    if ('kind' in req && reply.status === 'completed' && !reply.turn?.turnId)
+      throw Error('分析线程缺少完成回合，拒绝写入。');
+    return reply;
+  }
+  private saveRequest(s: Story, req: Directed) {
+    return this.save('kind' in req ? { ...s, backgroundJob: req } : { ...s, pending: req });
+  }
+  private pollStatus(s: Story, req: Directed, reply: Reply) {
+    const approval = !!reply.pendingQuestions?.length;
+    if (('kind' in req ? s.backgroundJob : s.pending) === req && approval === !!req.blockedReason) return s;
+    const { blockedReason, ...pending } = req;
+    return this.saveRequest(s, approval ? { ...pending, blockedReason: 'approval' } : pending);
+  }
+  private async syncDirector(p: Ref, req: Directed, run: Runner, started: number,
+    completeBackground?: (s: Story, job: BackgroundJob, raw: string) => Story) {
+    const field = 'kind' in req ? 'backgroundJob' : 'pending';
+    if (req.directorMode === 'subagent') {
+      const director = await this.readDirector(req, run);
+      const current = this.get(p);
+      if (current[field] !== req) return current;
+      const story = this.pollStatus(current, req, director);
+      if (director.pendingQuestions?.length || director.status === 'running') return story;
+      // The director turn itself may have completed while reporting a failed native writer.
+      const receipt = /^\[TAVERN_SUBAGENT_DONE\][ \t]+turnKey=(\S+)[ \t]+status=(completed|failed)\b/m
+        .exec(director.result?.text ?? '');
+      if (director.status !== 'completed' || director.turn?.status !== 'completed' || !director.turn.turnId ||
+          ('kind' in req && !receipt) || (receipt && (receipt[1] !== req.key || receipt[2] === 'failed')))
+        throw Error('原生子代理执行未完成，未写入。请打开导演会话查看或放弃本轮。');
+      const rawText = this.readSubagentOutput(req);
+      return 'kind' in req ? completeBackground!(story, req, rawText) : this.completeTurn(story, req, directorId(req), director.turn.turnId, rawText, true);
+    }
+    if (req.stage === 'dispatching') {
+      const [director, list] = await Promise.all([this.readDirector(req, run), listChildren(req, run)]);
+      const current = this.get(p);
+      if (current[field] !== req) return current;
+      // Watch notifications can advance the director turn before the first poll.
+      const writer = dispatchedWriter(req, list, director);
+      if (!writer) {
+        if (director.pendingQuestions?.length || director.status === 'running') return this.pollStatus(current, req, director);
+        throw Error('酒馆导演未能派发写手子会话，请打开导演会话查看或放弃本轮。');
+      }
+      const { blockedReason, ...pending } = req;
+      req = { ...pending, stage: 'writing', writerThread: writer.writerThread,
+        ...(writer.writerTurnId && { writerTurnId: writer.writerTurnId }) };
+      const writing = this.saveRequest(current, req);
+      if (performance.now() - started > RPC_BUDGET_MS - 1000) return writing;
+    }
+    const reply = await this.readWriter(req, run);
+    const current = this.get(p);
+    if (current[field] !== req) return current;
+    if (!req.writerTurnId && reply.turn?.turnId) req = { ...req, writerTurnId: reply.turn.turnId };
+    const story = this.pollStatus(current, req, reply);
+    if (reply.pendingQuestions?.length || reply.status === 'running') return story;
+    if (reply.status !== 'completed' || reply.turn?.status !== 'completed' || !req.writerTurnId ||
+        reply.result?.availability !== 'available' || !reply.result.text?.trim())
+      throw Error('写手子会话未返回有效正文，未写入。请打开写手会话查看或放弃本轮。');
+    return 'kind' in req ? completeBackground!(story, req, reply.result.text) :
+      this.completeTurn(story, req, req.writerThread!, req.writerTurnId, reply.result.text, true);
+  }
+  private completeTurn(current: Story, req: Pending, thread: string, turnId: string, rawText: string,
+    recoverProtectedPaths: boolean) {
+    if (Buffer.byteLength(rawText) > REPLY_LIMIT) throw Error('结果超过 256 KiB，未写入。');
+    const directed = req.dispatchKind === 'director';
+    const { key, harness, input, matchedLoreCount, mode = 'append', startedAt, player = current.player } = req;
+    const turn: Turn = { key, harness, thread, turnId, input, player, ...writerMetadata(req),
+      ...(matchedLoreCount === undefined ? {} : { matchedLoreCount }),
+      ...(startedAt === undefined ? {} : { durationMs: Math.max(0, Date.now() - startedAt) }) };
+    const next = { ...current, pending: undefined, revision: current.revision + 1,
+      bindings: directed ? current.bindings : { ...current.bindings, [harness]: { thread, cursor: turnId } } };
+    let saved: Story;
+    try {
+      const floors = completedFloors(current, mode, { ...turn, startedAt }, rawText);
+      saved = this.saveFloors({ ...next, floors }, mode === 'regenerate' ? floors.length - 1 : undefined);
+    } catch (error) {
+      if (!(error instanceof FloorError) || !/<\/?update(?:variable)?\b/i.test(rawText)) throw error;
+      // Direct Studio callers can still retry a rejected read-only write on the same turn.
+      if (error.protectedPath && !recoverProtectedPaths) throw error;
+      const draft: Draft = { ...turn, mode, rawText, proseText: stripUpdates(rawText), reason: error.message,
+        ...(directed && { dispatchKind: 'director' }) };
+      saved = this.save({ ...next, draft });
+    }
+    // The native output is the only copy until a floor or recoverable draft is durable.
+    if (directed) this.removeHandoff(req);
+    return saved;
+  }
+  private currentDraft(p: Revision) {
+    const story = this.get(p);
+    if (story.pending || !story.draft || story.revision !== p.revision) throw Error('草稿不存在或存档已更新，请刷新。');
+    return { story, draft: story.draft };
+  }
+  commitDraft(p: Revision & { text: string; ignoreUpdate?: boolean }) {
+    const { story, draft } = this.currentDraft(p);
+    if (typeof p.text !== 'string' || !p.text.trim() || Buffer.byteLength(p.text) > REPLY_LIMIT)
+      throw Error('草稿不能为空或超过 256 KiB。');
+    const { mode, rawText, proseText, reason, dispatchKind, ...turn } = draft;
+    const floors = completedFloors(story, mode, turn, p.text, p.ignoreUpdate === true);
+    const next = { ...story, floors, draft: undefined, pendingPlotPlan: undefined, revision: story.revision + 1 };
+    checkedResponse(this.view(next));
+    return this.saveFloors(next, mode === 'regenerate' ? floors.length - 1 : undefined);
+  }
+  discardDraft(p: Revision) {
+    const { story, draft } = this.currentDraft(p);
+    const bindings = { ...story.bindings };
+    if (draft.dispatchKind !== 'director' && !draft.writerThread) delete bindings[draft.harness];
+    return this.save({ ...story, bindings, draft: undefined, revision: story.revision + 1 });
+  }
+  private async stopDirector(stopping: Story, run: Runner) {
+    const req = stopping.backgroundJob ?? stopping.pending!;
+    const active = () => this.get(stopping)['kind' in req ? 'backgroundJob' : 'pending'] === req;
+    const cancel = async (reply: Reply, turnId?: string) => {
+      if (!active() || reply.status !== 'running') return;
+      if (!turnId || reply.turn?.status !== 'running' || reply.turn.turnId !== turnId)
+        throw Error('未确认活动回合，请查看原线程。');
+      const ack = await run(['thread', 'cancel', reply.threadId!]);
+      check(ack, target(reply.harnessId!), reply.threadId!);
+      if (!ack.cancelled || ack.turnId !== turnId) throw Error('未确认停止，请查看原线程。');
+    };
+    const stopCurrentDirector = async () => {
+      if (!active()) return;
+      const director = await this.readDirector(req, run);
+      if (req.directorTurnId && director.turn?.turnId === req.directorTurnId) await cancel(director, req.directorTurnId);
+    };
+    if (req.directorMode === 'subagent') {
+      await stopCurrentDirector();
+    } else if ('kind' in req && req.stage === 'dispatching') {
+      const [director, list] = await Promise.all([this.readDirector(req, run), listChildren(req, run)]);
+      const child = dispatchedWriter(req, list, director);
+      if (child && active()) {
+        const writer = await this.readWriter({ ...req, ...child }, run);
+        await cancel(writer, child.writerTurnId ?? writer.turn?.turnId);
+      }
+      if (req.directorTurnId && director.turn?.turnId === req.directorTurnId) await stopCurrentDirector();
+    } else if (req.stage === 'writing') {
+      const writer = await this.readWriter(req, run);
+      await cancel(writer, req.writerTurnId ?? writer.turn?.turnId);
+    } else {
+      const child = listedWriter(req, await listChildren(req, run));
+      if (child && active()) {
+        const writer = await this.readWriter({ ...req, writerThread: child.threadId, writerTurnId: child.turnId }, run);
+        await cancel(writer, child.turnId ?? writer.turn?.turnId);
+      }
+      await stopCurrentDirector();
+    }
+    if (!active()) return this.get(stopping);
+    const ref = { id: stopping.id, key: req.key };
+    return 'kind' in req ? this.forgetBackground(ref) : this.discard(ref);
+  }
+  async stop(p:{id:string;key?:string}) {
+    const run = rpcRunner(this.run);
+    const s = this.get(p), req = s.pending;
+    if (!req) return s;
+    if (p.key && p.key!==req.key) throw Error('回合已更新。');
+    if (!req.turnId && req.dispatchKind !== 'director') throw Error('未收到发送回执，请先检查原线程，必要时放弃本轮。');
+    if (this.activeStops.has(req.key)) throw Error('正在停止本轮。');
+    // Fence in-flight polls before the first await. An uncertain cancellation stays fenced on restart.
+    const stopping = this.save({...s, pending:{...req, stopping:true}});
+    this.activeStops.add(req.key);
+    try {
+      if (req.dispatchKind === 'director') return await this.stopDirector(stopping, run);
+      const reply = await this.readPending(req, run);
+      if (this.get(p).pending !== stopping.pending) return this.get(p);
+      if (reply.status === 'running') {
+        // Host 0.47.1 cancels by thread only. Check the active turn before dispatch and verify the receipt.
+        if (reply.turn?.status !== 'running') throw Error('未确认活动回合，请查看原线程。');
+        const ack = await run(['thread', 'cancel', req.thread]);
+        check(ack, req.harness, req.thread);
+        if (!ack.cancelled || ack.turnId !== req.turnId) throw Error('未确认停止，请查看原线程。');
+      }
+      return this.discard({id:p.id,key:req.key});
+    } finally {
+      this.activeStops.delete(req.key);
+    }
+  }
+  discard(p:{id:string;key:string}) {
+    const s=this.get(p);
+    if (!s.pending || s.pending.key!==p.key) throw Error('回合已更新。');
+    if (s.pending.dispatchKind === 'director') {
+      this.removeHandoff(s.pending);
+      return this.save({ ...s, pending: undefined });
+    }
+    const bindings={...s.bindings};
+    delete bindings[s.pending.harness];
+    return this.save({...s,bindings,pending:undefined});
+  }
+  private saveFloors(next: Story, unchangedCount?: number) {
+    const saved = { ...next, pendingPlotPlan: undefined };
+    if (unchangedCount === undefined) return this.save(saved);
+    const prefix = { ...saved, floors: saved.floors.slice(0, unchangedCount) };
+    addons.syncAddonsAfterFloorChange(this.dir, prefix, this.opening(prefix), () => this.save(saved));
+    return saved;
+  }
+  undo(p:Selection) {
+    const s=this.idle(p);
+    if (!s.floors.length) throw Error('无可回滚的楼层。');
+    return this.rollback({ ...p, keepFloors: s.floors.length - 1 });
+  }
+  rollback(p: Revision & { keepFloors: number }) {
+    const s = this.idle(p);
+    const count = inRange(p.keepFloors, 0, s.floors.length - 1, '回滚楼层');
+    return this.saveFloors({ ...s, revision: s.revision + 1, floors: s.floors.slice(0, count), bindings: {} }, count);
+  }
+  private replaceFloor(s: Story, index: number, floor: Floor, bindings: Story['bindings'] = {}) {
+    const floors = s.floors.slice();
+    floors[index] = floor;
+    const next = { ...s, revision: s.revision + 1, floors, bindings };
+    return bindings === s.bindings ? this.save(next) : this.saveFloors(next, index);
+  }
+  editFloor(p: Revision & { floorIndex: number; input: string; text: string }) {
+    const s = this.idle(p);
+    const i = inRange(p.floorIndex, 1, s.floors.length, '楼层') - 1;
+    const floor = s.floors[i];
+    const input = editedText(p.input, 64, '行动');
+    const body = narrative(editedText(p.text, 200, '正文'));
+    const index = floor.activeCandidate ?? 0;
+    const candidates = candidatesOf(floor).slice();
+    candidates[index] = { ...candidates[index], ...body };
+    return this.replaceFloor(s, i, activateCandidate({ ...floor, input }, candidates, index));
+  }
+  selectCandidate(p: Revision & { floorIndex: number; candidateIndex: number }) {
+    const s = this.idle(p);
+    const i = inRange(p.floorIndex, 1, s.floors.length, '楼层') - 1;
+    const floor = s.floors[i];
+    const candidates = candidatesOf(floor);
+    const index = inRange(p.candidateIndex, 0, candidates.length - 1, '候选序号');
+    return this.replaceFloor(s, i, activateCandidate(floor, candidates, index));
+  }
+  patchState(p: Revision & { state: Story['initState'] }) {
+    const s = this.idle(p);
+    const state = checkedState(p.state);
+    const floor = s.floors.at(-1);
+    if (!floor) {
+      const next = { ...s, revision: s.revision + 1, initState: state };
+      this.checkInitialView(next, this.data);
+      return this.save(next);
+    }
+    const index = floor.activeCandidate ?? 0;
+    const candidates = candidatesOf(floor).slice();
+    candidates[index] = { ...candidates[index], state };
+    return this.replaceFloor(s, s.floors.length - 1, activateCandidate(floor, candidates, index), s.bindings);
+  }
+}
+
+interface Context {
+  dataDir: string;
+  handle(method:string,handler:(params:unknown)=>unknown):void;
+}
+
+// Display depth counts messages, the latest at 0, as SillyTavern's message formatting does.
+const floorMessages = (f: Floor) => 1 + Number(!!f.input);
+
+// The floors before `end` (0-based, exclusive) as the reader shows them, newest first until the
+// budget runs out; the newest one always fits, so every page makes progress.
+function floorItems(s: Story, scripts: RegexScript[], persona: string, end: number, budget = 640 * 1024 - 2) {
+  let depth = s.floors.slice(end).reduce((n, f) => n + floorMessages(f), 0);
+  const floors = [];
+  let hasRich = false;
+  for (let i = end - 1; i >= 0; i--) {
+    const floor = s.floors[i];
+    const { text, input, harness, matchedLoreCount, durationMs, memorySummary } = floor;
+    const display = renderDisplayText(text, scripts, macroContext(s, persona, undefined, i + 1), {
+      depth, richDisplay: s.richDisplayEnabled,
+    });
+    depth += floorMessages(floor);
+    const candidates = candidatesOf(floor).map((c, index) => ({ index, harness: c.harness,
+      ...(c.imported && { imported: true }), ...writerMetadata(c),
+      ...(c.durationMs === undefined ? {} : { durationMs: c.durationMs }),
+      ...(c.matchedLoreCount === undefined ? {} : { matchedLoreCount: c.matchedLoreCount }),
+    }));
+    // Imported reasoning sits beside the text; a reply's own thought tags are found in it.
+    const thinking = [floor.reasoning, display.thinking].filter(Boolean).join('\n\n');
+    const item = { text, input, harness, index: i + 1, ...display, ...(thinking && { thinking }),
+      ...(floor.image && { image: floor.image }),
+      ...(floor.imported && { imported: true }), ...writerMetadata(floor),
+      ...(floor.player === undefined ? {} : { player: floor.player }),
+      candidateIndex: floor.activeCandidate ?? 0, candidateCount: candidates.length, candidates,
+      ...(memorySummary === undefined ? {} : { memorySummary }),
+      ...(matchedLoreCount === undefined ? {} : { matchedLoreCount }),
+      ...(durationMs === undefined ? {} : { durationMs }) };
+    budget -= jsonBytes(item) + (floors.length ? 1 : 0);
+    if (budget < 0 && floors.length) break;
+    if (display.hasRichBlocks) hasRich = true;
+    floors.unshift(item);
+  }
+  return { floors, hasRich };
+}
+
+// Keep the card, previous MVU snapshots and long archives out of the 2 MiB Host IPC channel.
+function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbState> | null = null,
+  archive: addons.AnalyzerState | null = null) {
+  const { customTemplateJson, ...tableDbConfig } = s.tableDbConfig;
+  const { preset, persona, books, globalRegex } = resources(s, data);
+  const scripts = resolveRegexScripts(globalRegex, preset, s.card);
+  const opening = renderOpening(s, persona, books);
+  const openingDisplay = renderDisplayText(opening, scripts, macroContext(s, persona, undefined, 0), {
+    richDisplay: s.richDisplayEnabled, depth: s.floors.reduce((n, f) => n + floorMessages(f), 0),
+    supplyStatusPlaceholder: false,
+  });
+  const { floors, hasRich } = floorItems(s, scripts, persona, s.floors.length);
+  const hasRichDisplay = !!openingDisplay.hasRichBlocks || hasRich;
+  const { card } = s;
+  const embedded = card.embeddedLorebook;
+  const personaAvatar = s.personaId === null ? undefined : data.personas.find(x => x.id === s.personaId)?.avatar;
+  return {
+    id: s.id, name: card.name, opening, player: s.player, revision: s.revision,
+    ...(card.avatarImage && { avatarImage: card.avatarImage }),
+    ...(personaAvatar && { personaAvatar }),
+    dispatchMode: s.dispatchMode, writerRole: s.writerRole, writerModels: s.writerModels,
+    directorMode: s.directorMode, subagentTier: s.subagentTier,
+    sensitiveFilterConfig: s.sensitiveFilterConfig, promptPaddingConfig: s.promptPaddingConfig,
+    chatVariables: s.chatVariables,
+    ejsEnabled: s.ejsEnabled, richDisplayEnabled: s.richDisplayEnabled, hasRichDisplay,
+    backgroundExecutor: s.backgroundExecutor, richBridgeEnabled: s.richBridgeEnabled, ...helperView(s, data, preset),
+    ...(openingDisplay.displaySegments ? { openingSegments: openingDisplay.displaySegments } : {}),
+    cardId: s.cardId, playthroughName: s.playthroughName, preferredHarness: s.preferredHarness,
+    memoryLongTermMode: s.memoryLongTermMode, tableDbConfig, tableDbSummary: addons.tableDbStats(db),
+    plotPlannerConfig: s.plotPlannerConfig, analyzerSettings: s.analyzerSettings,
+    analyzerSummary: addons.analyzerSummary(s, archive), dueBackground: addons.computeDueBackground(s, db, archive, opening),
+    ...(s.pendingPlotPlan && { pendingPlotPlan: s.pendingPlotPlan }),
+    ...(s.backgroundJob && { backgroundJob: s.backgroundJob }),
+    memoryEnabled: s.memoryEnabled, recentFullFloors: s.recentFullFloors,
+    bindings: s.bindings, pending: s.pending ?? null, draft: s.draft ?? null,
+    floors, state: s.floors.at(-1)?.state ?? s.initState,
+    totalFloors: s.floors.length, personaId: s.personaId, personaDescription: persona,
+    greetingIndex: s.greetingIndex, greetingCount: 1 + (card.alternateGreetings?.length ?? 0),
+    presetId: s.presetId, lorebookIds: s.lorebookIds, authorsNote: s.authorsNote,
+    authorsNoteEnabled: s.authorsNoteEnabled, authorsNoteDepth: s.authorsNoteDepth,
+    authorsNoteRole: s.authorsNoteRole, authorsNoteInterval: s.authorsNoteInterval,
+    embeddedLorebook: embedded ? {
+      name: embedded.name, entryCount: embedded.entries.length, enabled: s.embeddedLorebookEnabled,
+    } : null,
+    cardMeta: {
+      hasEjs: hasEjsInStory(s, data, { tableDbState: db, rubyLorebook: archive?.chatLorebook }),
+      hasSystemPrompt: !!card.systemPrompt, hasPostHistory: !!card.postHistoryInstructions,
+      regexCount: card.regexScripts?.length ?? 0,
+    },
+  };
+}
+
+export function activate(ctx: Context) {
+  const studio = new Studio(ctx.dataDir);
+  function register<T, R>(method: string, fn: (p: T) => R, project?: (value: R) => unknown) {
+    ctx.handle(method, p => {
+      const value = fn.call(studio, p as T);
+      const result = project ? project(value) : value;
+      return result instanceof Promise ? result.then(checkedResponse) : checkedResponse(result);
+    });
+  }
+  // A large story and a large detail pane may fit separately but exceed the combined IPC limit.
+  // The reader re-fetches a missing pane through its dedicated get RPC.
+  function detailResponse<T extends { view: unknown; analyzer?: unknown; tabledb?: unknown; card?: unknown; lorebook?: unknown }>(result: T) {
+    if (jsonBytes(result) < IPC_LIMIT) return result;
+    const { analyzer, tabledb, card, lorebook, ...compact } = result;
+    return compact;
+  }
+  function registerStory<T extends Ref, R>(method: string, fn: (p: T) => R, project?: (value: R) => unknown) {
+    register(method, async (p: T) => {
+      await studio.ensureEjsForStory(studio.get(p));
+      const result = fn.call(studio, p);
+      return project ? project(result) : result;
+    });
+  }
+  register('library', studio.library);
+  register('externalApi.get', studio.getExternalApi);
+  register('externalApi.save', studio.saveExternalApi);
+  register('externalApi.testModels', studio.testExternalModels);
+  register('helper.list', studio.helperList);
+  register('helper.save', studio.saveHelper);
+  register('helper.toggle', studio.toggleHelper);
+  register('helper.delete', studio.deleteHelper);
+  registerStory('story.toggleCardHelper', studio.toggleCardHelper);
+  register('director.status', studio.directorStatus);
+  register('director.setup', studio.setupDirector);
+  register('available', studio.available);
+  register('catalog', studio.catalog);
+  register('tabledb.get', studio.getTableDb);
+  for (const op of ['addRow', 'updateCell', 'toggleRowLock', 'deleteRow'] as const)
+    registerStory('tabledb.' + op, (p: Revision & addons.RowEdit) => studio.editTable(p, op), detailResponse);
+  register('tabledb.exportTemplate', studio.exportTemplate);
+  const templateResult = (result: ReturnType<Studio['replaceTable']>) =>
+    result.needsConfirm ? result : detailResponse(result);
+  registerStory('tabledb.importTemplate', (p: Revision & Import & { confirmOverwrite?: boolean }) =>
+    studio.replaceTable(p, false), templateResult);
+  registerStory('tabledb.reset', (p: Revision & { useDefault?: boolean; confirmOverwrite?: boolean }) =>
+    studio.replaceTable(p, true), templateResult);
+  registerStory('tabledb.rollback', studio.rollbackTable, detailResponse);
+  register('analyzer.get', studio.getAnalyzer);
+  const analyzerResult = (s: Story) => detailResponse({ view: studio.view(s), analyzer: studio.getAnalyzer(s) });
+  registerStory('analyzer.importConfig', (p: Revision & Import) => studio.analyzerConfig(p, false), analyzerResult);
+  registerStory('analyzer.clearConfig', (p: Revision) => studio.analyzerConfig(p, true), analyzerResult);
+  registerStory('analyzer.toggleEntry', (p: Revision & { uid: string; enabled: boolean }) => studio.editAnalyzer(p, false), detailResponse);
+  registerStory('analyzer.deleteEntry', (p: Revision & { uid: string }) => studio.editAnalyzer(p, true), detailResponse);
+  registerStory('analyzer.rollback', studio.rollbackAnalyzer, detailResponse);
+  registerStory('qrf.clear', studio.clearPlan, s => studio.view(s));
+  const startResult = async (job: Promise<Story>) => {
+    const view = studio.view(await job);
+    return view.backgroundJob ? view : { skipped: true, reason: '没有到期任务。', view };
+  };
+  registerStory('tabledb.fillStart', studio.fillStart, startResult);
+  registerStory('qrf.planStart', studio.planStart, async job => studio.view(await job));
+  registerStory('analyzer.runStart', studio.runStart, startResult);
+  registerStory('bg.sync', studio.syncBackground);
+  registerStory('bg.stop', studio.stopBackground, async job => studio.view(await job));
+  registerStory('bg.discard', studio.discardBackground, async job => studio.view(await job));
+  registerStory('preview', studio.preview);
+  registerStory('previewDetail', studio.previewDetail);
+  const presetResult = (p: Preset) => ({ preset: presetSummary(p), ...studio.presetList() });
+  const lorebookResult = (b: Lorebook) => ({ lorebook: lorebookSummary(b), ...studio.lorebookList() });
+  const regexResult = (rules: Library['regexScripts']) => ({ added: rules.length, ...studio.regexList() });
+  register('preset.import', studio.importPreset, presetResult);
+  register('preset.savePrompt', (p: Ref) => studio.editPrompt(p, false), presetDetail);
+  register('preset.deletePrompt', (p: Ref) => studio.editPrompt(p, true), presetDetail);
+  register('preset.get', studio.getPreset, presetDetail);
+  register('preset.togglePrompt', studio.togglePrompt, presetDetail);
+  register('preset.delete', studio.deletePreset, () => studio.presetList());
+  register('lorebook.import', studio.importLorebook, lorebookResult);
+  register('lorebook.create', studio.createLorebook, lorebookResult);
+  for (const op of ['save', 'delete'] as const)
+    register('lorebook.' + op + 'Entry', (p: Ref & editors.EntryChange) => studio.editEntry(p, op), lorebookDetail);
+  register('lorebook.get', studio.getLorebook, lorebookDetail);
+  register('lorebook.toggleEntry', studio.toggleEntry, lorebookDetail);
+  register('lorebook.delete', studio.deleteLorebook, () => studio.lorebookList());
+  register('persona.save', studio.savePersona, persona => ({ persona, ...studio.personaList() }));
+  register('persona.activate', studio.activatePersona, () => studio.personaList());
+  register('persona.delete', studio.deletePersona, () => studio.personaList());
+  register('regex.import', studio.importRegex, regexResult);
+  register('regex.save', studio.saveRegex, rule => ({ rule, ...studio.regexList() }));
+  register('regex.toggle', studio.toggleRegex, () => studio.regexList());
+  register('regex.delete', studio.deleteRegex, () => studio.regexList());
+  register('filter.preview', studio.filterPreview);
+  for (const op of ['set', 'delete', 'clear'] as const)
+    registerStory('vars.' + op, (p: Parameters<Studio['editVars']>[0]) => studio.editVars(p, op));
+  register('card.get', studio.getCard);
+  register('card.update', studio.editCard, async result => detailResponse(await result));
+  register('card.lorebook.get', studio.getEmbedded);
+  for (const op of ['save', 'toggle', 'delete'] as const)
+    register('card.lorebook.' + op + 'Entry', (p: Revision & editors.EntryChange) => studio.editEmbedded(p, op),
+      async result => detailResponse(await result));
+
+  const uploads = new editors.Uploads();
+  register('upload.begin', uploads.begin.bind(uploads));
+  register('upload.chunk', uploads.chunk.bind(uploads));
+  register('upload.abort', uploads.abort.bind(uploads));
+  type UploadParams = Partial<Revision & Pick<Create, 'player' | 'personaId'>> &
+    { playthroughName?: string; name?: string; confirmOverwrite?: boolean; target?: 'card' | 'persona' };
+  register('upload.commit', async ({ uploadId, params = {} }: { uploadId: string; params?: UploadParams }) => {
+    const { kind, name, data } = uploads.take(uploadId);
+    if (!params || typeof params !== 'object' || Array.isArray(params)) throw Error('上传参数无效。');
+    const file = { json: data, name: params.name ?? name };
+    switch (kind) {
+      case 'card_png':
+      case 'card_json':
+        return studio.createForHost({ ...(kind === 'card_png' ? { png: data } : { json: data }),
+          player: params.player, personaId: params.personaId }, true);
+      case 'lorebook': return lorebookResult(studio.importLorebook(file));
+      case 'preset': return presetResult(studio.importPreset(file));
+      case 'regex': return regexResult(studio.importRegex(file));
+    }
+    if (kind === 'avatar' && params.target === 'persona') return studio.attachAvatar(params, data);
+    if (typeof params.id !== 'string' || typeof params.revision !== 'number') throw Error('请提供存档编号和版本。');
+    const revision = { id: params.id, revision: params.revision };
+    await studio.ensureEjsForStory(studio.get(revision));
+    switch (kind) {
+      case 'chat_jsonl':
+        return studio.importChat({ ...revision, jsonl: data, playthroughName: params.playthroughName }, true);
+      case 'story_archive':
+        return studio.importArchive({ ...revision, json: data, playthroughName: params.playthroughName }, true);
+      case 'tabledb_template':
+        return templateResult(studio.replaceTable({ ...revision, ...file, confirmOverwrite: params.confirmOverwrite }, false));
+      case 'ruby_config': return analyzerResult(studio.analyzerConfig({ ...revision, json: data }, false));
+      case 'avatar': return studio.attachAvatar({ ...revision, target: 'card' }, data);
+    }
+  });
+  register('create', studio.createForHost);
+  register('story.configure', studio.configureForHost);
+  registerStory('story.branch', studio.branch);
+  register('story.delete', studio.deleteStory);
+  registerStory('story.rollback', studio.rollback, s => studio.view(s));
+  registerStory('floor.edit', studio.editFloor, s => studio.view(s));
+  registerStory('floor.selectCandidate', studio.selectCandidate, s => studio.view(s));
+  registerStory('state.patch', studio.patchState, s => studio.view(s));
+  registerStory('story.importChat', studio.importChat);
+  registerStory('story.importArchive', studio.importArchive);
+  registerStory('story.export', studio.exportStory);
+  registerStory('floors.page', studio.floorsPage);
+  register('export.begin', studio.exportBegin);
+  register('imageGen.save', studio.imageSettings);
+  register('image.open', studio.imageOpen);
+  registerStory('image.start', studio.imageStart, async job => studio.view(await job));
+  registerStory('image.clear', studio.imageClear);
+  // A picture small enough for one Host message; larger ones arrive through upload.* as 'avatar'.
+  register('image.attach', (p: Parameters<Studio['attachAvatar']>[0] & { data?: unknown }) => {
+    if (typeof p?.data !== 'string' || Buffer.byteLength(p.data) >= IPC_LIMIT - 64 * 1024)
+      throw Error('图片过大，请使用分片上传。');
+    return studio.attachAvatar(p, p.data);
+  });
+  register('export.chunk', (p: { downloadId: string; index: number }) => studio.downloads.chunk(p));
+  register('export.abort', (p: { downloadId: string }) => studio.downloads.abort(p));
+  registerStory('draft.commit', studio.commitDraft, s => studio.view(s));
+  registerStory('draft.discard', studio.discardDraft, s => studio.view(s));
+  registerStory('sync', async (p: Ref) => studio.view(await studio.sync(p, { recoverProtectedPaths: true })));
+  for (const action of ['get','bind','start','regenerate','stop','discard','undo'] as const) {
+    registerStory(action, async (params: Selection & {key:string}) => {
+      if (action==='stop' && !params.key) throw Error('缺少回合标识。');
+      return studio.view(await studio[action](params));
+    });
+  }
+}

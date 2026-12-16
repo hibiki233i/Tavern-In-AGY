@@ -1,5 +1,5 @@
 import { extractMemorySummary } from './memory-engine.js';
-import type { StoryTurn } from './types.js';
+import type { ImportedSwipe, StoryTurn } from './types.js';
 
 export interface StChatImportOptions {
   /** Opening greetings of the target card (`[firstMessage, ...alternateGreetings]`) for #0 deduplication */
@@ -8,6 +8,8 @@ export interface StChatImportOptions {
   fallbackUserName?: string;
   /** Hard UTF-8 byte cap for raw JSONL input (default: 20 MiB) */
   maxBytes?: number;
+  /** Also return every alternative reply (`swipes`) with its own reasoning and stat_data. */
+  includeSwipes?: boolean;
 }
 
 export interface ImportedStChatResult {
@@ -28,6 +30,7 @@ interface RawStMessage {
   mes?: unknown;
   swipe_id?: unknown;
   swipes?: unknown;
+  swipe_info?: unknown;
   variables?: unknown;
   extra?: unknown;
   chat_metadata?: unknown;
@@ -73,21 +76,30 @@ function greetingsMatch(a: string, b: string): boolean {
   return prefixLen >= 24 && na.slice(0, prefixLen) === nb.slice(0, prefixLen);
 }
 
+// SillyTavern saves the opening with {{char}} / {{user}} (and the legacy <BOT> / <USER>) already
+// replaced, while a card keeps the macros. Compare against both forms.
+function greetingForms(greeting: string, names: { char?: string; user?: string }): string[] {
+  const filled = greeting
+    .replace(/\{\{char\}\}|<BOT>/gi, () => names.char ?? '{{char}}')
+    .replace(/\{\{user\}\}|<USER>/gi, () => names.user ?? '{{user}}');
+  return filled === greeting ? [greeting] : [greeting, filled];
+}
+
 function resolveOpeningGreetingIndex(
   msg: RawStMessage,
   greetings?: string[],
+  names: { char?: string; user?: string } = {},
 ): number | undefined {
   if (!greetings || greetings.length === 0) return undefined;
   const mes = typeof msg.mes === 'string' ? msg.mes : '';
   const swipeId = typeof msg.swipe_id === 'number' && Number.isInteger(msg.swipe_id) ? msg.swipe_id : undefined;
+  const matches = (i: number) => greetingForms(greetings[i], names).some((form) => greetingsMatch(mes, form));
 
-  if (swipeId !== undefined && swipeId >= 0 && swipeId < greetings.length) {
-    if (greetingsMatch(mes, greetings[swipeId])) {
-      return swipeId;
-    }
+  if (swipeId !== undefined && swipeId >= 0 && swipeId < greetings.length && matches(swipeId)) {
+    return swipeId;
   }
   for (let i = 0; i < greetings.length; i += 1) {
-    if (greetingsMatch(mes, greetings[i])) {
+    if (matches(i)) {
       return i;
     }
   }
@@ -119,7 +131,7 @@ function extractStatData(msg: RawStMessage): Record<string, unknown> | undefined
   return undefined;
 }
 
-function extractReasoning(msg: RawStMessage): string | undefined {
+function extractReasoning(msg: { extra?: unknown }): string | undefined {
   if (!msg.extra || typeof msg.extra !== 'object' || Array.isArray(msg.extra)) {
     return undefined;
   }
@@ -128,6 +140,51 @@ function extractReasoning(msg: RawStMessage): string | undefined {
     return reasoning;
   }
   return undefined;
+}
+
+// A summary tag in the text wins; otherwise one this project exported into extra.memory_summary.
+function splitNarrative(raw: string, holder?: { extra?: unknown }): { narrative: string; memorySummary?: string } {
+  const extracted = extractMemorySummary(raw);
+  if (extracted.matchedTag === 'memory_summary')
+    return { narrative: extracted.strippedText, ...(extracted.summary ? { memorySummary: extracted.summary } : {}) };
+  const extra = holder?.extra && typeof holder.extra === 'object' && !Array.isArray(holder.extra)
+    ? (holder.extra as Record<string, unknown>).memory_summary : undefined;
+  return { narrative: raw, ...(typeof extra === 'string' && extra.trim() ? { memorySummary: extra } : {}) };
+}
+
+/**
+ * SillyTavern keeps every alternative reply in `swipes`, with per-swipe reasoning in `swipe_info[i].extra`
+ * and per-swipe MVU data in `variables[i]`. The active one is `mes` itself (an edit updates `mes`), so it
+ * is taken from the turn; blank swipes, such as an interrupted generation, are dropped.
+ */
+function extractSwipes(msg: RawStMessage, active: ImportedSwipe):
+  Pick<StoryTurn, 'swipes' | 'swipeIndex'> {
+  const raw = Array.isArray(msg.swipes) ? msg.swipes : [];
+  const current = typeof msg.swipe_id === 'number' && Number.isInteger(msg.swipe_id) &&
+    msg.swipe_id >= 0 && msg.swipe_id < raw.length ? msg.swipe_id : -1;
+  if (raw.length < 2 || current < 0) return {};
+  const info = Array.isArray(msg.swipe_info) ? msg.swipe_info : [];
+  const vars = Array.isArray(msg.variables) ? msg.variables : [];
+  const swipes: ImportedSwipe[] = [];
+  let swipeIndex = 0;
+  raw.forEach((text, i) => {
+    if (i === current) {
+      swipeIndex = swipes.length;
+      swipes.push(active);
+      return;
+    }
+    if (typeof text !== 'string' || !text.trim()) return;
+    const slot = vars[i];
+    const stat = slot && typeof slot === 'object' && !Array.isArray(slot)
+      ? (slot as Record<string, unknown>).stat_data : undefined;
+    const statData = stat && typeof stat === 'object' && !Array.isArray(stat)
+      ? sanitizePlainObject(stat) as Record<string, unknown> : undefined;
+    const holder = info[i] && typeof info[i] === 'object' ? info[i] as { extra?: unknown } : undefined;
+    const thought = holder ? extractReasoning(holder) : undefined;
+    swipes.push({ ...splitNarrative(text, holder), ...(thought ? { thought } : {}),
+      ...(statData && Object.keys(statData).length ? { statData } : {}) });
+  });
+  return swipes.length > 1 ? { swipes, swipeIndex } : {};
 }
 
 function parseIsoTimestamp(raw: unknown, fallbackMs: number): string {
@@ -232,7 +289,10 @@ export function parseSillyTavernChatJsonl(
   let greetingIndex: number | undefined;
   let msgStart = 0;
   if (messages[0].is_user !== true) {
-    const matchedGreeting = resolveOpeningGreetingIndex(messages[0], options.greetings);
+    const matchedGreeting = resolveOpeningGreetingIndex(messages[0], options.greetings, {
+      char: characterName ?? readUserName(messages[0].name),
+      user: userName ?? readUserName(options.fallbackUserName),
+    });
     if (matchedGreeting !== undefined) {
       greetingIndex = matchedGreeting;
       msgStart = 1;
@@ -250,9 +310,7 @@ export function parseSillyTavernChatJsonl(
 
   const commitTurn = (userMessage: string | undefined, aiMsg: RawStMessage | null) => {
     const rawNarrative = aiMsg && typeof aiMsg.mes === 'string' ? aiMsg.mes : '';
-    const extractedMem = extractMemorySummary(rawNarrative);
-    const persistedNarrative =
-      extractedMem.matchedTag === 'memory_summary' ? extractedMem.strippedText : rawNarrative;
+    const { narrative: persistedNarrative, memorySummary } = splitNarrative(rawNarrative, aiMsg ?? undefined);
     const createdAt = parseIsoTimestamp(
       aiMsg?.send_date ?? pendingUserDate,
       fallbackBaseMs + turnIndex,
@@ -269,8 +327,8 @@ export function parseSillyTavernChatJsonl(
       createdAt,
     };
 
-    if (extractedMem.summary) {
-      turn.memorySummary = extractedMem.summary;
+    if (memorySummary) {
+      turn.memorySummary = memorySummary;
     }
     if (aiMsg) {
       const thought = extractReasoning(aiMsg);
@@ -281,6 +339,12 @@ export function parseSillyTavernChatJsonl(
       if (statData) {
         turn.statData = statData;
         statDataTurnCount += 1;
+      }
+      if (options.includeSwipes) {
+        const { narrative, thought: activeThought, statData: activeStat } = turn;
+        Object.assign(turn, extractSwipes(aiMsg, { narrative,
+          ...(turn.memorySummary ? { memorySummary: turn.memorySummary } : {}),
+          ...(activeThought ? { thought: activeThought } : {}), ...(activeStat ? { statData: activeStat } : {}) }));
       }
     }
 

@@ -142,3 +142,47 @@ describe('parseSillyTavernChatJsonl', () => {
     }
   });
 });
+
+describe('parseSillyTavernChatJsonl swipes', () => {
+  const chat = [
+    { user_name: 'A', character_name: 'B' },
+    { name: 'A', is_user: true, mes: 'go' },
+    { name: 'B', is_user: false, mes: 'second (edited)', swipe_id: 1,
+      swipes: ['first', 'second', '', 'third<memory_summary>s3</memory_summary>'],
+      swipe_info: [{ extra: { reasoning: 'r1' } }, { extra: { reasoning: 'r2' } }, {}, {}],
+      variables: [{ stat_data: { hp: 1 } }, { stat_data: { hp: 2 } }, {}, { stat_data: { __proto__: { x: 1 }, hp: 3 } }],
+      extra: { reasoning: 'r2' } },
+  ].map((line) => JSON.stringify(line)).join('\n');
+
+  it('returns every non-blank swipe only when asked, with the active one taken from mes', () => {
+    expect(parseSillyTavernChatJsonl(chat).turns[0]).not.toHaveProperty('swipes');
+    const [turn] = parseSillyTavernChatJsonl(chat, { includeSwipes: true }).turns;
+    expect(turn).toMatchObject({ narrative: 'second (edited)', thought: 'r2', statData: { hp: 2 }, swipeIndex: 1 });
+    expect(turn.swipes).toEqual([
+      { narrative: 'first', thought: 'r1', statData: { hp: 1 } },
+      { narrative: 'second (edited)', thought: 'r2', statData: { hp: 2 } },
+      { narrative: 'third', memorySummary: 's3', statData: { hp: 3 } },
+    ]);
+  });
+
+  it('ignores a swipe list without a valid active index', () => {
+    const line = JSON.stringify({ name: 'B', is_user: false, mes: 'x', swipes: ['x', 'y'], swipe_id: 5 });
+    const [turn] = parseSillyTavernChatJsonl(`${JSON.stringify({ name: 'A', is_user: true, mes: 'go' })}\n${line}`,
+      { includeSwipes: true }).turns;
+    expect(turn).not.toHaveProperty('swipes');
+  });
+});
+
+describe('parseSillyTavernChatJsonl opening detection', () => {
+  it('recognizes an opening saved with the header names filled in', () => {
+    const chat = [
+      { user_name: 'Alice', character_name: 'Bob' },
+      { name: 'Bob', is_user: false, mes: 'Alice，Bob在等你。' },
+      { name: 'Alice', is_user: true, mes: '来了' },
+      { name: 'Bob', is_user: false, mes: '好。' },
+    ].map((line) => JSON.stringify(line)).join('\n');
+    const result = parseSillyTavernChatJsonl(chat, { greetings: ['别的开场', '{{user}}，<BOT>在等你。'] });
+    expect(result.greetingIndex).toBe(1);
+    expect(result.turns.map((t) => t.userMessage)).toEqual(['来了']);
+  });
+});

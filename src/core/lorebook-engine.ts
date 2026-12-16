@@ -28,6 +28,15 @@ function mapPosition(pos: unknown): 'before_char' | 'after_char' | 'in_chat' {
   return 'after_char';
 }
 
+const ST_POSITIONS: Record<number, NonNullable<LorebookEntry['stPosition']>> =
+  { 2: 'an_top', 3: 'an_bottom', 5: 'em_top', 6: 'em_bottom', 7: 'outlet' };
+
+function mapStPosition(pos: unknown): LorebookEntry['stPosition'] {
+  if (typeof pos === 'number') return ST_POSITIONS[pos];
+  return typeof pos === 'string' && (Object.values(ST_POSITIONS) as string[]).includes(pos)
+    ? pos as LorebookEntry['stPosition'] : undefined;
+}
+
 function mapRole(role: unknown): 'system' | 'user' | 'assistant' {
   if (role === 1 || role === 'user') return 'user';
   if (role === 2 || role === 'assistant') return 'assistant';
@@ -84,6 +93,9 @@ export function parseLorebookJson(
 
     // ST V2/V3 character_book stores numeric position/depth/recursion flags inside `entry.extensions`
     const rawPos = Array.isArray(rawEntries) ? ext.position ?? e.position : e.position ?? ext.position;
+    const stPosition = mapStPosition(rawPos);
+    const rawOutlet = e.outletName ?? ext.outlet_name ?? ext.outletName;
+    const outletName = typeof rawOutlet === 'string' ? rawOutlet.trim() : '';
     const depth =
       typeof e.depth === 'number'
         ? e.depth
@@ -106,6 +118,8 @@ export function parseLorebookJson(
       enabled: !disabled,
       order: Number(e.order ?? e.insertion_order ?? 100),
       position: mapPosition(rawPos),
+      ...(stPosition ? { stPosition } : {}),
+      ...(stPosition === 'outlet' && outletName ? { outletName } : {}),
       depth,
       role: mapRole(rawRole),
       caseSensitive: pickOptionalBool(
@@ -153,7 +167,17 @@ export function parseLorebookJson(
   };
 }
 
-function matchesKeyword(haystack: string, keyword: string, caseSensitive: boolean): boolean {
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Mirrors SillyTavern's `matchKeys`: a /regex/ key overrides every option. With whole words on, a key
+ * that contains whitespace is still a substring match, and a single word needs a non-word character
+ * (or an edge) on both sides. CJK characters count as non-word here, so Chinese keys still match inside
+ * Chinese prose, exactly as they do in SillyTavern.
+ */
+function matchesKeyword(haystack: string, keyword: string, caseSensitive: boolean, wholeWords = false): boolean {
   if (!keyword) return false;
   // Regex syntax: /pattern/flags
   if (keyword.startsWith('/') && keyword.lastIndexOf('/') > 0) {
@@ -167,23 +191,24 @@ function matchesKeyword(haystack: string, keyword: string, caseSensitive: boolea
       return false;
     }
   }
-  if (caseSensitive) {
-    return haystack.includes(keyword);
-  }
-  return haystack.toLowerCase().includes(keyword.toLowerCase());
+  const text = caseSensitive ? haystack : haystack.toLowerCase();
+  const key = caseSensitive ? keyword : keyword.toLowerCase();
+  if (!wholeWords || key.split(/\s+/).length > 1) return text.includes(key);
+  return new RegExp(`(?:^|\\W)(${escapeRegExp(key)})(?:$|\\W)`).test(text);
 }
 
-function matchesEntry(haystack: string, entry: LorebookEntry): boolean {
+function matchesEntry(haystack: string, entry: LorebookEntry, defaultWholeWords: boolean): boolean {
   if (!entry.enabled || !entry.content.trim() || entry.keys.length === 0) return false;
   const cs = Boolean(entry.caseSensitive);
-  const primaryHit = entry.keys.some((k) => matchesKeyword(haystack, k, cs));
+  const ww = entry.matchWholeWords ?? defaultWholeWords;
+  const primaryHit = entry.keys.some((k) => matchesKeyword(haystack, k, cs, ww));
   if (!primaryHit) return false;
 
   if (!entry.selective || entry.secondaryKeys.length === 0) {
     return true;
   }
 
-  const hits = entry.secondaryKeys.map((k) => matchesKeyword(haystack, k, cs));
+  const hits = entry.secondaryKeys.map((k) => matchesKeyword(haystack, k, cs, ww));
   switch (entry.selectiveLogic) {
     case 0: // AND_ANY
       return hits.some(Boolean);
@@ -204,6 +229,11 @@ export interface LorebookScanOptions {
   cooldownTurns: number;
   injectedLorebookTurns: Record<string, number>;
   tokenBudgetOverride?: number;
+  /**
+   * Whole-word matching for entries that leave `matchWholeWords` unset, like SillyTavern's global
+   * `world_info_match_whole_words` (on in its default settings). Defaults to off.
+   */
+  matchWholeWords?: boolean;
 }
 
 export interface TriggeredLorebookEntry {
@@ -285,7 +315,7 @@ export function scanLorebooks(
             : baseScanBuffer;
         const haystack = step === 0 ? entryBaseBuffer : entryBaseBuffer + recursionBuffer;
 
-        if (matchesEntry(haystack, entry)) {
+        if (matchesEntry(haystack, entry, options.matchWholeWords ?? false)) {
           candidateKeys.add(entryKey);
           candidates.push({ bookId: book.id, entryKey, entry });
           addedInStep = true;

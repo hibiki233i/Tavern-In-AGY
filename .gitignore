@@ -1,12 +1,24 @@
 # Dependencies & Build
 node_modules/
 dist/
+dist.tmp-*
 coverage/
 *.tsbuildinfo
+*.tmp
+
+# Secrets & Environment
+.env
+.env.*
+secrets-v1.json
+im-secrets.json
 
 # Local runtime data & user private presets/cards
 data/
 .tavern-data/
+.codexhost/
+stories-v1.json
+library-v1.json
+*.corrupt-*.json
 卡片参考/
 预设参考/
 插件参考/
@@ -14,8 +26,10 @@ data/
 *.chara.png
 *.local.json
 
-# Local WorkBuddy workspace state (memory logs, session data)
+# Local agent / WorkBuddy workspace state (memory logs, session data)
 .workbuddy/
+.claude/
+.gemini/
 
 # Ad-hoc local audit reports / assets
 BUG_AUDIT_REPORT.md
@@ -25,6 +39,7 @@ Tavern-In-AGY社区版本/
 
 # OS & Editor
 .DS_Store
+._*
 Thumbs.db
 .vscode/
 .idea/

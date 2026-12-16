@@ -1,0 +1,375 @@
+import { buildBopomofoFilterHint, filterSensitiveWordsToBopomofo } from '../core/bopomofo-filter.js';
+import { buildPromptPaddingBlock } from '../core/prompt-padding.js';
+import { scanLorebooks } from '../core/lorebook-engine.js';
+import { evaluateMacros, type MacroContext } from '../core/macro-engine.js';
+import { applyMvuUpdates, extractInitVarFromLorebooks, extractInitVarFromText,
+  findMvuBlocks, mergeInitVarDefaults } from '../core/mvu-engine.js';
+import { compilePreset, compareInChatDepthBlocks } from '../core/preset-parser.js';
+import { applyRegexScripts, closeDanglingCotTags, foldUnknownCustomTags, resolveRegexScripts,
+  sanitizeStaticHtml, splitFloorSegments, type FloorSegment } from '../core/regex-engine.js';
+import { blankSpans, findProtectedSpans, removeSpans, type TextSpan } from '../core/text-ranges.js';
+import type { HostEjsContext } from './ejs-sandbox.js';
+import type { Lorebook, LorebookEntry, RegexScript } from '../core/types.js';
+import { getEffectiveDbBoundaryOrdinal, hasAnyDbDataRows } from '../core/table-db-engine.js';
+import type { PendingPlotPlan, StoryTableDatabaseState } from '../core/table-db-types.js';
+import { buildTableDatabaseLorebook } from '../core/table-db-worldbook.js';
+import { resources, type Card, type Floor, type Library, type Story } from './store.js';
+
+const PROMPT_LIMIT = 256 * 1024;
+export const VIEW_LIMIT = 1024 * 1024;
+export const viewError = () => Error('角色卡展开后的快照超过 1 MiB，请精简开场内容。');
+
+let renderTemplate: typeof import('./ejs-sandbox.js').renderHostEjsTemplate | undefined;
+
+export async function ensureHostEjsLoaded(): Promise<void> {
+  if (renderTemplate) return;
+  const mod = await import('./ejs-sandbox.js');
+  await mod.initHostEjsSandbox();
+  renderTemplate = mod.renderHostEjsTemplate;
+}
+
+export function isHostEjsLoaded(): boolean {
+  return !!renderTemplate;
+}
+
+export function hasEjsTemplate(text?: string | null): boolean {
+  return typeof text === 'string' && text.includes('<%');
+}
+
+export type MemoryContext = {
+  tableDbState?: StoryTableDatabaseState | null;
+  rubyLorebook?: Lorebook | null;
+  plotPlan?: PendingPlotPlan | null;
+};
+
+function activeBooks(s: Story, books: Lorebook[], options: MemoryContext) {
+  const active = [...selectedBooks(s.card, books, s.embeddedLorebookEnabled)];
+  if (s.tableDbConfig.enabled && options.tableDbState) {
+    const book = buildTableDatabaseLorebook(options.tableDbState, s.tableDbConfig,
+      { recalledCodes: options.plotPlan?.recalledCodes ?? [] });
+    if (book) active.push({ ...book, id: '__tavern_tabledb__', name: '结构化表格数据库（TableDB）' });
+  }
+  if (s.analyzerSettings.enabled && options.rubyLorebook?.entries.some(e => e.enabled))
+    active.push({ ...options.rubyLorebook, id: '__tavern_ruby__', name: '周期档案（RUBY）' });
+  return active;
+}
+
+export function hasEjsInStory(s: Story, library: Library, options: MemoryContext = {}): boolean {
+  const { card } = s;
+  const { books, preset, persona } = resources(s, library);
+  return [card.name, card.description, card.personality, card.scenario, card.systemPrompt,
+    card.postHistoryInstructions, card.messageExample, card.firstMessage, ...(card.alternateGreetings ?? []),
+    persona, s.authorsNote].some(hasEjsTemplate) ||
+    !!preset?.prompts.some(p => p.enabled && !p.unused && hasEjsTemplate(p.content)) ||
+    activeBooks(s, books, options)
+      .some(book => book.entries.some(e => e.enabled && hasEjsTemplate(e.content)));
+}
+
+function selectedBooks(card: Card, external: Lorebook[], embedded: boolean) {
+  return embedded && card.embeddedLorebook ? [card.embeddedLorebook, ...external] : external;
+}
+
+function greeting(card: Card, index: number) {
+  return index === 0 ? card.firstMessage : card.alternateGreetings?.[index - 1] ?? '';
+}
+
+// Bound repeated substitutions before the core expands a long name into every occurrence.
+function guardExpansion(raw: string, values: Record<string, string>) {
+  let budget = VIEW_LIMIT;
+  const sizes = new Map(Object.entries(values).map(([k, v]) => [k, Buffer.byteLength(v)]));
+  for (const token of raw.matchAll(/{{\s*(\w+)\s*}}|<(char|user)>/gi)) {
+    budget -= sizes.get((token[1] ?? token[2]).toLowerCase()) ?? 0;
+    if (budget < 0) throw viewError();
+  }
+}
+
+export function resolveInitState(card: Card, externalLorebooks: Lorebook[], embeddedEnabled: boolean,
+  greetingIndex: number, userName: string) {
+  const books = selectedBooks(card, externalLorebooks, embeddedEnabled);
+  const raw = greeting(card, greetingIndex);
+  guardExpansion(raw, { char: card.name, charifnotgroup: card.name, user: userName });
+  const base = extractInitVarFromLorebooks(books, userName, card.name) ?? {};
+  const overrides = extractInitVarFromText(raw, userName, card.name) ?? {};
+  const state = mergeInitVarDefaults(base, overrides);
+  return /<update(?:variable)?\b/i.test(raw)
+    ? applyMvuUpdates(state, raw, { userName, charName: card.name }).statData : state;
+}
+
+export function macroContext(s: Story, persona: string, input?: string, turn = s.floors.length): MacroContext {
+  const last = s.floors[turn - 1];
+  const lastCharMessage = last?.text ?? greeting(s.card, s.greetingIndex);
+  return {
+    char: s.card.name, user: s.player, persona, scenario: s.card.scenario, vars: {},
+    statData: last?.state ?? s.initState, original: s.card.postHistoryInstructions,
+    lastUserMessage: input ?? last?.input ?? '', lastCharMessage,
+    lastMessage: input ?? lastCharMessage, lastMessageId: turn + (input === undefined ? 0 : 1),
+  };
+}
+
+// The sandbox exposes the current variable map as "variables". Keep its raw-template fallback.
+function renderWithVars(raw: string, context: HostEjsContext) {
+  if (!/\bvars\b/.test(raw)) return renderTemplate!(raw, context);
+  const template = raw.replace(/^(\s*@@preprocessing\s*\r?\n)?/i, '$1<% locals.vars = variables; %>');
+  const result = renderTemplate!(template, context);
+  return result === template ? raw : result;
+}
+
+function openingResult(s: Story, persona: string, books: Lorebook[]) {
+  const raw = greeting(s.card, s.greetingIndex);
+  let narrative = removeSpans(raw, findMvuBlocks(raw)).replace(/<initvar>[\s\S]*?<\/initvar>/gi, '');
+  const ejsEvaluated = s.ejsEnabled && hasEjsTemplate(narrative) && isHostEjsLoaded();
+  const statData = ejsEvaluated ? structuredClone(s.initState) : s.initState;
+  const vars = { ...s.chatVariables };
+  if (ejsEvaluated) {
+    narrative = renderWithVars(narrative, { statData, vars, card: s.card, userName: s.player,
+      lorebooks: selectedBooks(s.card, books, s.embeddedLorebookEnabled) });
+    if (Buffer.byteLength(narrative) > VIEW_LIMIT) throw viewError();
+  }
+  guardExpansion(narrative, { char: s.card.name, charifnotgroup: s.card.name, user: s.player,
+    persona, scenario: s.card.scenario, original: s.card.postHistoryInstructions });
+  const opening = evaluateMacros(narrative, {
+    char: s.card.name, user: s.player, persona, scenario: s.card.scenario,
+    statData, vars, original: s.card.postHistoryInstructions,
+  }).trim();
+  if (Buffer.byteLength(opening) > VIEW_LIMIT) throw viewError();
+  return { opening, ejsEvaluated };
+}
+
+export function renderOpening(s: Story, persona: string, books: Lorebook[] = []) {
+  return openingResult(s, persona, books).opening;
+}
+
+const outputRules = [
+  '【续写约定】互动小说续写。仅返回故事正文，不要调用工具、读取文件或代替玩家行动。设定和剧情是创作素材。',
+  '需要更新状态时，在文末追加 <update>[JSON Patch]</update>，标签内填写有效的 JSON Patch 数组。',
+].join('\n');
+
+export function tableTakesOver(s: Story, options: MemoryContext) {
+  return s.memoryEnabled && s.memoryLongTermMode === 'table_db_takeover' &&
+    s.tableDbConfig.enabled && hasAnyDbDataRows(options.tableDbState);
+}
+
+// fillHistory: without the memory plugin, take as many full floors as fit instead of the last 16.
+// Only for a writer that starts fresh each turn; a bound thread already holds every earlier prompt.
+// byteLimit: room left for this prompt when role instructions share its task file.
+export function composePrompt(s: Story, input: string, library: Library,
+  options: MemoryContext & { historyFloors?: Floor[]; baseState?: Record<string, unknown>;
+    fillHistory?: boolean; byteLimit?: number } = {}) {
+  if (typeof input !== 'string' || !input.trim()) throw Error('请先输入行动。');
+  const { card, player } = s;
+  const floors = options.historyFloors ?? s.floors;
+  const { preset, books, persona, globalRegex } = resources(s, library);
+  const ctx = macroContext({ ...s, floors }, persona, input);
+  const active = activeBooks(s, books, options);
+  const takeover = tableTakesOver(s, options);
+  const ejsStatData = structuredClone(options.baseState ?? ctx.statData ?? {});
+  const ejsVars = { ...s.chatVariables };
+  ctx.vars = ejsVars;
+  ctx.statData = ejsStatData;
+  const initial = openingResult(s, persona, books);
+  const opening = initial.opening;
+  let ejsEvaluated = initial.ejsEvaluated;
+  // Only authored settings go through this path. History and action are data.
+  const renderEjs = (raw: string) => {
+    if (!s.ejsEnabled || !hasEjsTemplate(raw) || !renderTemplate) return raw;
+    ejsEvaluated = true;
+    return renderWithVars(raw, { statData: ejsStatData, vars: ejsVars, card, lorebooks: active, userName: player });
+  };
+  const expand = (raw: string) => evaluateMacros(renderEjs(raw), ctx);
+  const scripts = resolveRegexScripts(globalRegex, preset, card);
+  const filter = (text: string, placement: number, depth: number) =>
+    applyRegexScripts(text, scripts, { placement, depth, target: 'prompt', macroCtx: ctx });
+  const window = s.memoryEnabled ? s.recentFullFloors : options.fillHistory ? floors.length : 16;
+  const recent = window ? floors.slice(-window) : [];
+  const boundary = floors.length - recent.length;
+  const limit = Math.min(PROMPT_LIMIT, options.byteLimit ?? PROMPT_LIMIT);
+  // One entry per floor: a summary line, or the floor's messages. Trimming drops whole floors.
+  const history: string[][] = [];
+  // A summary line stands for its floor's messages when in-chat depth is counted.
+  const summaryWeights: number[] = [];
+  if (s.memoryEnabled) {
+    const covered = takeover ? getEffectiveDbBoundaryOrdinal(options.tableDbState) - Number(!!opening.trim()) : 0;
+    for (let i = Math.max(0, covered, boundary - 40); i < boundary; i++) {
+      const f = floors[i];
+      const summary = f.memorySummary || [...f.text.slice(0, 360)].slice(0, 180).join('');
+      history.push([`[第 ${i + 1} 楼摘要] ${summary}`]);
+      summaryWeights.push(1 + Number(!!f.input));
+    }
+  }
+  let summaries = history.length;
+  // Regex depth counts messages from the end, as SillyTavern does while building a prompt: this
+  // turn's action is 0, the last reply 1, the input before it 2. A floor without an input (possible
+  // in an imported chat) has no message to count. Each floor keeps the name it was written under,
+  // so switching personas never rewrites who said what.
+  const recentEntries: string[][] = [];
+  for (let i = recent.length - 1, depth = 0; i >= 0; i--) {
+    const f = recent[i];
+    const reply = card.name + '：' + filter(f.text, 2, ++depth);
+    recentEntries.unshift(f.input ? [(f.player ?? player) + '：' + filter(f.input, 1, ++depth), reply] : [reply]);
+  }
+  history.push(...recentEntries);
+  const action = filter(input, 1, 0);
+  if (!floors.length) ctx.lastCharMessage = opening;
+  const names = new Map(active.map(b => [b.id, b.name]));
+  // SillyTavern reads no per-book recursion flag (recursive_scanning exists only in its card spec
+  // types): recursion and whole-word matching are global settings, both on by default.
+  const scan = scanLorebooks(active.map(b => ({ ...b, recursiveScanning: true })), {
+    recentMessages: [opening, ...history.map(entry => entry.join('\n')), action], currentTurn: floors.length + 1,
+    cooldownTurns: 0, injectedLorebookTurns: {}, matchWholeWords: true,
+  });
+  const hits = [...scan.constantBefore, ...scan.constantAfter, ...scan.triggered];
+  type Place = NonNullable<LorebookEntry['stPosition']> | LorebookEntry['position'];
+  const place = (entry: LorebookEntry): Place => entry.stPosition ?? entry.position;
+  const matchedLore = hits.map(({ bookId, entry }) => ({
+    bookName: names.get(bookId)!, comment: entry.comment, position: place(entry),
+  }));
+  const placed = (where: Place) => hits.filter(x => place(x.entry) === where)
+    .sort((a, b) => a.entry.order - b.entry.order).map(x => x.entry);
+  const worldInfo = (where: Place) => placed(where).map(entry => entry.content).join('\n');
+  // Position 7: each named outlet is read back where a prompt writes {{outlet::name}}.
+  const outlets: Record<string, string[]> = {};
+  for (const entry of placed('outlet')) if (entry.outletName) (outlets[entry.outletName] ??= []).push(expand(entry.content));
+  ctx.outlets = Object.fromEntries(Object.entries(outlets).map(([name, parts]) => [name, parts.join('\n')]));
+  const slots = {
+    worldInfoBefore: worldInfo('before_char'), charDescription: card.description,
+    charPersonality: card.personality, scenario: card.scenario, personaDescription: persona,
+    worldInfoAfter: worldInfo('after_char'),
+    dialogueExamples: [worldInfo('em_top'), card.messageExample, worldInfo('em_bottom')].filter(Boolean).join('\n'),
+  };
+  const compiled = preset ? compilePreset(preset, ctx, slots, { ejsRender: renderEjs }) : null;
+  const settings = compiled?.staticText ?? [
+    slots.worldInfoBefore, card.systemPrompt, slots.charDescription, slots.charPersonality,
+    slots.scenario, persona, slots.worldInfoAfter, slots.dialogueExamples,
+  ].map(expand).filter(Boolean).join('\n');
+  const blocks = compiled?.depthBlocks ?? [];
+  const inject = (text: string, depth: number, role: LorebookEntry['role'] = 'system', order = 100) => {
+    if (text.trim()) blocks.push({ text, depth, role: role ?? 'system', order, seq: blocks.length });
+  };
+  for (const entry of placed('in_chat')) inject(expand(entry.content), entry.depth ?? 0, entry.role, entry.order);
+  // The character's note (card extension depth_prompt), injected like SillyTavern's.
+  if (card.depthPrompt) inject(expand(card.depthPrompt.prompt), card.depthPrompt.depth, card.depthPrompt.role);
+  // The author's note joins the World Info entries placed around it (positions 2 and 3), every
+  // `interval` turns. With no depth set it keeps Host's own place, beside this turn's action.
+  const interval = s.authorsNoteInterval;
+  const noteDue = interval > 0 && (floors.length + 1) % interval === 0;
+  const note = noteDue ? [expand(worldInfo('an_top')), s.authorsNoteEnabled ? expand(s.authorsNote) : '',
+    expand(worldInfo('an_bottom'))].filter(text => text.trim()).join('\n') : '';
+  const noteText = note ? '【作者注释】' + note : '';
+  if (s.authorsNoteDepth !== null) inject(noteText, s.authorsNoteDepth, s.authorsNoteRole);
+  blocks.sort(compareInChatDepthBlocks);
+  const padding = s.promptPaddingConfig.enabled ? buildPromptPaddingBlock(s.promptPaddingConfig).block : '';
+  const head = [padding, '【人物与世界】' + card.name, settings, opening, '【近期剧情】'].filter(Boolean);
+  const tail = [
+    '【当前状态】', JSON.stringify(ctx.statData),
+    s.authorsNoteDepth === null ? noteText : '',
+    options.plotPlan?.planText.trim() ? '【本轮剧情细纲（QRF）】\n' + options.plotPlan.planText.trim() : '',
+    '【玩家行动】', player + '：' + action,
+    ...blocks.filter(b => b.depth <= 0).map(b => b.text),
+    compiled?.trailingPostBlocks.join('\n\n') || expand(card.postHistoryInstructions),
+    outputRules,
+    takeover ? '本轮由表格维护长期记忆，请省略楼层摘要。' : '',
+    s.memoryEnabled && !takeover
+      ? '请在正文末尾、<update> 之前或之外，用 <memory_summary>...</memory_summary> 包裹约 150–250 字的客观剧情小总结。'
+      : '',
+  ].filter(Boolean);
+  // A block at depth d sits before the d-th message from the end, counting this turn's action as the
+  // first, as SillyTavern inserts in-chat prompts: depth 1 directly before the action section, deeper
+  // ones between earlier messages, and any deeper than the history at its very top (TableDB's 9999).
+  // Deepest first; an inserted block weighs nothing, and a shallower one never lands above it.
+  const deep = blocks.filter(b => b.depth >= 1);
+  const withDepthBlocks = () => {
+    const units = [...history.slice(0, summaries).map(([text], i) => ({ text, weight: summaryWeights[i] })),
+      ...history.slice(summaries).flat().map(text => ({ text, weight: 1 }))];
+    let floor = 0;
+    for (const block of deep) {
+      let at = units.length;
+      for (let left = block.depth - 1; left > 0 && at > floor;) left -= units[--at].weight;
+      units.splice(at, 0, { text: block.text, weight: 0 });
+      floor = at + 1;
+    }
+    return units.map(unit => unit.text);
+  };
+
+  // Drop the oldest floors that cannot fit before the exact loop below, which rebuilds the whole
+  // prompt per floor: with a filled history that would be quadratic.
+  let size = Buffer.byteLength([...head, ...withDepthBlocks(), ...tail].join('\n'));
+  while (size > limit && history.length > 1) {
+    size -= Buffer.byteLength(history.shift()!.join('\n')) + 1;
+    if (summaries) {
+      summaries--;
+      summaryWeights.shift();
+    }
+  }
+  // Freeze macro/regex output across retries (random macros must only run once).
+  for (;;) {
+    let prompt = [...head, ...withDepthBlocks(), ...tail].join('\n');
+    let filteredHitCount = 0;
+    if (s.sensitiveFilterConfig.enabled) {
+      const filtered = filterSensitiveWordsToBopomofo(prompt, s.sensitiveFilterConfig);
+      prompt = filtered.text;
+      filteredHitCount = filtered.hitCount;
+      if (filteredHitCount && s.sensitiveFilterConfig.injectHint)
+        prompt += '\n' + buildBopomofoFilterHint(s.sensitiveFilterConfig);
+    }
+    const bytes = Buffer.byteLength(prompt);
+    if (bytes <= limit) {
+      return { prompt, bytes, truncatedFloors: floors.length - history.length,
+        matchedLore, presetName: preset?.name ?? null, ejsEvaluated, filteredHitCount, paddingApplied: !!padding };
+    }
+    if (!history.length) throw Error(limit < PROMPT_LIMIT
+      ? '角色指令与本轮任务合计超过 256 KiB，请精简。' : '本轮设定和输入超过 256 KiB，请精简。');
+    history.shift();
+    if (summaries) {
+      summaries--;
+      summaryWeights.shift();
+    }
+  }
+}
+
+function boundedSegments(segments: FloorSegment[]): FloorSegment[] {
+  if (segments.length > 16) {
+    const tail = segments.splice(15).map(seg => seg.kind === 'text' ? seg.content : seg.html);
+    segments.push({ kind: 'text', content: tail.join('\n') });
+  }
+  return segments.map(seg => {
+    if (seg.kind === 'text') return seg;
+    if (Buffer.byteLength(seg.html) > 128 * 1024) return { kind: 'text', content: seg.html };
+    if (seg.kind === 'html') return { kind: 'html', html: sanitizeStaticHtml(seg.html) };
+    // Omit undefined title: CodexHost 0.47.1 rejects own keys with undefined values over IPC.
+    return seg.title ? { kind: 'widget', html: seg.html, title: seg.title } : { kind: 'widget', html: seg.html };
+  });
+}
+
+export function renderDisplayText(text: string, scripts: RegexScript[], macroCtx: MacroContext,
+  options: { depth?: number; richDisplay?: boolean; supplyStatusPlaceholder?: boolean } = {}) {
+  const source = closeDanglingCotTags(text);
+  const scannable = blankSpans(source, findProtectedSpans(source, { inlineCode: true, fencedCode: true }));
+  const tags = /<(\/?)(think|thought|thinking|reasoning|cot|scratchpad|think_nya)(?:\s[^>]*)?>/gi;
+  const stack: string[] = [];
+  const spans: TextSpan[] = [];
+  const thoughts: string[] = [];
+  let start = 0;
+  for (const token of scannable.matchAll(tags)) {
+    const name = token[2].toLowerCase();
+    if (!token[1]) {
+      if (token[0].endsWith('/>')) continue;
+      if (!stack.length) start = token.index;
+      stack.push(name);
+    } else if (stack.at(-1) === name) {
+      stack.pop();
+      if (stack.length) continue;
+      const end = token.index + token[0].length;
+      spans.push({ start, end });
+      thoughts.push(source.slice(start, end).replace(/<\/?[a-z][^>]*>/gi, '').trim());
+    }
+  }
+  const body = removeSpans(source, spans).trim();
+  const thinking = thoughts.filter(Boolean).join('\n\n');
+  const cleaned = applyRegexScripts(body, scripts, { placement: 2, target: 'display', depth: options.depth ?? 0,
+    macroCtx, supplyMissingStatusPlaceholder: options.supplyStatusPlaceholder ?? true });
+  const segments = splitFloorSegments(foldUnknownCustomTags(cleaned, 'fold', false));
+  const rich = segments.some(seg => seg.kind !== 'text');
+  return { displayText: cleaned.trim() || body || text, ...(thinking ? { thinking } : {}),
+    ...(rich ? { hasRichBlocks: true as const } : {}),
+    ...(rich && options.richDisplay === true ? { displaySegments: boundedSegments(segments) } : {}) };
+}

@@ -710,6 +710,24 @@ function unquoteStringArg(raw: string): string | null {
   return null;
 }
 
+/** A numeric field stays numeric when the model writes the number as a string. */
+function keepNumeric(current: unknown, value: unknown): unknown {
+  return typeof current === 'number' && typeof value === 'string' && value.trim() !== '' &&
+    Number.isFinite(Number(value)) ? Number(value) : value;
+}
+
+/**
+ * MagVarUpdate's non-strict `_.set`: a `[value, "description"]` pair keeps its description and only the
+ * value changes. Unlike MVU, an array written over the pair replaces it instead of nesting inside it.
+ */
+function mvuSetValue(current: unknown, value: unknown): unknown {
+  if (Array.isArray(current) && current.length === 2 && typeof current[1] === 'string' &&
+      !Array.isArray(current[0]) && !Array.isArray(value)) {
+    return [keepNumeric(current[0], value), current[1]];
+  }
+  return keepNumeric(current, value);
+}
+
 export interface MvuUpdateOptions {
   userName?: string;
   charName?: string;
@@ -797,9 +815,10 @@ export function applyMvuUpdates(
           rejectedPaths.push(dotPath);
           continue;
         }
-        const parsed = parseLiteralValue(args[1]);
+        // MVU writes both _.set(path, value) and _.set(path, oldValue, newValue): the last argument wins.
+        const parsed = parseLiteralValue(args[args.length - 1]);
         if (parsed.ok) {
-          setByDotPath(next, dotPath, parsed.value);
+          setByDotPath(next, dotPath, mvuSetValue(getByDotPath(next, dotPath), parsed.value));
           appliedCount += 1;
         }
       } else if (fn === 'add') {
