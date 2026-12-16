@@ -38,6 +38,17 @@ const FULL_FLOORS_MAX = 50;
 const DEFAULT_RUN = '周目 1';
 const TREE_ROWS = 400; // state rows drawn before the ledger stops unfolding
 const CANDIDATE_DOTS = 8;
+// Stage six: a director session sends a fresh writer sub-session every turn.
+const DEFAULT_DIRECTOR = { harness: 'antigravity', model: 'gemini-4-neon', thinking: 'high' };
+const DEFAULT_WRITER_ROLE = 'story-writer';
+// Stands in until the backend lists its writer roles (built-ins plus ~/.codexhost/roles).
+const BUILTIN_WRITER_ROLES = [
+  { slug: 'story-writer', name: '酒馆写手', description: '', builtin: true },
+  { slug: 'none', name: '原生直写', description: '', builtin: true },
+];
+const THINKING_NAMES = new Map([
+  ['none', '不思考'], ['minimal', '极简'], ['low', '低'], ['medium', '中'], ['high', '高'], ['xhigh', '超高'], ['max', '最大'],
+]);
 
 // SillyTavern world-info positions, numeric and named; 4 / atDepth is rendered with its depth.
 const LORE_POSITIONS = new Map([
@@ -77,6 +88,46 @@ const candidateMeta = (floor, at) => list(floor?.candidates).find((c) => Number(
 const fullFloors = (value) => Math.min(FULL_FLOORS_MAX, Math.max(FULL_FLOORS_MIN, Math.round(Number(value)) || 8));
 const validFullFloors = (text) => /^\d+$/.test(String(text).trim())
   && Number(text) >= FULL_FLOORS_MIN && Number(text) <= FULL_FLOORS_MAX;
+
+// Stage-six backends report dispatchMode; without it a story keeps the direct, bound-session flow.
+const isDirectorMode = (story) => (typeof story?.dispatchMode === 'string' ? story.dispatchMode === 'director' : false);
+const viaDirector = (pending) => pending?.dispatchKind === 'director';
+// Bindings only matter to the direct flow; a director never asks for a session to be rebound.
+const boundDirect = (story) => !isDirectorMode(story) && hasBindings(story);
+const str = (value) => (typeof value === 'string' ? value.trim() : '');
+// Catalog ids may carry the harness ("codex/…"); the bare name is what a reader recognises.
+const shortModel = (id) => str(id).replace(/^.*\//, '');
+const modelKey = (value) => shortModel(value).toLowerCase().replace(/[\s_]+/g, '-');
+const thinkingName = (id) => THINKING_NAMES.get(id) ?? id;
+
+// catalog().harnesses[].models: full entries now, though an older catalog may send bare strings.
+function catalogModels(models) {
+  const seen = new Map();
+  for (const raw of list(models)) {
+    const id = typeof raw === 'string' ? raw.trim() : str(raw?.id) || str(raw?.label);
+    if (!id || seen.has(id)) continue;
+    const label = (typeof raw === 'object' && str(raw?.label)) || id;
+    const options = list(raw?.thinkingOptions).map((o) => (typeof o === 'string' ? o.trim() : str(o?.id))).filter(Boolean);
+    seen.set(id, { id, label, thinkingOptions: [...new Set(options)] });
+  }
+  return [...seen.values()];
+}
+
+function directorOf(value) {
+  const thread = str(value?.thread);
+  if (!thread) return null;
+  const createdAt = Number(value.createdAt);
+  return {
+    thread, harness: str(value.harness), model: str(value.model), thinking: str(value.thinking),
+    createdAt: Number.isFinite(createdAt) ? createdAt : 0,
+  };
+}
+
+function writerRoleEntry(item) {
+  const slug = str(item?.slug);
+  if (!slug) return null;
+  return { slug, name: str(item.name) || slug, description: str(item.description), builtin: item.builtin === true };
+}
 
 // library.stories[] and the switcher entries: older backends lack cardId and playthroughName.
 function storyEntry(item) {
@@ -436,7 +487,17 @@ export function mount(container, api, context) {
     stories: [],
     setup: '',
     available: null, // harness ids reported by the Host; null while unknown
-    models: new Map(), // harness id -> model labels from catalog()
+    models: new Map(), // harness id -> [{ id, label, thinkingOptions }] from catalog()
+    director: null, // { thread, harness, model, thinking, createdAt } shared by every story in director mode
+    directorKnown: false, // the backend has reported the director at least once
+    rolesInstalled: false,
+    defaultDirector: { ...DEFAULT_DIRECTOR },
+    writerRoles: [], // [{ slug, name, description, builtin }]
+    directorBindOpen: false,
+    directorBindDraft: '',
+    directorBusy: false, // 'create' | 'bind' | 'clear' | 'installRoles' while director.setup runs
+    writerPicks: new Map(), // story id -> { hands: { [harness]: { model, thinking } }, role } chosen in the dock
+    writerSaving: false, // a writer choice is being saved, not a turn being sent
     lib: { presets: [], lorebooks: [], personas: [], activePersonaId: '', regexScripts: [] },
     libRev: 0,
     story: null,
@@ -496,6 +557,7 @@ export function mount(container, api, context) {
   let focusNext = null;
   let revealFocus = false;
   let deskScrollReset = false;
+  let quietRevision = null; // { id, from, to }: revisions added only by saving writer choices
   const sandboxFrames = new Map(); // token -> iframe in the current manuscript
   const sandboxHeights = new Map(); // plate key -> last reported height, so rebuilds keep their layout
 
@@ -522,7 +584,7 @@ export function mount(container, api, context) {
     class: 'ts-draft', rows: '3', 'aria-label': '你的行动', 'data-focus': 'draft',
     oninput: () => {
       if (state.story) state.drafts.set(state.story.id, draftBox.value);
-      if (sendBtn) sendBtn.disabled = state.busy || !draftBox.value.trim();
+      if (sendBtn) sendBtn.disabled = state.busy || state.writerSaving || !draftBox.value.trim();
     },
     onkeydown: (event) => {
       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
@@ -597,8 +659,92 @@ export function mount(container, api, context) {
     return defaultHand(story);
   }
 
-  // After a call that may have cleared the bindings, the dock shows either the draft or the bind field.
-  const dockFocus = () => (state.story?.bindings?.[currentHand()] ? 'draft' : 'thread');
+  // ---------- director dispatch: one shared director, a fresh writer per turn
+
+  const directorReady = () => Boolean(state.director?.thread);
+  const modelsOf = (hand) => state.models.get(hand) ?? [];
+
+  function findModel(hand, id) {
+    if (!id) return null;
+    const models = modelsOf(hand);
+    const key = modelKey(id);
+    return models.find((m) => m.id === id) ?? models.find((m) => modelKey(m.id) === key)
+      ?? models.find((m) => modelKey(m.label) === key) ?? null;
+  }
+
+  const modelLabel = (hand, id) => findModel(hand, id)?.label ?? shortModel(id);
+
+  // Antigravity cannot start without a concrete model; the others fall back to their own default ('').
+  function defaultModel(hand) {
+    if (hand !== 'antigravity') return '';
+    const want = state.defaultDirector.harness === hand && state.defaultDirector.model
+      ? state.defaultDirector.model : DEFAULT_DIRECTOR.model;
+    return (findModel(hand, want) ?? modelsOf(hand)[0])?.id ?? want;
+  }
+
+  function picksOf(id) {
+    if (!state.writerPicks.has(id)) state.writerPicks.set(id, { hands: {}, role: null });
+    return state.writerPicks.get(id);
+  }
+
+  // A choice made in the dock wins, then the story's saved choice, then the catalog default.
+  function writerPick(story, hand) {
+    const local = state.writerPicks.get(story?.id)?.hands?.[hand];
+    const saved = story?.writerModels?.[hand];
+    const source = local ?? (isPlainObject(saved) ? saved : null);
+    let model = typeof source?.model === 'string' ? source.model.trim() : null;
+    if (model === null || (hand === 'antigravity' && !model)) model = defaultModel(hand);
+    const meta = findModel(hand, model);
+    if (meta) model = meta.id;
+    let thinking = model ? str(source?.thinking) : '';
+    if (meta && !meta.thinkingOptions.includes(thinking)) thinking = '';
+    return { model, thinking, meta };
+  }
+
+  function writerRoles() {
+    const roles = state.writerRoles.length ? state.writerRoles : BUILTIN_WRITER_ROLES;
+    return roles.some((r) => r.slug === DEFAULT_WRITER_ROLE) ? roles : [BUILTIN_WRITER_ROLES[0], ...roles];
+  }
+
+  const writerRole = (story) => state.writerPicks.get(story?.id)?.role || str(story?.writerRole) || DEFAULT_WRITER_ROLE;
+  const roleName = (slug) => writerRoles().find((r) => r.slug === slug)?.name ?? slug;
+  const roleLabel = (role) => (role.slug === DEFAULT_WRITER_ROLE && !role.name.includes('默认') ? `${role.name}（默认）` : role.name);
+
+  const canDispatch = (story, hand) => (isDirectorMode(story)
+    ? directorReady() && usable(hand)
+    : Boolean(story.bindings?.[hand]));
+
+  // start / regenerate / preview in director mode: no thread, the director picks the session.
+  function directorParams(story, hand, extra) {
+    const pick = writerPick(story, hand);
+    return {
+      id: story.id, revision: story.revision, harness: hand, dispatchMode: 'director',
+      ...(pick.model ? { model: pick.model } : {}),
+      ...(pick.thinking ? { thinking: pick.thinking } : {}),
+      writerRole: writerRole(story), ...extra,
+    };
+  }
+
+  // The session a director turn is waiting on: its writer once one is writing, otherwise the director.
+  function pendingSession(pending) {
+    const name = handName(pending.harness);
+    if (!viaDirector(pending)) return { thread: str(pending.thread), label: '打开写作会话', who: `${name} 的写作会话`, extra: '' };
+    const writer = str(pending.writerThread);
+    const director = str(pending.directorThread);
+    if (writer && pending.stage !== 'dispatching') {
+      return { thread: writer, label: '打开写手会话', who: `${name} 写手会话`, extra: director };
+    }
+    return { thread: director || writer, label: '打开导演会话', who: '酒馆导演会话', extra: '' };
+  }
+
+  const pendingModel = (pending) => (str(pending?.model) ? `（${shortModel(pending.model)}）` : '');
+
+  // After a call that may have cleared the bindings, the dock shows the draft, the bind field or the director card.
+  const dockFocus = () => {
+    const story = state.story;
+    if (isDirectorMode(story)) return directorReady() ? 'draft' : 'director-create';
+    return story?.bindings?.[currentHand()] ? 'draft' : 'thread';
+  };
 
   function adoptStories(stories) {
     if (Array.isArray(stories)) state.stories = stories.filter((x) => x && typeof x.id === 'string').map(storyEntry);
@@ -678,7 +824,32 @@ export function mount(container, api, context) {
     if (Array.isArray(result.warnings)) {
       state.warnings = result.warnings.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim());
     }
+    applyDirector(result);
     state.libRev += 1;
+  }
+
+  // library(), director.status() and director.setup() all carry the director; a field that is
+  // absent leaves the last reading alone, while director: null means it was cleared.
+  function applyDirector(result) {
+    if (!result || typeof result !== 'object') return;
+    if ('director' in result) {
+      state.director = directorOf(result.director);
+      state.directorKnown = true;
+    }
+    if (typeof result.rolesInstalled === 'boolean') state.rolesInstalled = result.rolesInstalled;
+    const config = result.defaultDirector ?? result.defaultConfig;
+    if (isPlainObject(config)) {
+      state.defaultDirector = {
+        harness: str(config.harness) || DEFAULT_DIRECTOR.harness,
+        model: str(config.model) || DEFAULT_DIRECTOR.model,
+        thinking: str(config.thinking) || DEFAULT_DIRECTOR.thinking,
+      };
+    }
+    if (Array.isArray(result.writerRoles)) {
+      const seen = new Set();
+      state.writerRoles = result.writerRoles.map(writerRoleEntry)
+        .filter((role) => role && !seen.has(role.slug) && seen.add(role.slug));
+    }
   }
 
   const warnSignature = () => state.warnings.join('\n');
@@ -776,6 +947,10 @@ export function mount(container, api, context) {
       changed = view.revision !== before.revision || view.pending?.turnId !== before.pending?.turnId
         || Boolean(view.pending) !== Boolean(before.pending)
         || (view.pending?.blockedReason ?? null) !== (before.pending?.blockedReason ?? null)
+        // A director turn moves from dispatching to writing without a new revision.
+        || (view.pending?.stage ?? null) !== (before.pending?.stage ?? null)
+        || (view.pending?.writerThread ?? null) !== (before.pending?.writerThread ?? null)
+        || (view.pending?.model ?? null) !== (before.pending?.model ?? null)
         || draftKey(draftOf(view)) !== draftKey(draftOf(before));
       if (applyView(view, seq) && !view.pending) {
         const last = view.floors?.at(-1);
@@ -887,8 +1062,7 @@ export function mount(container, api, context) {
     invoke('catalog').then(
       (catalog) => {
         const harnesses = list(catalog?.harnesses).filter((x) => x && typeof x.id === 'string');
-        state.models = new Map(harnesses.map((x) => [x.id,
-          list(x.models).map((m) => String(m?.label || m?.id || '').trim()).filter(Boolean)]));
+        state.models = new Map(harnesses.map((x) => [x.id, catalogModels(x.models)]));
         if (harnesses.length) fromCatalog = harnesses.filter((x) => x.ready).map((x) => x.id);
         if (availableFailed && fromCatalog) state.available = fromCatalog;
         if (!disposed) render();
@@ -1005,21 +1179,26 @@ export function mount(container, api, context) {
     const story = state.story;
     const hand = currentHand();
     const text = draftBox.value.trim();
-    if (!story || held(story) || state.busy || !text || !story.bindings?.[hand]) return;
+    if (!story || held(story) || state.busy || state.writerSaving || !text || !canDispatch(story, hand)) return;
     const floor = lastIndex(story) + 1;
+    const directed = isDirectorMode(story);
     return act(async () => {
-      const { view, seq } = await call('start', selection({ input: text }));
+      const params = directed ? directorParams(story, hand, { input: text }) : selection({ input: text });
+      const { view, seq } = await call('start', params);
       draftBox.value = '';
       state.drafts.delete(story.id);
       applyView(view, seq);
       pendingScroll = 'bottom';
-      announce(`已交给 ${handName(hand)}，正在写第 ${floor} 楼`);
+      announce(directed
+        ? `已交给酒馆导演，派 ${handName(hand)} 写第 ${floor} 楼`
+        : `已交给 ${handName(hand)}，正在写第 ${floor} 楼`);
     }, { refresh: true });
   }
 
   // A stopped redraw leaves the original last floor exactly as it was; say so.
+  // A director sends a fresh writer next time, so only the direct flow asks for a new session.
   function endedText(pending, verb) {
-    const rebind = `${handName(pending.harness)} 要重新绑定一个新会话后才能继续执笔。`;
+    const rebind = viaDirector(pending) ? '' : `${handName(pending.harness)} 要重新绑定一个新会话后才能继续执笔。`;
     if (!isRedraft(pending)) return `${verb}本轮。${rebind}`;
     return `${verb}重抽，原来的第 ${lastIndex(state.story)} 楼没有变化。${rebind}`;
   }
@@ -1068,7 +1247,7 @@ export function mount(container, api, context) {
       if (disposed) return;
       const pending = state.story?.id === story.id ? state.story.pending : null;
       if (isAsking(pending) && !state.syncError) {
-        info(`${handName(pending.harness)} 的会话还在等待确认。处理好之后，再点「继续读取」。`);
+        info(`${pendingSession(pending).who}还在等待确认。处理好之后，再点「继续读取」。`);
       }
       if (!focusNext) focusNext = pending ? 'resume' : draftOf(state.story) ? 'salvage-text' : dockFocus();
       render();
@@ -1076,12 +1255,16 @@ export function mount(container, api, context) {
   }
 
   function undo() {
+    const directed = isDirectorMode(state.story);
     void act(async () => {
       const { view, seq } = await call('undo', selection());
       state.confirmUndo = false;
       applyView(view, seq);
-      focusNext = 'draft';
-      state.notice = { tone: 'info', text: '已撤回最后一楼。各后端都要重新绑定新会话。' };
+      focusNext = dockFocus();
+      state.notice = {
+        tone: 'info',
+        text: directed ? '已撤回最后一楼。下一楼会由导演派新的写手接着写。' : '已撤回最后一楼。各后端都要重新绑定新会话。',
+      };
       announce(state.notice.text);
     }, { refresh: true });
   }
@@ -1097,20 +1280,29 @@ export function mount(container, api, context) {
     const story = state.story;
     const hand = currentHand();
     const last = story?.floors?.at(-1);
-    if (!story || held(story) || state.busy || !last || !story.bindings?.[hand]) return;
+    if (!story || held(story) || state.busy || state.writerSaving || !last || !canDispatch(story, hand)) return;
+    const directed = isDirectorMode(story);
     void act(async () => {
-      const { id, revision, harness, thread } = selection();
-      const { view, seq } = await call('regenerate', { id, revision, harness, thread });
+      let params;
+      if (directed) {
+        params = directorParams(story, hand);
+      } else {
+        const { id, revision, harness, thread } = selection();
+        params = { id, revision, harness, thread };
+      }
+      const { view, seq } = await call('regenerate', params);
       applyView(view, seq);
       pendingScroll = 'bottom';
-      announce(`已交给 ${handName(hand)}，正在重抽第 ${last.index} 楼`);
+      announce(directed
+        ? `已交给酒馆导演，派 ${handName(hand)} 重抽第 ${last.index} 楼`
+        : `已交给 ${handName(hand)}，正在重抽第 ${last.index} 楼`);
     }, { refresh: true });
   }
 
   function pickCandidate(floor, to, back) {
     const story = state.story;
     if (!story || held(story) || state.busy || to < 0 || to >= candidateTotal(floor)) return;
-    if (hasBindings(story)) {
+    if (boundDirect(story)) {
       // Switching drafts recomputes the state, so every bound session has to start over: ask once.
       state.floorAsk = { id: story.id, index: floor.index, kind: 'candidate', to, back };
       focusNext = 'floor-ask-cancel';
@@ -1124,7 +1316,7 @@ export function mount(container, api, context) {
   function selectCandidate(index, to, back) {
     const story = state.story;
     if (!story || held(story)) return;
-    const wasBound = hasBindings(story);
+    const wasBound = boundDirect(story);
     void act(async () => {
       const { view, seq } = await call('floor.selectCandidate', {
         id: story.id, revision: story.revision, floorIndex: index, candidateIndex: to,
@@ -1133,7 +1325,7 @@ export function mount(container, api, context) {
       applyView(view, seq);
       const floor = list(view.floors).find((f) => f.index === index);
       const total = candidateTotal(floor);
-      info(`第 ${index} 楼换成了第 ${to + 1} 稿（${handName(floor?.harness)} 执笔）。`
+      info(`第 ${index} 楼换成了第 ${to + 1} 稿（${handName(floor?.harness)}${str(floor?.model) ? `，${shortModel(floor.model)}` : ''} 执笔）。`
         + (wasBound ? '各后端的专用会话已解除绑定，接着写之前要换一个新会话。' : ''));
       focusNext = to <= 0 ? `cand-next-${index}` : to >= total - 1 ? `cand-prev-${index}` : back;
     }, { refresh: true });
@@ -1160,12 +1352,13 @@ export function mount(container, api, context) {
     const story = state.story;
     if (!story || held(story)) return;
     const removed = lastIndex(story) - keep;
+    const rebind = isDirectorMode(story) ? '' : '各后端都要重新绑定新会话。';
     void act(async () => {
       const { view, seq } = await call('story.rollback', { id: story.id, revision: story.revision, keepFloors: keep });
       state.floorAsk = null;
       applyView(view, seq);
       pendingScroll = 'bottom';
-      info(`已回滚到第 ${keep} 楼，移除了后面的 ${removed} 楼。各后端都要重新绑定新会话。`);
+      info(`已回滚到第 ${keep} 楼，移除了后面的 ${removed} 楼。${rebind}`);
       focusNext = dockFocus();
     }, { refresh: true });
   }
@@ -1203,7 +1396,7 @@ export function mount(container, api, context) {
       render();
       return;
     }
-    const wasBound = hasBindings(story);
+    const wasBound = boundDirect(story);
     void act(async () => {
       const { view, seq } = await call('floor.edit', {
         id: story.id, revision: story.revision, floorIndex: edit.index, input: edit.input.trim(), text: edit.text.trim(),
@@ -1301,13 +1494,14 @@ export function mount(container, api, context) {
     if (!story || !draft || state.busy) return;
     const name = handName(draft.harness);
     const safe = draft.mode === 'regenerate' ? `原来的第 ${lastIndex(story)} 楼没有变化` : '正式剧情没有变化';
+    const rebind = isDirectorMode(story) ? '' : `${name} 要重新绑定一个新会话后才能继续执笔。`;
     state.salvaging = 'discard';
     void act(async () => {
       const { view, seq } = await call('draft.discard', { id: story.id, revision: story.revision });
       state.draftEdit.delete(story.id);
       state.draftAsk = null;
       applyView(view, seq);
-      info(`已放弃草稿，${safe}。${name} 要重新绑定一个新会话后才能继续执笔。`);
+      info(`已放弃草稿，${safe}。${rebind}`);
       focusNext = dockFocus();
     }, { refresh: true }).then(() => { state.salvaging = null; });
   }
@@ -1367,8 +1561,12 @@ export function mount(container, api, context) {
       render();
       return;
     }
+    const story = state.story;
     void act(async () => {
-      const params = selection({ input: text });
+      // A director-mode preview needs no bound thread; the writer choices shape the prompt instead.
+      const params = isDirectorMode(story)
+        ? directorParams(story, currentHand(), { input: text })
+        : selection({ input: text });
       let result;
       try {
         const detail = await invoke('previewDetail', params);
@@ -1426,6 +1624,129 @@ export function mount(container, api, context) {
     }
     focusNext = 'copy';
     render();
+  }
+
+  // ---------- director and writer choices
+
+  // director.setup for every mode; scope 'desk' reports in the settings drawer instead of the dock.
+  function runDirector(mode, extra = {}, scope = 'main') {
+    if (state.busy || disposed) return;
+    state.directorBusy = mode;
+    void act(async () => {
+      const result = await invoke('director.setup', { mode, ...extra });
+      applyDirector(result);
+      const director = state.director;
+      if ((mode === 'create' || mode === 'bind') && !director) throw new Error('没有收到导演会话，请稍后再试。');
+      let text;
+      if (mode === 'create') {
+        text = `酒馆导演已就位（${handName(director.harness)}${director.model ? `，${shortModel(director.model)}` : ''}）。选好执笔后端就可以开写。`;
+      } else if (mode === 'bind') {
+        text = `已绑定导演会话 ${director.thread.slice(0, 8)}。选好执笔后端就可以开写。`;
+        state.directorBindOpen = false;
+        state.directorBindDraft = '';
+      } else if (mode === 'clear') {
+        text = '已解绑酒馆导演。导演模式的故事要重新启动或绑定导演后才能续写。';
+      } else {
+        text = '角色定义已同步：story-director、story-writer、story-analyzer。';
+      }
+      if (scope === 'desk') say(text);
+      else info(text);
+      if (scope === 'main' && director && (mode === 'create' || mode === 'bind')) focusNext = 'draft';
+    }, { scope }).finally(() => { state.directorBusy = false; });
+  }
+
+  function createDirector(scope) {
+    const d = state.defaultDirector;
+    runDirector('create', {
+      harness: d.harness,
+      ...(d.model ? { model: d.model } : {}),
+      ...(d.thinking ? { thinking: d.thinking } : {}),
+    }, scope);
+  }
+
+  function toggleDirectorBind() {
+    state.directorBindOpen = !state.directorBindOpen;
+    state.notice = null;
+    focusNext = state.directorBindOpen ? 'director-thread' : 'director-bind-toggle';
+    render();
+  }
+
+  function bindDirector() {
+    // Sent as pasted, like a writer binding: the backend parses links and rejects other hosts.
+    const thread = state.directorBindDraft.trim();
+    if (!thread) {
+      state.notice = { tone: 'error', text: '请粘贴导演会话的链接或 ID。' };
+      announce(state.notice.text);
+      focusNext = 'director-thread';
+      render();
+      return;
+    }
+    runDirector('bind', { thread });
+  }
+
+  // Writer choices are kept locally at once and saved with the story while it is idle, so the
+  // next turn uses them even if saving fails; every turn also sends them explicitly.
+  // Saving is quiet: it never sets busy, only holds the dock controls that would race on the
+  // revision, and the revision it adds is not allowed to rebuild the manuscript (and its plates).
+  function saveWriter(patch, spoken) {
+    const story = state.story;
+    if (!story || held(story) || state.busy || state.writerSaving || !isDirectorMode(story)) {
+      render();
+      return;
+    }
+    const keep = activeElement()?.getAttribute('data-focus') ?? null;
+    state.writerSaving = true;
+    state.notice = null;
+    render();
+    void (async () => {
+      try {
+        const { view, seq } = await call('story.configure', { id: story.id, revision: story.revision, ...patch });
+        if (disposed) return;
+        const base = quietRevision?.id === story.id && quietRevision.to === story.revision ? quietRevision.from : story.revision;
+        if (applyView(view, seq)) quietRevision = { id: view.id, from: base, to: view.revision };
+        if (spoken) announce(spoken);
+      } catch (error) {
+        if (disposed) return;
+        state.notice = { tone: 'error', text: `${errorText(error)} 这次的选择仍会用在下一轮。` };
+        announce(state.notice.text);
+        await refreshStory();
+      } finally {
+        if (!disposed) {
+          state.writerSaving = false;
+          if (!focusNext && keep) focusNext = keep;
+          render();
+        }
+      }
+    })();
+  }
+
+  function pickWriter(hand, change) {
+    const story = state.story;
+    if (!story || state.busy) return;
+    const next = { ...writerPick(story, hand), ...change };
+    if ('model' in change) {
+      // A thinking level only carries over when the new model offers it too.
+      const meta = findModel(hand, next.model);
+      if (!next.model || (meta && !meta.thinkingOptions.includes(next.thinking))) next.thinking = '';
+    }
+    const compact = (c) => ({ ...(c.model ? { model: c.model } : {}), ...(c.thinking ? { thinking: c.thinking } : {}) });
+    const choice = compact({ model: next.model, thinking: next.thinking });
+    picksOf(story.id).hands[hand] = { model: next.model, thinking: next.thinking };
+    const saved = {};
+    for (const [key, value] of Object.entries(isPlainObject(story.writerModels) ? story.writerModels : {})) {
+      if (isPlainObject(value)) saved[key] = compact({ model: str(value.model), thinking: str(value.thinking) });
+    }
+    const spoken = 'model' in change
+      ? `${handName(hand)} 写手改用${choice.model ? ` ${modelLabel(hand, choice.model)}` : '后端默认模型'}`
+      : `思考深度改为${choice.thinking ? thinkingName(choice.thinking) : '默认'}`;
+    saveWriter({ writerModels: { ...saved, [hand]: choice } }, spoken);
+  }
+
+  function pickRole(slug) {
+    const story = state.story;
+    if (!story || state.busy || !slug) return;
+    picksOf(story.id).role = slug;
+    saveWriter({ writerRole: slug }, `写手子体改为${roleName(slug)}`);
   }
 
   // ---------- desk: story settings and the shared libraries
@@ -1891,6 +2212,9 @@ export function mount(container, api, context) {
       const confirm = state.desk.confirm;
       if (confirm) cancelDelete(confirm.kind, confirm.id);
       else closeDesk();
+    } else if (state.directorBindOpen && event.target?.getAttribute?.('data-focus') === 'director-thread') {
+      event.stopPropagation();
+      toggleDirectorBind();
     } else if (state.confirmUndo && (dock.contains(event.target) || !state.floorAsk)) {
       event.stopPropagation();
       state.confirmUndo = false;
@@ -2175,9 +2499,21 @@ export function mount(container, api, context) {
     h('div', { class: 'ts-colophon' },
       h('span', { class: 'ts-floor-no', text: `第 ${floor.index} 楼` }),
       h('span', { class: 'ts-hand-tag', text: handName(floor.harness) }),
+      modelNote(floor),
       notes.map((note) => h('span', { class: 'ts-floor-note', text: note })),
       floorTools(story, floor, editing)),
     ask ? floorConfirm(story, floor, ask) : null);
+  }
+
+  // The model a floor was written with, set beside its writer like a diluted seal of the same ink.
+  function modelNote(item) {
+    const model = shortModel(item?.model);
+    if (!model) return null;
+    const thinking = str(item.thinking);
+    const role = str(item.writerRole);
+    const title = [`模型 ${model}`, thinking ? `思考 ${thinkingName(thinking)}` : '', role ? `写手子体 ${roleName(role)}` : '']
+      .filter(Boolean).join('，');
+    return h('span', { class: 'ts-model-note', title, text: model });
   }
 
   // The floor's own commands, set after its colophon like marginalia: drafts stay readable,
@@ -2188,8 +2524,14 @@ export function mount(container, api, context) {
     const locked = state.busy || held(story) || Boolean(state.edit);
     const kids = [];
     if (candidateTotal(floor) > 1) kids.push(candidateSwitch(floor, locked));
+    const origin = str(floor.writerThread);
     if (!held(story) && !editing) {
       kids.push(h('span', { class: 'ts-tools' },
+        openThread && origin ? h('button', {
+          class: 'ts-mini ts-origin', type: 'button', 'data-focus': `floor-thread-${n}`,
+          'aria-label': `打开第 ${n} 楼的写手会话`, title: '在 CodexHost 打开写这一楼的写手子会话',
+          onclick: () => openThread(origin), text: '原会话',
+        }) : null,
         h('button', {
           class: 'ts-mini', type: 'button', 'data-focus': `floor-edit-${n}`, disabled: locked,
           'aria-label': `编辑第 ${n} 楼`, onclick: () => openEdit(floor), text: '编辑',
@@ -2214,8 +2556,12 @@ export function mount(container, api, context) {
     const total = candidateTotal(floor);
     const at = candidateAt(floor);
     const metas = Array.from({ length: total }, (_, i) => candidateMeta(floor, i));
-    const describe = (meta, i) => `第 ${i + 1} 稿：${handName(meta?.harness ?? (i === at ? floor.harness : null))}`
-      + (Number(meta?.durationMs) > 0 ? `，${formatDuration(Number(meta.durationMs))}` : '');
+    const describe = (meta, i) => {
+      const model = shortModel(meta?.model ?? (i === at ? floor.model : ''));
+      return `第 ${i + 1} 稿：${handName(meta?.harness ?? (i === at ? floor.harness : null))}`
+        + (model ? `（${model}）` : '')
+        + (Number(meta?.durationMs) > 0 ? `，${formatDuration(Number(meta.durationMs))}` : '');
+    };
     return h('span', {
       class: 'ts-cand', role: 'group', 'aria-label': `第 ${n} 楼的候选稿`,
       title: metas.map(describe).join('\n'),
@@ -2243,7 +2589,7 @@ export function mount(container, api, context) {
       const total = lastIndex(story);
       const span = total - n > 1 ? `第 ${n + 1} 至 ${total} 楼` : `第 ${total} 楼`;
       return h('div', { class: 'ts-confirm', role: 'group', 'aria-label': `确认回滚到第 ${n} 楼` },
-        h('p', { text: `回滚到第 ${n} 楼？${span}会被移除，各后端的专用会话都会解除绑定。想留下原来的走向，可以先在这一楼「分叉」。` }),
+        h('p', { text: `回滚到第 ${n} 楼？${span}会被移除${isDirectorMode(story) ? '' : '，各后端的专用会话都会解除绑定'}。想留下原来的走向，可以先在这一楼「分叉」。` }),
         h('div', { class: 'ts-row ts-row-end' }, keep,
           h('button', {
             class: 'ts-danger', type: 'button', 'data-focus': 'floor-ask-confirm', disabled: locked,
@@ -2281,7 +2627,7 @@ export function mount(container, api, context) {
     const lines = edit.text.split('\n').length + Math.ceil(edit.text.length / 36);
     const hint = story.pending ? '等这一轮写完，才能保存修改。'
       : draftOf(story) ? '先处理正文末尾的草稿，才能保存修改。'
-      : hasBindings(story) ? '保存后，各后端的专用会话都会解除绑定，接着写之前要换一个新会话。'
+      : boundDirect(story) ? '保存后，各后端的专用会话都会解除绑定，接着写之前要换一个新会话。'
         : '保存后，下一楼会按修改后的内容接着写。';
     const node = h('div', { class: 'ts-redact', role: 'group', 'aria-label': `修改第 ${n} 楼` },
       h('label', { class: 'ts-label', for: inputId, text: `${story.player}的行动` }),
@@ -2332,15 +2678,22 @@ export function mount(container, api, context) {
     const n = redraft ? lastIndex(story) : lastIndex(story) + 1;
     const stalled = Boolean(state.syncError) || !pending.turnId || Boolean(pending.stopping);
     const asking = isAsking(pending) && !stalled;
+    const directed = viaDirector(pending);
     const subject = redraft ? `第 ${n} 楼的重抽` : '这一楼';
+    const model = pendingModel(pending);
+    let working;
+    if (!directed) working = redraft ? `正在用 ${name} 重抽第 ${n} 楼的新候选…` : `${name} 正在执笔…`;
+    else if (pending.stage === 'writing') working = redraft ? `${name}${model} 写手正在重抽第 ${n} 楼的新候选…` : `${name}${model} 写手正在执笔…`;
+    else working = `酒馆导演正在派发 ${name} 写手子会话…`;
     const label = !pending.turnId
       ? `${subject}没有收到发送回执。`
       : pending.stopping
         ? `${subject}正在停止或等待确认。`
         : state.syncError
           ? `${subject}暂时读不到结果。`
-          : asking ? `${name} 正在写作会话里等待你的确认。`
-            : redraft ? `正在用 ${name} 重抽第 ${n} 楼的新候选…` : `${name} 正在执笔…`;
+          : asking
+            ? directed ? `${pendingSession(pending).who}正在等待你的确认。` : `${name} 正在写作会话里等待你的确认。`
+            : working;
     const next = candidateTotal(story.floors.at(-1)) + 1;
     return h('article', {
       class: `ts-floor is-pending${redraft ? ' is-redraft' : ''}${stalled ? ' is-stalled' : ''}${asking ? ' is-asking' : ''}`,
@@ -2352,7 +2705,8 @@ export function mount(container, api, context) {
     redraft ? h('p', { class: 'ts-hint ts-keep', text: `原来的第 ${n} 楼保留在上方，不会被覆盖。新稿写好后会作为第 ${next} 稿并列保存。` }) : null,
     h('p', { class: 'ts-colophon' },
       h('span', { class: 'ts-floor-no', text: redraft ? `第 ${n} 楼，第 ${next} 稿` : `第 ${n} 楼` }),
-      h('span', { class: 'ts-hand-tag', text: name })));
+      h('span', { class: 'ts-hand-tag', text: name }),
+      modelNote(pending)));
   }
 
   // A reply that could not be written in whole: a loose slip under the last floor, not yet part of the story.
@@ -2411,7 +2765,10 @@ export function mount(container, api, context) {
     const asking = state.draftAsk?.id === story.id;
     const confirm = asking
       ? h('div', { class: 'ts-confirm', role: 'group', 'aria-label': '确认放弃草稿' },
-        h('p', { text: `放弃这份草稿？${redraft ? `原来的第 ${n} 楼` : '正式剧情'}不会有任何变化，${name} 的专用会话会解除绑定，之后要重新绑定一个新会话。` }),
+        h('p', {
+          text: `放弃这份草稿？${redraft ? `原来的第 ${n} 楼` : '正式剧情'}不会有任何变化`
+            + (isDirectorMode(story) ? '，下一轮导演会派新的写手接着写。' : `，${name} 的专用会话会解除绑定，之后要重新绑定一个新会话。`),
+        }),
         h('div', { class: 'ts-row ts-row-end' },
           h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'salvage-keep', onclick: cancelDiscardDraft, text: '保留' }),
           h('button', {
@@ -2419,10 +2776,12 @@ export function mount(container, api, context) {
             onclick: discardDraft, text: working('discard') ? '正在放弃…' : '放弃草稿',
           })))
       : null;
-    const session = openThread && draft.thread
+    // A director-mode draft names its writer sub-session; a direct one, the bound thread.
+    const draftThread = str(draft.writerThread) || str(draft.thread);
+    const session = openThread && draftThread
       ? h('button', {
-        class: 'ts-mini', type: 'button', 'data-focus': 'salvage-thread', onclick: () => openThread(draft.thread),
-        text: '打开写作会话',
+        class: 'ts-mini', type: 'button', 'data-focus': 'salvage-thread', onclick: () => openThread(draftThread),
+        text: str(draft.writerThread) ? '打开写手会话' : '打开写作会话',
       })
       : null;
 
@@ -2597,9 +2956,14 @@ export function mount(container, api, context) {
     const s = state.story;
     const ask = state.floorAsk;
     const draft = draftOf(s);
+    // A revision that only saved writer choices changes nothing in the manuscript.
+    const quiet = quietRevision?.id === s.id && quietRevision.to === s.revision;
     // With a draft open, its notices and busy labels are drawn inside the draft card.
-    return JSON.stringify([s.id, s.revision, lastIndex(s), s.floors.length, s.pending?.key, s.pending?.turnId,
+    return JSON.stringify([s.id, quiet ? quietRevision.from : s.revision, lastIndex(s), s.floors.length, s.pending?.key, s.pending?.turnId,
       s.pending?.mode ?? null, Boolean(s.pending?.stopping), s.pending?.blockedReason ?? null,
+      // Director turns change stage and writer without a new revision; the mode rewords the confirmations.
+      s.dispatchMode ?? null, s.pending?.stage ?? null, s.pending?.writerThread ?? null, s.pending?.model ?? null,
+      state.writerRoles.length,
       Boolean(state.syncError), greetingAt(s), greetingTotal(s),
       isStage3(s) || !s.floors.length || draft ? state.busy : false, hasBindings(s),
       state.edit ? [state.edit.id, state.edit.index] : null,
@@ -2641,6 +3005,7 @@ export function mount(container, api, context) {
 
   function handPicker(story, hand, locked) {
     const name = `ts-hand-${uid}`;
+    const directed = isDirectorMode(story);
     return h('fieldset', { class: 'ts-hands', disabled: locked || state.busy },
       h('legend', {
         text: !locked ? '下一楼由谁执笔'
@@ -2649,8 +3014,12 @@ export function mount(container, api, context) {
       }),
       h('div', { class: 'ts-hand-row' }, HANDS.map((x) => {
         const off = !usable(x.id);
-        const status = off ? '不可用' : story.bindings?.[x.id] ? '已绑定' : '待绑定';
-        return h('label', { class: 'ts-hand', 'data-hand': x.id },
+        // With a director every ready writer can be sent at once; the pill names its chosen model.
+        const model = !off && directed ? shortModel(writerPick(story, x.id).model) : '';
+        const status = off ? '不可用'
+          : directed ? model || '可派发'
+            : story.bindings?.[x.id] ? '已绑定' : '待绑定';
+        return h('label', { class: 'ts-hand', 'data-hand': x.id, title: model ? `${x.name}，模型 ${model}` : null },
           h('input', {
             type: 'radio', name, value: x.id, checked: x.id === hand, disabled: off, 'data-focus': `hand-${x.id}`,
             onchange: () => {
@@ -2670,8 +3039,8 @@ export function mount(container, api, context) {
   function modelNames(hand) {
     const names = new Map();
     const prefix = new RegExp(`^${hand.replace(/[^\w-]/g, '')}/`, 'i');
-    for (const raw of state.models.get(hand) ?? []) {
-      const name = String(raw).replace(prefix, '').trim();
+    for (const model of modelsOf(hand)) {
+      const name = String(model.label || model.id).replace(prefix, '').trim();
       const key = name.toLowerCase();
       if (name && !names.has(key)) names.set(key, name);
       if (names.size >= 2) break;
@@ -2683,7 +3052,7 @@ export function mount(container, api, context) {
   // a Codex thread started inside a code repository picks up that repository's own rules.
   function modelTip(hand) {
     if (hand === 'antigravity') {
-      const names = (state.models.get('antigravity') ?? []).slice(0, 2);
+      const names = modelNames('antigravity');
       const example = names.length ? `（例如 ${names.join('、')}）` : '';
       return h('p', {
         class: 'ts-tip',
@@ -2739,18 +3108,23 @@ export function mount(container, api, context) {
   function writePanel(story, hand) {
     const name = handName(hand);
     const total = lastIndex(story);
-    const binding = story.bindings[hand];
+    const directed = isDirectorMode(story);
+    const binding = directed ? null : story.bindings[hand];
     draftBox.placeholder = `${story.player}接下来做什么？`;
     draftBox.disabled = state.busy;
     sendBtn = h('button', {
       class: 'ts-primary', type: 'button', 'data-hand': hand, 'data-focus': 'send',
-      disabled: state.busy || !draftBox.value.trim(), onclick: () => { void send(); },
+      disabled: state.busy || state.writerSaving || !draftBox.value.trim() || (directed && !canDispatch(story, hand)),
+      onclick: () => { void send(); },
       title: '⌘/Ctrl + Enter',
       text: state.busy ? '正在发送…' : `交给 ${name} 续写`,
     });
+    const undoText = directed
+      ? `撤回第 ${total} 楼？下一楼会由导演派新的写手接着写。`
+      : `撤回第 ${total} 楼？撤回后三个后端的专用会话都会解除绑定，之后要各换一个新会话。`;
     const actions = state.confirmUndo
       ? h('div', { class: 'ts-confirm' },
-        h('p', { text: `撤回第 ${total} 楼？撤回后三个后端的专用会话都会解除绑定，之后要各换一个新会话。` }),
+        h('p', { text: undoText }),
         h('div', { class: 'ts-row ts-row-end' },
           h('button', {
             class: 'ts-btn', type: 'button', 'data-focus': 'undo-cancel',
@@ -2760,16 +3134,130 @@ export function mount(container, api, context) {
       : h('div', { class: 'ts-row ts-actions' },
         h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'preview', disabled: state.busy, onclick: preview, text: '预览上下文' }),
         total ? h('button', {
-          class: 'ts-btn', type: 'button', 'data-focus': 'undo', disabled: state.busy,
+          class: 'ts-btn', type: 'button', 'data-focus': 'undo', disabled: state.busy || state.writerSaving,
           onclick: () => { state.confirmUndo = true; focusNext = 'undo-cancel'; render(); }, text: '撤回上一楼',
         }) : null,
         redraftButton(story, hand),
         sendBtn);
     return h('div', { class: 'ts-write' },
-      h('p', { class: 'ts-thread' },
+      directed ? writerBar(story, hand) : h('p', { class: 'ts-thread' },
         h('span', { text: `写作会话 ${binding.thread.slice(0, 8)}` }),
         threadButton(binding.thread, '打开')),
+      directed ? rolesTip() : null,
       draftBox, noticeLine(), actions);
+  }
+
+  // Director mode: model, thinking depth and writer role for the next turn, one compact line.
+  function writerBar(story, hand) {
+    const pick = writerPick(story, hand);
+    const models = modelsOf(hand);
+    const thinking = pick.meta?.thinkingOptions ?? [];
+    const model = h('select', {
+      class: 'ts-choice ts-writer-model', 'aria-label': '写手模型', 'data-focus': 'writer-model', disabled: state.busy || state.writerSaving,
+      title: pick.model ? `${handName(hand)} 写手模型：${modelLabel(hand, pick.model)}` : `${handName(hand)} 写手使用后端默认模型`,
+      onchange: (event) => pickWriter(hand, { model: event.target.value }),
+    },
+    // Antigravity needs a concrete model, so only the other writers may defer to their backend.
+    hand !== 'antigravity' ? h('option', { value: '', text: '后端默认模型' }) : null,
+    models.map((m) => h('option', { value: m.id, text: m.label })),
+    pick.model && !pick.meta
+      ? h('option', { value: pick.model, text: models.length ? `${shortModel(pick.model)}（不在模型目录中）` : shortModel(pick.model) })
+      : null);
+    model.value = pick.model;
+
+    let depth = null;
+    if (thinking.length) {
+      depth = h('select', {
+        class: 'ts-choice ts-writer-think', 'aria-label': '思考深度', 'data-focus': 'writer-thinking', disabled: state.busy || state.writerSaving,
+        onchange: (event) => pickWriter(hand, { thinking: event.target.value }),
+      },
+      h('option', { value: '', text: '思考：默认' }),
+      thinking.map((id) => h('option', { value: id, text: `思考：${thinkingName(id)}` })));
+      depth.value = pick.thinking;
+    }
+
+    const roles = writerRoles();
+    const current = writerRole(story);
+    const known = roles.find((r) => r.slug === current);
+    const role = h('select', {
+      class: 'ts-choice ts-writer-role', 'aria-label': '写手子体', 'data-focus': 'writer-role', disabled: state.busy || state.writerSaving,
+      title: known?.description ? `写手子体：${known.description}` : '写手子体：每轮派出的写手按这个角色写作',
+      onchange: (event) => pickRole(event.target.value),
+    },
+    roles.map((r) => h('option', { value: r.slug, text: roleLabel(r) })),
+    known ? null : h('option', { value: current, text: `${current}（未安装）`, disabled: true }));
+    role.value = current;
+
+    const thread = state.director?.thread;
+    return h('div', {
+      class: `ts-writer-bar${depth ? '' : ' is-plain'}`, role: 'group', 'aria-label': `${handName(hand)} 写手设置`,
+    },
+    model, depth, role,
+    openThread && thread ? h('button', {
+      class: 'ts-mini ts-writer-link', type: 'button', 'data-focus': 'director-open',
+      title: `在 CodexHost 打开酒馆导演的会话（${thread.slice(0, 8)}）`, onclick: () => openThread(thread), text: '导演会话',
+    }) : null);
+  }
+
+  // Shown only once the backend has said the role definitions are missing.
+  function rolesTip() {
+    if (!state.directorKnown || state.rolesInstalled) return null;
+    return h('p', { class: 'ts-tip' },
+      '写手角色定义还没有安装，派出的写手可能不按书房规范写作。',
+      h('button', {
+        class: 'ts-link', type: 'button', 'data-focus': 'roles-install', disabled: state.busy,
+        onclick: () => runDirector('installRoles'),
+        text: state.busy && state.directorBusy === 'installRoles' ? '正在同步…' : '同步角色定义',
+      }));
+  }
+
+  // Director mode before a director exists: the one step left, in place of three binding guides.
+  function directorSetupPanel() {
+    const d = state.defaultDirector;
+    const titleId = `ts-director-title-${uid}`;
+    const formId = `ts-director-bind-${uid}`;
+    const working = (mode) => state.busy && state.directorBusy === mode;
+    let form = null;
+    if (state.directorBindOpen) {
+      const bindBtn = h('button', {
+        class: 'ts-ghost', type: 'button', 'data-focus': 'director-bind',
+        disabled: state.busy || !state.directorBindDraft.trim(), onclick: bindDirector,
+        text: working('bind') ? '正在核对…' : '绑定',
+      });
+      form = h('div', { class: 'ts-inline ts-director-bind', id: formId },
+        h('input', {
+          class: 'ts-field', value: state.directorBindDraft, autocomplete: 'off', spellcheck: 'false',
+          placeholder: '导演会话的链接或 ID', 'aria-label': '导演会话的链接或 ID', 'data-focus': 'director-thread',
+          disabled: state.busy,
+          oninput: (event) => {
+            state.directorBindDraft = event.target.value;
+            bindBtn.disabled = state.busy || !state.directorBindDraft.trim();
+          },
+          onkeydown: (event) => { if (event.key === 'Enter') bindDirector(); },
+        }),
+        bindBtn);
+    }
+    return h('section', { class: 'ts-director-setup', 'data-hand': d.harness, 'aria-labelledby': titleId },
+      h('h2', { class: 'ts-director-title', id: titleId, text: '酒馆导演还没有就位' }),
+      h('p', {
+        class: 'ts-hint',
+        text: `由酒馆导演每轮派发全新写手，切换三端与模型无需反复绑定。默认导演：${handName(d.harness)} · ${modelLabel(d.harness, d.model)} (${d.thinking})。`,
+      }),
+      usable(d.harness) ? null : h('p', {
+        class: 'ts-tip', text: `${handName(d.harness)} 目前不可用，一键启动可能失败；可以先绑定一个已有的导演会话。`,
+      }),
+      h('div', { class: 'ts-row ts-director-actions' },
+        h('button', {
+          class: 'ts-primary', type: 'button', 'data-focus': 'director-create', disabled: state.busy,
+          onclick: () => createDirector('main'), text: working('create') ? '正在启动导演…' : '一键启动酒馆导演',
+        }),
+        h('button', {
+          class: 'ts-btn', type: 'button', 'data-focus': 'director-bind-toggle', disabled: state.busy,
+          'aria-expanded': String(state.directorBindOpen), 'aria-controls': state.directorBindOpen ? formId : null,
+          onclick: toggleDirectorBind, text: '绑定已有导演会话',
+        })),
+      form,
+      noticeLine());
   }
 
   // Redraws the last floor with the selected, bound writer; the result joins it as another draft.
@@ -2778,7 +3266,7 @@ export function mount(container, api, context) {
     if (!isStage3(story) || !last) return null;
     const same = last.harness === hand;
     return h('button', {
-      class: 'ts-btn', type: 'button', 'data-focus': 'redraft', disabled: state.busy, onclick: regenerate,
+      class: 'ts-btn', type: 'button', 'data-focus': 'redraft', disabled: state.busy || state.writerSaving, onclick: regenerate,
       title: `让 ${handName(hand)} 重写第 ${last.index} 楼，新稿和原稿并列保留`,
       text: same ? '重抽最后一楼' : `换 ${handName(hand)} 重抽`,
     });
@@ -2792,47 +3280,63 @@ export function mount(container, api, context) {
     // A redraw never touches the floor it redraws; every way out of it says so.
     const round = redraft ? '重抽' : '本轮';
     const safe = redraft ? `放弃重抽不会影响原来的第 ${n} 楼。` : '';
+    const directed = viaDirector(pending);
+    const session = pendingSession(pending);
+    const model = pendingModel(pending);
+    // A director spends no bound session: abandoning a turn only means sending it again.
+    const after = directed ? `放弃${round}后可以直接重新发送。` : `放弃${round}后，要为 ${name} 重新绑定一个新会话。`;
+    const sessions = () => [
+      threadButton(session.thread, session.label),
+      session.extra ? threadButton(session.extra, '导演会话') : null,
+    ];
     const discardBtn = h('button', {
       class: 'ts-danger', type: 'button', 'data-focus': 'discard', disabled: state.busy, onclick: discard, text: `放弃${round}`,
     });
     if (!pending.turnId) {
+      const lost = directed
+        ? `没有收到酒馆导演的派发回执。请先打开导演会话确认是否已发出；${after}${safe}`
+        : `没有收到 ${name} 的发送回执。请先打开写作会话确认是否已发出；${after}${safe}`;
       return h('div', { class: 'ts-stalled' },
-        h('p', { class: 'ts-hint', text: `没有收到 ${name} 的发送回执。请先打开写作会话确认是否已发出；放弃${round}后，要为 ${name} 重新绑定一个新会话。${safe}` }),
+        h('p', { class: 'ts-hint', text: lost }),
         noticeLine(),
-        h('div', { class: 'ts-row ts-row-end' }, threadButton(pending.thread), discardBtn));
+        h('div', { class: 'ts-row ts-row-end' }, sessions(), discardBtn));
     }
     if (pending.stopping) {
+      const unsure = directed
+        ? `这次派发${redraft ? '重抽' : ''}的停止结果尚未确认。可以重试停止，或直接放弃${round}。${safe}`
+        : `${name} 这次${redraft ? '重抽' : '执笔'}的停止结果尚未确认。可以重试停止，或直接放弃${round}并更换新会话。${safe}`;
       return h('div', { class: 'ts-stalled' },
-        h('p', { class: 'ts-hint', text: `${name} 这次${redraft ? '重抽' : '执笔'}的停止结果尚未确认。可以重试停止，或直接放弃${round}并更换新会话。${safe}` }),
+        h('p', { class: 'ts-hint', text: unsure }),
         noticeLine(),
         h('div', { class: 'ts-row ts-row-end' },
-          threadButton(pending.thread),
+          sessions(),
           h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'stop', disabled: state.busy, onclick: stop, text: state.busy ? '正在停止…' : '重试停止' }),
           discardBtn));
     }
     if (state.syncError) {
+      const still = directed ? `如果 ${name} 写手还在写，可以稍后重新读取。` : `如果 ${name} 的会话还在写，可以稍后重新读取。`;
       return h('div', { class: 'ts-stalled' },
         h('p', { class: 'ts-notice is-error', text: state.syncError }),
-        h('p', { class: 'ts-hint', text: `如果 ${name} 的会话还在写，可以稍后重新读取。放弃${round}后，要为 ${name} 重新绑定一个新会话。${safe}` }),
+        h('p', { class: 'ts-hint', text: `${still}${after}${safe}` }),
         noticeLine(),
         h('div', { class: 'ts-row ts-row-end' },
-          threadButton(pending.thread),
+          sessions(),
           h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'retry', disabled: state.busy, onclick: retrySync, text: '重新读取' }),
           discardBtn));
     }
     if (isAsking(pending)) {
-      // Held for approval: the way forward is in the writer's own session, so that is the main action here.
-      const open = openThread && pending.thread;
+      // Held for approval: the way forward is in the session that asked, so that is the main action here.
+      const open = openThread && session.thread;
       const resumeBtn = h('button', {
         class: open ? 'ts-ghost' : 'ts-primary', type: 'button', 'data-focus': 'resume',
         disabled: state.busy || state.reading, onclick: resume, text: state.reading ? '正在读取…' : '继续读取',
       });
-      return h('div', { class: 'ts-asking', role: 'group', 'aria-label': `${name} 等待确认` },
+      return h('div', { class: 'ts-asking', role: 'group', 'aria-label': `${session.who}等待确认` },
         h('p', {
           class: 'ts-asking-text',
           text: open
-            ? `${name} 的写作会话正在等待你的确认或审批。请打开会话处理，再回来继续读取。`
-            : `${name} 的写作会话正在等待你的确认或审批。请到 CodexHost 里打开这个会话处理，再回来继续读取。`,
+            ? `${session.who}正在等待你的确认或审批。请打开会话处理，再回来继续读取。`
+            : `${session.who}正在等待你的确认或审批。请到 CodexHost 里打开这个会话处理，再回来继续读取。`,
         }),
         safe ? h('p', { class: 'ts-hint', text: safe }) : null,
         noticeLine(),
@@ -2844,25 +3348,34 @@ export function mount(container, api, context) {
             }),
             h('button', {
               class: 'ts-btn is-danger', type: 'button', 'data-focus': 'discard', disabled: state.busy,
-              title: `不再等待 ${name}，直接丢弃这一轮`, onclick: discard, text: `放弃${round}`,
+              title: `不再等待${directed ? '这一轮派发' : ` ${name}`}，直接丢弃这一轮`, onclick: discard, text: `放弃${round}`,
             })),
           h('span', { class: 'ts-row-tools' },
             resumeBtn,
             open ? h('button', {
-              class: 'ts-primary', type: 'button', 'data-focus': 'ask-open', onclick: () => openThread(pending.thread),
-              text: '打开写作会话',
+              class: 'ts-primary', type: 'button', 'data-focus': 'ask-open', onclick: () => openThread(session.thread),
+              text: session.label,
             }) : null)));
     }
+    let waiting;
+    if (!directed) {
+      waiting = redraft
+        ? `${name} 正在重抽第 ${n} 楼，写好后会作为新候选出现在上方。${safe}`
+        : `${name} 正在写第 ${n + 1} 楼。写完后会自动出现在上方。`;
+    } else if (pending.stage === 'writing') {
+      waiting = redraft
+        ? `${name}${model} 写手正在重抽第 ${n} 楼，写好后会作为新候选出现在上方。${safe}`
+        : `${name}${model} 写手正在写第 ${n + 1} 楼。写完后会自动出现在上方。`;
+    } else {
+      waiting = redraft
+        ? `酒馆导演正在派发 ${name} 写手子会话，重抽第 ${n} 楼。${safe}`
+        : `酒馆导演正在派发 ${name} 写手子会话，第 ${n + 1} 楼写完后会自动出现在上方。`;
+    }
     return h('div', { class: 'ts-waiting' },
-      h('p', {
-        class: 'ts-hint',
-        text: redraft
-          ? `${name} 正在重抽第 ${n} 楼，写好后会作为新候选出现在上方。${safe}`
-          : `${name} 正在写第 ${n + 1} 楼。写完后会自动出现在上方。`,
-      }),
+      h('p', { class: 'ts-hint', text: waiting }),
       noticeLine(),
       h('div', { class: 'ts-row ts-row-end' },
-        threadButton(pending.thread),
+        sessions(),
         h('button', {
           class: 'ts-danger', type: 'button', 'data-focus': 'stop', disabled: state.busy, onclick: stop,
           text: state.busy ? '正在停止…' : `停止并放弃${round}`,
@@ -2875,13 +3388,17 @@ export function mount(container, api, context) {
     sendBtn = null;
     if (dock.hidden) { dock.replaceChildren(); return; }
     const hand = currentHand();
+    const directed = isDirectorMode(story);
+    // Until a director exists its card is the only thing to do here, so the writer row waits.
+    const setup = directed && !held(story) && !directorReady();
     let panel;
     if (story.pending) panel = pendingPanel(story);
     else if (draftOf(story)) panel = heldPanel(story);
-    else if (!story.bindings?.[hand]) panel = bindPanel(hand);
+    else if (setup) panel = directorSetupPanel();
+    else if (!directed && !story.bindings?.[hand]) panel = bindPanel(hand);
     else panel = writePanel(story, hand);
-    dock.dataset.hand = hand;
-    dock.replaceChildren(h('div', { class: 'ts-measure' }, handPicker(story, hand, held(story)), panel));
+    dock.dataset.hand = setup ? state.defaultDirector.harness : hand;
+    dock.replaceChildren(h('div', { class: 'ts-measure' }, setup ? null : handPicker(story, hand, held(story)), panel));
   }
 
   // While a draft waits, the next action stays typed but cannot be sent; the draft card carries its own notices.
@@ -2957,6 +3474,68 @@ export function mount(container, api, context) {
           h('span', { class: 'ts-entry-name', text: title }),
           tags.filter(Boolean).map((tag) => h('span', { class: 'ts-tag', text: tag }))),
         meta ? h('span', { class: 'ts-entry-meta', text: meta }) : null));
+  }
+
+  // How turns reach a writer. Shown only to backends that report dispatchMode; the director
+  // itself is shared by every story, so its controls act on it directly.
+  function dispatchPart(story) {
+    if (typeof story.dispatchMode !== 'string') return null;
+    const directed = isDirectorMode(story);
+    const select = h('select', {
+      class: 'ts-choice', 'aria-label': '调度方式', 'data-focus': 'story-dispatch',
+      onchange: (event) => {
+        const mode = event.target.value === 'direct' ? 'direct' : 'director';
+        configure({ dispatchMode: mode }, mode === 'director'
+          ? '已改为导演派写手：每一轮由酒馆导演派出全新的写手子会话。'
+          : '已改为直连专用线程：每个后端要各自绑定一个专用会话。');
+      },
+    },
+    h('option', { value: 'director', text: '导演派写手（默认，每轮全新子会话，免反复绑定）' }),
+    h('option', { value: 'direct', text: '直连专用线程（旧版每后端手绑模式）' }));
+    select.value = directed ? 'director' : 'direct';
+    if (!directed) {
+      return part('导演与调度', select,
+        h('p', { class: 'ts-hint', text: '每个后端要各自绑定一个专用会话；回滚、编辑或换稿之后，要重新绑定新会话。' }));
+    }
+
+    const director = state.director;
+    const working = (mode) => state.busy && state.directorBusy === mode;
+    const facts = director
+      ? [
+        ['导演', handName(director.harness || state.defaultDirector.harness)],
+        ['模型', director.model
+          ? `${modelLabel(director.harness, director.model)}${director.thinking ? `（思考 ${thinkingName(director.thinking)}）` : ''}`
+          : '后端默认'],
+        ['会话', director.thread.slice(0, 8)],
+      ]
+      : [['导演', '尚未启动']];
+    if (state.directorKnown) facts.push(['角色定义', state.rolesInstalled ? '已安装' : '尚未安装']);
+    return part('导演与调度', select,
+      h('dl', { class: 'ts-facts' }, facts.map(([key, value]) => [h('dt', { text: key }), h('dd', { text: value })])),
+      h('p', { class: 'ts-hint', text: '酒馆导演由所有故事共用。每一轮，它会按你在底栏选的后端、模型与子体派出一个全新的写手。' }),
+      h('div', { class: 'ts-archive' },
+        openThread && director ? h('button', {
+          class: 'ts-ghost', type: 'button', 'data-focus': 'desk-director-open',
+          onclick: () => openThread(director.thread), text: '打开导演会话',
+        }) : null,
+        h('button', {
+          class: 'ts-ghost', type: 'button', 'data-focus': 'desk-director-create',
+          title: `用默认配置（${handName(state.defaultDirector.harness)}，${state.defaultDirector.model}）新建一个导演会话`,
+          onclick: () => createDirector('desk'),
+          text: working('create') ? '正在启动导演…' : director ? '重建默认导演' : '启动默认导演',
+        }),
+        h('button', {
+          class: 'ts-ghost', type: 'button', 'data-focus': 'desk-roles-install',
+          title: '重新写入 story-director、story-writer、story-analyzer 三个角色定义',
+          onclick: () => runDirector('installRoles', {}, 'desk'),
+          text: working('installRoles') ? '正在同步…' : '刷新角色定义',
+        })),
+      director ? h('div', { class: 'ts-row' },
+        h('button', {
+          class: 'ts-btn is-danger ts-director-clear', type: 'button', 'data-focus': 'desk-director-clear',
+          title: '只解除书房与这个会话的关联，会话本身仍留在 CodexHost 里',
+          onclick: () => runDirector('clear', {}, 'desk'), text: working('clear') ? '正在解绑…' : '解绑导演',
+        })) : null);
   }
 
   function presetPart(story) {
@@ -3227,13 +3806,18 @@ export function mount(container, api, context) {
     const locked = held(story);
     const stage3 = isStage3(story);
     const pending = story.pending;
+    const writer = viaDirector(pending) ? `${handName(pending?.harness)} 写手` : handName(pending?.harness);
     const lockedText = !pending
       ? '正文末尾有一份待处理的草稿。提交或放弃之后，才能调整设定。'
       : isAsking(pending)
-        ? `${handName(pending.harness)} 正在写作会话里等待你的确认。这一轮结束后，才能调整设定。`
-        : isRedraft(pending)
-          ? `${handName(pending.harness)} 正在重抽第 ${lastIndex(story)} 楼。等重抽结束，才能调整设定。`
-          : `${handName(pending.harness)} 正在执笔。等这一轮写完，才能调整设定。`;
+        ? viaDirector(pending)
+          ? `${pendingSession(pending).who}正在等待你的确认。这一轮结束后，才能调整设定。`
+          : `${handName(pending.harness)} 正在写作会话里等待你的确认。这一轮结束后，才能调整设定。`
+        : viaDirector(pending) && pending.stage !== 'writing'
+          ? '酒馆导演正在派发写手。等这一轮结束，才能调整设定。'
+          : isRedraft(pending)
+            ? `${writer} 正在重抽第 ${lastIndex(story)} 楼。等重抽结束，才能调整设定。`
+            : `${writer} 正在执笔。等这一轮写完，才能调整设定。`;
     return h('div', { class: 'ts-panel' },
       h('p', {
         class: locked ? 'ts-notice' : 'ts-hint',
@@ -3241,6 +3825,7 @@ export function mount(container, api, context) {
       }),
       h('fieldset', { class: 'ts-fields', disabled: locked || state.busy },
         h('legend', { class: 'ts-sr', text: `《${story.name}》的设定` }),
+        dispatchPart(story),
         presetPart(story), lorePart(story), playerPart(story), notePart(story),
         stage3 ? memoryPart(story) : null,
         templatePart(story),
@@ -3587,7 +4172,9 @@ export function mount(container, api, context) {
     }
     const pending = state.story?.pending;
     context?.setTitle?.(pending
-      ? isAsking(pending) ? '酒馆书房（等待确认）' : isRedraft(pending) ? '酒馆书房（重抽中）' : '酒馆书房（执笔中）'
+      ? isAsking(pending) ? '酒馆书房（等待确认）'
+        : viaDirector(pending) && pending.stage !== 'writing' ? '酒馆书房（派发中）'
+          : isRedraft(pending) ? '酒馆书房（重抽中）' : '酒馆书房（执笔中）'
       : draftOf(state.story) ? '酒馆书房（草稿待处理）' : null);
   }
 

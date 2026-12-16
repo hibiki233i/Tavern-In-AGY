@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
 import { parseLorebookJson } from '../core/lorebook-engine.js';
 import { extractMemorySummary, stripMemorySummaryTags } from '../core/memory-engine.js';
@@ -13,11 +13,14 @@ import { resolveRegexScripts } from '../core/regex-engine.js';
 import { composePrompt, ensureHostEjsLoaded, hasEjsInStory, macroContext, renderDisplayText, renderOpening, resolveInitState,
   VIEW_LIMIT, viewError } from './composer.js';
 import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrary, readStories,
-  resources, storeCard, storyDefaults, writeJson,
-  type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story } from './store.js';
+  MODEL_OPTION, resources, storeCard, storyDefaults, THREAD_ID, writeJson, writerMetadata,
+  type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig } from './store.js';
+import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
+  ROLE_SLUG } from './roles.js';
 
 export const SETUP = '酒馆专用会话，请仅回复「就绪」，不要调用工具。';
 type Reply = {
+  threads?: { threadId: string; harnessId: string; title: string; status?: string; turnId?: string }[];
   threadId?: string; harnessId?: string; turnId?: string; status?: string;
   turn?: { turnId: string; status: string }; result?: { availability: string; text?: string };
   totalTurns?: number; turns?: {messages: {role:string; text:string}[]}[];
@@ -77,9 +80,12 @@ export function cli(executable = process.env.CODEXHOST_CLI_PATH || (existsSync(m
 }
 
 type Revision = Pick<Story, 'id' | 'revision'>;
-type Dispatch = Revision & { harness: string; thread: string; input?: string };
+type Dispatch = Revision & WriterConfig & { harness: string; thread?: string; input?: string;
+  dispatchMode?: Story['dispatchMode']; writerRole?: string };
+type DirectorSetup = WriterConfig & { mode: 'create' | 'bind' | 'clear' | 'installRoles'; thread?: string; harness?: string };
 type Selection = Dispatch & { input: string };
 type Configuration = Revision & Partial<Pick<Story,
+  'dispatchMode' | 'writerRole' | 'writerModels' |
   'memoryEnabled' | 'recentFullFloors' | 'playthroughName' | 'preferredHarness' |
   'presetId' | 'lorebookIds' | 'embeddedLorebookEnabled' | 'personaId' | 'player' |
   'authorsNote' | 'authorsNoteEnabled' | 'greetingIndex' | 'ejsEnabled' | 'richDisplayEnabled'>>;
@@ -172,13 +178,59 @@ function target(h: string): Harness {
   if (!match) throw Error('不支持此后端。');
   return match;
 }
-function localThreadId(raw: string): string {
-  const ref = raw.trim();
+function localThreadId(raw?: string): string {
+  const ref = typeof raw === 'string' ? raw.trim() : '';
   const id = ref.startsWith('thread://')
     ? /^thread:\/\/([^/?#]+)(?:\?hostId=local)?$/.exec(ref)?.[1]
     : ref.replace(/^codex:\/\/threads\//, '');
-  if (!id || !/^[a-zA-Z0-9][\w-]{0,127}$/.test(id)) throw Error('请输入本机线程 ID 或链接。');
+  if (!id || !THREAD_ID.test(id)) throw Error('请输入本机线程 ID 或链接。');
   return id;
+}
+function option(value: string | undefined, label: string) {
+  if (value !== undefined && (typeof value !== 'string' || !MODEL_OPTION.test(value))) throw Error(label + '无效。');
+  return value;
+}
+function writerConfig(config: WriterConfig): WriterConfig {
+  if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error('模型配置无效。');
+  const model = option(config.model, '模型'), thinking = option(config.thinking, '思考档位');
+  return { ...(model && { model }), ...(thinking && { thinking }) };
+}
+function writerSlug(value: string) {
+  if (typeof value !== 'string' || !ROLE_SLUG.test(value)) throw Error('写手角色无效。');
+  return value;
+}
+function dispatchMode(value: Story['dispatchMode']) {
+  if (value !== 'director' && value !== 'direct') throw Error('派发模式无效。');
+  return value;
+}
+function privateDir(path: string) {
+  mkdirSync(path, { recursive: true, mode: 0o700 });
+  if (!lstatSync(path).isDirectory()) throw Error('工作目录无效。');
+  chmodSync(path, 0o700);
+}
+function listedWriter(req: Pending, list: Reply) {
+  return list.threads?.find(t => t.title === req.writerTaskName && t.harnessId === req.harness &&
+    typeof t.threadId === 'string' && THREAD_ID.test(t.threadId) && t.threadId !== req.directorThread);
+}
+
+function dispatchedWriter(req: Pending, list: Reply, director: Reply) {
+  const child = listedWriter(req, list);
+  if (child) return { writerThread: child.threadId, writerTurnId: child.turnId };
+  const receipt = /^\[TAVERN_DISPATCHED\][ \t]+turnKey=(\S+)[ \t]+writerThread=(\S+)(?:[ \t]+writerTurn=(\S+))?[ \t]*$/m
+    .exec(director.result?.text ?? '');
+  if (!receipt || receipt[1] !== req.key || !THREAD_ID.test(receipt[2]) || receipt[2] === req.directorThread ||
+      (receipt[3] && !THREAD_ID.test(receipt[3]))) return;
+  return { writerThread: receipt[2], writerTurnId: receipt[3] };
+}
+
+function directorId(req: Pending) {
+  const thread = req.directorThread;
+  if (!thread || thread !== req.thread || !THREAD_ID.test(thread)) throw Error('导演线程无效。');
+  return thread;
+}
+
+function listChildren(req: Pending, run: Runner) {
+  return run(['thread', 'list', '--parent', directorId(req), '--limit', '10']);
 }
 function check(reply:Reply, harness:Harness, thread:string) {
   if (reply.harnessId !== harness || reply.threadId !== thread) throw Error('线程或后端不匹配。');
@@ -274,8 +326,12 @@ export class Studio {
   private data: Library;
   private readonly warnings: string[] = [];
   private readonly activeStops = new Set<string>();
-  constructor(dir:string, private run: Runner = cli()) {
+  private readonly workspaceDir: string;
+  private readonly handoffDir: string;
+  constructor(dir: string, private run: Runner = cli(), private codexhostDir?: string) {
     mkdirSync(dir,{recursive:true});
+    this.workspaceDir = resolve(dir, 'workspace');
+    this.handoffDir = resolve(dir, 'handoff');
     this.file=join(dir,'stories-v1.json');
     this.libraryFile = join(dir, 'library-v1.json');
     this.stories = readStories(this.file, this.warnings);
@@ -310,8 +366,47 @@ export class Studio {
     return { regexScripts: this.data.regexScripts.map(({ id, scriptName, disabled, placement, markdownOnly, promptOnly }) =>
       ({ id, scriptName, disabled, placement, markdownOnly: !!markdownOnly, promptOnly: !!promptOnly })) };
   }
+  directorStatus() {
+    return { director: this.data.director ?? null, rolesInstalled: areManagedRolesInstalled(this.codexhostDir),
+      defaultConfig: DEFAULT_DIRECTOR, writerRoles: listWriterRoles(this.codexhostDir) };
+  }
+  async setupDirector(p: DirectorSetup) {
+    const run = rpcRunner(this.run);
+    if (p.mode === 'clear') {
+      this.updateLibrary({ director: undefined });
+      return this.directorStatus();
+    }
+    if (!['installRoles', 'create', 'bind'].includes(p.mode)) throw Error('导演设置模式无效。');
+    ensureManagedRoles(this.codexhostDir);
+    if (p.mode === 'installRoles') return this.directorStatus();
+    const config = writerConfig(p);
+    if (p.mode === 'create') {
+      privateDir(this.workspaceDir);
+      const harness = target(p.harness ?? DEFAULT_DIRECTOR.harness);
+      if (harness === 'antigravity') {
+        config.model ??= DEFAULT_DIRECTOR.model;
+        config.thinking ??= DEFAULT_DIRECTOR.thinking;
+      }
+      const { model, thinking } = config;
+      const reply = await run(['delegate', 'start', '--role', 'story-director', '--harness', harness,
+        ...(model ? ['--model', model] : []), ...(thinking ? ['--thinking', thinking] : []),
+        '--task-name', '酒馆导演', '--cwd', this.workspaceDir, '--watch', 'false', '--task', DIRECTOR_SETUP]);
+      const thread = localThreadId(reply.threadId);
+      check(reply, harness, thread);
+      this.updateLibrary({ director: { thread, harness, ...config, createdAt: Date.now() } });
+    } else {
+      const thread = localThreadId(p.thread);
+      const reply = await run(['thread', 'read', thread]);
+      const harness = target(p.harness ?? reply.harnessId ?? '');
+      check(reply, harness, thread);
+      this.updateLibrary({ director: { thread, harness, ...config, createdAt: Date.now() } });
+    }
+    return this.directorStatus();
+  }
   library() {
+    const { defaultConfig, ...status } = this.directorStatus();
     return {
+      ...status, defaultDirector: defaultConfig,
       stories: this.list(), setup: SETUP, warnings: [...this.warnings], ...this.presetList(), ...this.lorebookList(),
       ...this.personaList(), ...this.regexList(),
     };
@@ -492,6 +587,14 @@ export class Studio {
   view(s: Story) { return view(s, this.data); }
   private configuredStory(s: Story, p: Configuration) {
     const next = { ...s, revision: s.revision + 1 };
+    if (p.dispatchMode !== undefined) next.dispatchMode = dispatchMode(p.dispatchMode);
+    if (p.writerRole !== undefined) next.writerRole = writerSlug(p.writerRole);
+    if (p.writerModels !== undefined) {
+      if (!p.writerModels || typeof p.writerModels !== 'object' || Array.isArray(p.writerModels))
+        throw Error('写手模型配置无效。');
+      next.writerModels = {};
+      for (const [h, config] of Object.entries(p.writerModels)) next.writerModels[target(h)] = writerConfig(config);
+    }
     if (p.ejsEnabled !== undefined) next.ejsEnabled = flag(p.ejsEnabled);
     if (p.richDisplayEnabled !== undefined) next.richDisplayEnabled = flag(p.richDisplayEnabled);
     if (p.memoryEnabled !== undefined) next.memoryEnabled = flag(p.memoryEnabled);
@@ -644,18 +747,24 @@ export class Studio {
   }
   start(p: Selection) { return this.dispatch(p, 'append'); }
   regenerate(p: Dispatch) { return this.dispatch(p, 'regenerate'); }
+  private async composeTurn(s: Story, input: string, retry: boolean) {
+    const historyFloors = retry ? s.floors.slice(0, -1) : s.floors;
+    await this.ensureEjsForStory(s);
+    return composePrompt(s, input, this.data, {
+      historyFloors, baseState: historyFloors.at(-1)?.state ?? s.initState,
+    });
+  }
   private async dispatch(p: Dispatch, mode: 'append' | 'regenerate') {
     const run = rpcRunner(this.run);
     const s=this.idle(p), h=target(p.harness), binding=s.bindings[h];
     const retry = mode === 'regenerate';
     if (retry && !s.floors.length) throw Error('暂无可重抽的楼层。');
-    if (!binding || binding.thread!==localThreadId(p.thread)) throw Error('请先绑定专用会话。');
     const input = retry ? s.floors.at(-1)!.input : p.input ?? '';
-    const historyFloors = retry ? s.floors.slice(0, -1) : s.floors;
-    await this.ensureEjsForStory(s);
-    const { prompt, matchedLore } = composePrompt(s, input, this.data, {
-      historyFloors, baseState: historyFloors.at(-1)?.state ?? s.initState,
-    });
+    if (p.dispatchMode !== undefined) dispatchMode(p.dispatchMode);
+    if (p.dispatchMode === 'director' || (!p.thread && s.dispatchMode === 'director'))
+      return this.dispatchDirector(s, p, h, mode, input, run);
+    if (!binding || binding.thread!==localThreadId(p.thread)) throw Error('请先绑定专用会话。');
+    const { prompt, matchedLore } = await this.composeTurn(s, input, retry);
     const current=await run(['thread','read',binding.thread]);
     check(current,h,binding.thread);
     if (this.get(p)!==s || current.status!=='completed' || current.turn?.turnId!==binding.cursor)
@@ -671,6 +780,53 @@ export class Studio {
       throw Error('发送状态不明，请检查写作线程。');
     return this.save({...reserved,preferredHarness:h,pending:{...pending,turnId:ack.turnId}});
   }
+  private async dispatchDirector(s: Story, p: Dispatch, h: Harness, mode: Draft['mode'], input: string, run: Runner) {
+    const director = this.data.director;
+    if (!director) throw Error('请先启动或绑定酒馆导演会话。');
+    ensureManagedRoles(this.codexhostDir);
+    // These paths are embedded literally in a single line and quoted by the director.
+    if (/[\x00-\x1f\x7f\u2028\u2029"$`\\]| taskFile=/.test(this.workspaceDir)) throw Error('调度目录含不安全字符。');
+    privateDir(this.workspaceDir);
+    privateDir(this.handoffDir);
+    const writerRole = writerSlug(p.writerRole ?? s.writerRole ?? 'story-writer');
+    const config = writerConfig({
+      model: p.model ?? s.writerModels[h]?.model ?? (h === 'antigravity' ? DEFAULT_DIRECTOR.model : undefined),
+      thinking: p.thinking ?? s.writerModels[h]?.thinking,
+    });
+    const { prompt, matchedLore } = await this.composeTurn(s, input, mode === 'regenerate');
+    const current = await run(['thread', 'read', director.thread]);
+    check(current, director.harness, director.thread);
+    if (this.get(p) !== s || this.data.director !== director) throw Error('存档或导演会话已变更，请刷新。');
+    if (current.pendingQuestions?.length) throw Error('酒馆导演会话正在等待你的确认，请先打开导演会话处理。');
+    if (current.status === 'running') throw Error('酒馆导演正在收尾上一轮调度，请稍候几秒再试。');
+    const key = randomUUID(), handoffFile = key + '.md', writerTaskName = '酒馆写手-' + key.slice(0, 8);
+    const taskFile = join(this.handoffDir, handoffFile);
+    const directive = `[TAVERN_DISPATCH] turnKey=${key} role=${writerRole} harness=${h}` +
+      ` model=${config.model ?? 'default'} thinking=${config.thinking ?? 'default'}` +
+      ` taskName=${writerTaskName} cwd=${this.workspaceDir} taskFile=${taskFile}\n` +
+      '请按 story-director 规则直接派发该写手子会话，不要读取 taskFile，不要自行撰写正文。';
+    const pending: Pending = { key, mode, input, harness: h, thread: director.thread, dispatchKind: 'director',
+      stage: 'dispatching', directorThread: director.thread, directorHarness: director.harness,
+      writerTaskName, writerRole, ...config, handoffFile, startedAt: Date.now(), matchedLoreCount: matchedLore.length };
+    writeFileSync(taskFile, prompt, { mode: 0o600, flag: 'wx' });
+    try {
+      this.save({ ...s, pending, preferredHarness: h, writerRole, writerModels: { ...s.writerModels, [h]: config } });
+    } catch (error) {
+      this.removeHandoff(pending);
+      throw error;
+    }
+    const ack = await run(['thread', 'send', director.thread, '--message-file', '-', '--watch', 'false'], directive);
+    check(ack, director.harness, director.thread);
+    const reserved = this.get(p);
+    if (reserved.pending !== pending || typeof ack.turnId !== 'string' || !ack.turnId ||
+        ack.turnId === current.turn?.turnId || ack.status !== 'running')
+      throw Error('发送状态不明，请检查导演会话。');
+    return this.save({ ...reserved, pending: { ...pending, turnId: ack.turnId, directorTurnId: ack.turnId } });
+  }
+  private removeHandoff(req: Pending) {
+    if (req.handoffFile !== req.key + '.md' || !THREAD_ID.test(req.key)) return;
+    rmSync(join(this.handoffDir, req.handoffFile), { force: true });
+  }
   private async readPending(req: Pending, run: Runner) {
     const reply=await run(['thread','read',req.thread]);
     check(reply,req.harness,req.thread);
@@ -678,14 +834,17 @@ export class Studio {
     return reply;
   }
   async sync(p: Ref, { recoverProtectedPaths = false } = {}) {
+    const started = performance.now();
     const run = rpcRunner(this.run);
     const s = this.get(p), req = s.pending;
     if (!req) return s;
-    if (!req.turnId) throw Error('未收到发送回执，请先检查原线程，必要时放弃本轮。');
     if (req.stopping) {
       if (this.activeStops.has(req.key)) return s;
       throw Error('停止结果未确认，请重试停止或放弃本轮。');
     }
+    // A lost director ack is recoverable by task name / turn key without replaying the send.
+    if (req.dispatchKind === 'director') return this.syncDirector(p, req, run, started);
+    if (!req.turnId) throw Error('未收到发送回执，请先检查原线程，必要时放弃本轮。');
     const reply = await this.readPending(req, run);
     // Reference cleanup keeps the pending object. Stop, discard and commit replace it.
     const current = this.get(p);
@@ -701,14 +860,69 @@ export class Studio {
     if (reply.status === 'running') return this.get(p);
     if (reply.status!=='completed' || reply.turn?.status!=='completed' ||
         reply.result?.availability!=='available' || !reply.result.text?.trim()) throw Error('未取得成功的最终正文，未写入。');
-    const rawText = reply.result.text;
+    return this.completeTurn(current, req, req.thread, req.turnId, reply.result.text, recoverProtectedPaths);
+  }
+  private async readDirector(req: Pending, run: Runner) {
+    const thread = directorId(req);
+    const reply = await run(['thread', 'read', thread]);
+    check(reply, req.directorHarness ?? target(reply.harnessId ?? ''), thread);
+    return reply;
+  }
+  private async readWriter(req: Pending, run: Runner) {
+    const thread = req.writerThread;
+    if (!thread || thread === req.directorThread || thread === req.thread || !THREAD_ID.test(thread))
+      throw Error('写手线程无效。');
+    const reply = await run(['thread', 'read', thread]);
+    check(reply, req.harness, thread);
+    if (req.writerTurnId && reply.turn?.turnId && req.writerTurnId !== reply.turn.turnId)
+      throw Error('写手线程已切换回合，拒绝写入或取消。');
+    return reply;
+  }
+  private pollStatus(s: Story, req: Pending, reply: Reply) {
+    const approval = !!reply.pendingQuestions?.length;
+    if (s.pending === req && approval === !!req.blockedReason) return s;
+    const { blockedReason, ...pending } = req;
+    return this.save({ ...s, pending: approval ? { ...pending, blockedReason: 'approval' } : pending });
+  }
+  private async syncDirector(p: Ref, req: Pending, run: Runner, started: number) {
+    if (req.stage === 'dispatching') {
+      const [director, list] = await Promise.all([this.readDirector(req, run), listChildren(req, run)]);
+      const current = this.get(p);
+      if (current.pending !== req) return current;
+      // Watch notifications can advance the director turn before the first poll.
+      const writer = dispatchedWriter(req, list, director);
+      if (!writer) {
+        if (director.pendingQuestions?.length || director.status === 'running') return this.pollStatus(current, req, director);
+        throw Error('酒馆导演未能派发写手子会话，请打开导演会话查看或放弃本轮。');
+      }
+      const { blockedReason, ...pending } = req;
+      req = { ...pending, stage: 'writing', writerThread: writer.writerThread,
+        ...(writer.writerTurnId && { writerTurnId: writer.writerTurnId }) };
+      const writing = this.save({ ...current, pending: req });
+      if (performance.now() - started > RPC_BUDGET_MS - 1000) return writing;
+    }
+    const reply = await this.readWriter(req, run);
+    const current = this.get(p);
+    if (current.pending !== req) return current;
+    if (!req.writerTurnId && reply.turn?.turnId) req = { ...req, writerTurnId: reply.turn.turnId };
+    const story = this.pollStatus(current, req, reply);
+    if (reply.pendingQuestions?.length || reply.status === 'running') return story;
+    if (reply.status !== 'completed' || reply.turn?.status !== 'completed' || !req.writerTurnId ||
+        reply.result?.availability !== 'available' || !reply.result.text?.trim())
+      throw Error('写手子会话未返回有效正文，未写入。请打开写手会话查看或放弃本轮。');
+    return this.completeTurn(story, req, req.writerThread!, req.writerTurnId, reply.result.text, true);
+  }
+  private completeTurn(current: Story, req: Pending, thread: string, turnId: string, rawText: string,
+    recoverProtectedPaths: boolean) {
     if (Buffer.byteLength(rawText) > REPLY_LIMIT) throw Error('结果超过 256 KiB，未写入。');
-    const { key, harness, thread, turnId, input, matchedLoreCount, mode = 'append', startedAt } = req;
-    const turn: Turn = { key, harness, thread, turnId, input,
+    const directed = req.dispatchKind === 'director';
+    if (directed) this.removeHandoff(req);
+    const { key, harness, input, matchedLoreCount, mode = 'append', startedAt } = req;
+    const turn: Turn = { key, harness, thread, turnId, input, ...writerMetadata(req),
       ...(matchedLoreCount === undefined ? {} : { matchedLoreCount }),
       ...(startedAt === undefined ? {} : { durationMs: Math.max(0, Date.now() - startedAt) }) };
     const next = { ...current, pending: undefined, revision: current.revision + 1,
-      bindings: { ...current.bindings, [harness]: { thread, cursor: turnId } } };
+      bindings: directed ? current.bindings : { ...current.bindings, [harness]: { thread, cursor: turnId } } };
     let floors;
     try {
       floors = completedFloors(current, mode, { ...turn, startedAt }, rawText);
@@ -739,20 +953,48 @@ export class Studio {
   discardDraft(p: Revision) {
     const { story, draft } = this.currentDraft(p);
     const bindings = { ...story.bindings };
-    delete bindings[draft.harness];
+    if (!draft.writerThread) delete bindings[draft.harness];
     return this.save({ ...story, bindings, draft: undefined, revision: story.revision + 1 });
+  }
+  private async stopDirector(stopping: Story, run: Runner) {
+    const req = stopping.pending!;
+    const active = () => this.get(stopping).pending === req;
+    const cancel = async (reply: Reply, turnId?: string) => {
+      if (!active() || reply.status !== 'running') return;
+      if (!turnId || reply.turn?.status !== 'running' || reply.turn.turnId !== turnId)
+        throw Error('未确认活动回合，请查看原线程。');
+      const ack = await run(['thread', 'cancel', reply.threadId!]);
+      check(ack, target(reply.harnessId!), reply.threadId!);
+      if (!ack.cancelled || ack.turnId !== turnId) throw Error('未确认停止，请查看原线程。');
+    };
+    if (req.stage === 'writing') {
+      const writer = await this.readWriter(req, run);
+      await cancel(writer, req.writerTurnId ?? writer.turn?.turnId);
+    } else {
+      const child = listedWriter(req, await listChildren(req, run));
+      if (child && active()) {
+        const writer = await this.readWriter({ ...req, writerThread: child.threadId, writerTurnId: child.turnId }, run);
+        await cancel(writer, child.turnId ?? writer.turn?.turnId);
+      }
+      if (active()) {
+        const director = await this.readDirector(req, run);
+        if (req.directorTurnId && director.turn?.turnId === req.directorTurnId) await cancel(director, req.directorTurnId);
+      }
+    }
+    return active() ? this.discard({ id: stopping.id, key: req.key }) : this.get(stopping);
   }
   async stop(p:{id:string;key?:string}) {
     const run = rpcRunner(this.run);
     const s = this.get(p), req = s.pending;
     if (!req) return s;
     if (p.key && p.key!==req.key) throw Error('回合已更新。');
-    if (!req.turnId) throw Error('未收到发送回执，请先检查原线程，必要时放弃本轮。');
+    if (!req.turnId && req.dispatchKind !== 'director') throw Error('未收到发送回执，请先检查原线程，必要时放弃本轮。');
     if (this.activeStops.has(req.key)) throw Error('正在停止本轮。');
     // Fence in-flight polls before the first await. An uncertain cancellation stays fenced on restart.
     const stopping = this.save({...s, pending:{...req, stopping:true}});
     this.activeStops.add(req.key);
     try {
+      if (req.dispatchKind === 'director') return await this.stopDirector(stopping, run);
       const reply = await this.readPending(req, run);
       if (this.get(p).pending !== stopping.pending) return this.get(p);
       if (reply.status === 'running') {
@@ -770,6 +1012,10 @@ export class Studio {
   discard(p:{id:string;key:string}) {
     const s=this.get(p);
     if (!s.pending || s.pending.key!==p.key) throw Error('回合已更新。');
+    if (s.pending.dispatchKind === 'director') {
+      this.removeHandoff(s.pending);
+      return this.save({ ...s, pending: undefined });
+    }
     const bindings={...s.bindings};
     delete bindings[s.pending.harness];
     return this.save({...s,bindings,pending:undefined});
@@ -846,11 +1092,11 @@ function view(s: Story, data: Library) {
     const display = renderDisplayText(text, scripts, macroContext(s, persona, undefined, i + 1), {
       depth: s.floors.length - 1 - i, richDisplay: s.richDisplayEnabled,
     });
-    const candidates = candidatesOf(floor).map((c, index) => ({ index, harness: c.harness,
+    const candidates = candidatesOf(floor).map((c, index) => ({ index, harness: c.harness, ...writerMetadata(c),
       ...(c.durationMs === undefined ? {} : { durationMs: c.durationMs }),
       ...(c.matchedLoreCount === undefined ? {} : { matchedLoreCount: c.matchedLoreCount }),
     }));
-    const item = { text, input, harness, index: i + 1, ...display,
+    const item = { text, input, harness, index: i + 1, ...display, ...writerMetadata(floor),
       candidateIndex: floor.activeCandidate ?? 0, candidateCount: candidates.length, candidates,
       ...(memorySummary === undefined ? {} : { memorySummary }),
       ...(matchedLoreCount === undefined ? {} : { matchedLoreCount }),
@@ -864,6 +1110,7 @@ function view(s: Story, data: Library) {
   const embedded = card.embeddedLorebook;
   return {
     id: s.id, name: card.name, opening, player: s.player, revision: s.revision,
+    dispatchMode: s.dispatchMode, writerRole: s.writerRole, writerModels: s.writerModels,
     ejsEnabled: s.ejsEnabled, richDisplayEnabled: s.richDisplayEnabled, hasRichDisplay,
     ...(openingDisplay.displaySegments ? { openingSegments: openingDisplay.displaySegments } : {}),
     cardId: s.cardId, playthroughName: s.playthroughName, preferredHarness: s.preferredHarness,
@@ -902,6 +1149,8 @@ export function activate(ctx: Context) {
     });
   }
   register('library', studio.library);
+  register('director.status', studio.directorStatus);
+  register('director.setup', studio.setupDirector);
   register('available', studio.available);
   register('catalog', studio.catalog);
   registerStory('preview', studio.preview);

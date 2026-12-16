@@ -1,4 +1,5 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { load as parseYaml } from 'js-yaml';
 import { chmodSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { buildHostExtension } from '../scripts/build-host.mjs';
@@ -6,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isHostEjsLoaded, renderDisplayText } from '../src/codexhost/composer.js';
 import { activate, Studio, SETUP, cli, type Runner } from '../src/codexhost/backend.js';
+import { DIRECTOR_SETUP, MANAGED_ROLE_SLUGS } from '../src/codexhost/roles.js';
 
 // The sidebar registration test only needs the entry point's signature.
 vi.mock('../src/codexhost/page.mjs', () => ({ mount: vi.fn() }));
@@ -15,7 +17,13 @@ vi.mock('node:fs', async importOriginal => {
 });
 
 const dirs: string[] = [];
+beforeEach(() => {
+  const host = mkdtempSync(join(tmpdir(), 'tavern-test-host-'));
+  dirs.push(host);
+  vi.stubEnv('CODEXHOST_DATA_DIR', host);
+});
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.useRealTimers();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -606,10 +614,10 @@ function ordered(text: string, parts: string[]) {
   }
 }
 
-it('exposes exactly the 37 existing and 2 draft RPCs and initializes private JSON files', async () => {
+it('exposes exactly the 39 existing and 2 director RPCs and initializes private JSON files', async () => {
   const { dir } = fixture();
   const { names, call } = api(dir);
-  expect(names).toHaveLength(39);
+  expect(names).toHaveLength(41);
   expect(names.sort()).toEqual([
     'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
     'catalog', 'previewDetail', 'story.configure', 'preset.import', 'preset.get', 'preset.togglePrompt',
@@ -617,6 +625,7 @@ it('exposes exactly the 37 existing and 2 draft RPCs and initializes private JSO
     'persona.save', 'persona.activate', 'persona.delete', 'regex.import', 'regex.toggle', 'regex.delete',
     'story.branch', 'story.delete', 'story.rollback', 'floor.edit', 'regenerate', 'floor.selectCandidate',
     'state.patch', 'story.importChat', 'story.export', 'draft.commit', 'draft.discard',
+    'director.status', 'director.setup',
   ].sort());
   expect(await call('library')).toMatchObject({
     stories: [{ name: '青禾', count: 0, presetId: null }], setup: SETUP,
@@ -843,7 +852,8 @@ it('loads legacy archives, counts omitted floors, and trims by UTF-8 bytes in th
   const save = (floors: unknown[]) =>
     writeFileSync(join(dir, 'stories-v1.json'), JSON.stringify([{ ...legacy, floors }]));
   save([]);
-  expect(await api(dir).call('get', cc)).toMatchObject({ opening: '青禾出发', ejsEnabled: true, richDisplayEnabled: false, greetingIndex: 0, greetingCount: 1,
+  expect(await api(dir).call('get', cc)).toMatchObject({ dispatchMode: 'director', writerRole: 'story-writer', writerModels: {},
+    opening: '青禾出发', ejsEnabled: true, richDisplayEnabled: false, greetingIndex: 0, greetingCount: 1,
     presetId: null, lorebookIds: [], personaId: null, authorsNote: '', authorsNoteEnabled: false, state: {}, totalFloors: 0 });
   const floors = Array.from({ length: 18 }, (_, i) =>
     ({ harness: cc.harness, input: '行动', text: '记录-' + i + '。', state: { i } }));
@@ -1461,4 +1471,345 @@ it('counts rich content towards the IPC guard before committing a draft', async 
   await expect(call('draft.commit', { id: cc.id, revision: saved.revision, text, ignoreUpdate: true }))
     .rejects.toThrow(/2 MiB/);
   expect((await call('get', cc)).draft).toEqual(saved.draft);
+});
+
+const directorThread = 'ag-director';
+function directorFixture() {
+  const base = fixture();
+  const { thread, ...selection } = base.cc;
+  const host = join(base.dir, 'isolated-host');
+  const children: { threadId: string; harnessId: string; title: string }[] = [];
+  const run = vi.fn<Runner>(async (args, input) => {
+    if (args[0] === 'delegate') return { threadId: directorThread, harnessId: 'antigravity' };
+    if (args[1] === 'list') return { threads: children };
+    return base.run(args, input);
+  });
+  const studio = new Studio(base.dir, run, host);
+  function spawn(id: string) {
+    const pending = studio.get(selection).pending!;
+    children.push({ threadId: id, harnessId: pending.harness, title: pending.writerTaskName! });
+    base.replies.set(id, { status: 'running', turn: { turnId: 'w-' + id, status: 'running' } });
+  }
+  return { ...base, studio, run, children, host, selection, spawn, handoff: join(base.dir, 'handoff'),
+    setup: () => studio.setupDirector({ mode: 'create' }) };
+}
+
+it('installs only the three private native roles, refreshes them and lists valid user roles in slug order', async () => {
+  const { dir } = fixture();
+  const { call } = api(dir);
+  const roles = join(process.env.CODEXHOST_DATA_DIR!, 'roles');
+  expect(await call('director.status')).toMatchObject({ director: null, rolesInstalled: false });
+  expect(await call('director.setup', { mode: 'installRoles' })).toMatchObject({ director: null, rolesInstalled: true });
+  expect(readdirSync(roles).sort()).toEqual(MANAGED_ROLE_SLUGS.map(slug => slug + '.md').sort());
+  const configs = [
+    ['酒馆导演', 'antigravity', 'pm-otter', 'amber', 'gemini-4-neon', 'high'],
+    ['酒馆写手', 'claude-code', 'writer-otter', 'stone'],
+    ['酒馆档案分析', 'antigravity', 'researcher-otter', 'aqua', 'gemini-4-carbon', 'low'],
+  ];
+  for (const [i, slug] of MANAGED_ROLE_SLUGS.entries()) {
+    const path = join(roles, slug + '.md');
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    const source = readFileSync(path, 'utf8');
+    const [name, harnessId, avatar, accentColor, model, thinkingOptionId] = configs[i];
+    expect(parseYaml(source.split('---')[1])).toEqual({ name, description: expect.any(String), harnessId,
+      avatar: 'builtin:' + avatar, accentColor, ...(model && { model, thinkingOptionId }) });
+    expect(source).not.toMatch(/破甲|越狱|绕过|jailbreak|bypass/i);
+    if (i === 0) {
+      expect(source).toContain('"$CODEXHOST_CLI_PATH" delegate start');
+      expect(source).toContain('--parent-thread "$CODEXHOST_THREAD_ID" --watch true --task-file');
+      expect(source).toContain('[TAVERN_DISPATCHED]');
+    }
+  }
+  const custom = '---\nname: "水手"\ndescription: 海上冒险\nharnessId: codex\navatar: builtin:writer-otter\naccentColor: mist\n---\n正文';
+  for (const slug of ['z-user', 'a-user', 'none', 'Bad', 'a'.repeat(65)]) writeFileSync(join(roles, slug + '.md'), custom);
+  writeFileSync(join(roles, 'broken.md'), '---\nname: [\n---\n');
+  writeFileSync(join(roles, 'missing.md'), '---\nname: missing\n---\n');
+  writeFileSync(join(roles, 'story-director.md'), 'old');
+  expect((await call('director.status')).rolesInstalled).toBe(false);
+  await call('director.setup', { mode: 'installRoles' });
+  expect(readFileSync(join(roles, 'z-user.md'), 'utf8')).toBe(custom);
+  expect(await call('library')).toMatchObject({ rolesInstalled: true, director: null,
+    defaultDirector: { harness: 'antigravity', model: 'gemini-4-neon', thinking: 'high' },
+    writerRoles: [{ slug: 'story-writer', builtin: true }, { slug: 'none', builtin: true },
+      { slug: 'a-user', name: '水手', description: '海上冒险', builtin: false }, { slug: 'z-user', builtin: false }] });
+});
+
+it('creates, binds and clears a persistent director with validated local identity and isolated roles', async () => {
+  const { studio, host, dir, run, setup, selection } = directorFixture();
+  await expect(studio.start(selection)).rejects.toThrow(/请先启动或绑定/);
+  const { director } = await setup();
+  expect(run.mock.calls[0][0]).toEqual(['delegate', 'start', '--role', 'story-director', '--harness', 'antigravity',
+    '--model', 'gemini-4-neon', '--thinking', 'high', '--task-name', '酒馆导演', '--cwd', join(dir, 'workspace'),
+    '--watch', 'false', '--task', DIRECTOR_SETUP]);
+  expect(director).toEqual({ thread: directorThread, harness: 'antigravity', model: 'gemini-4-neon',
+    thinking: 'high', createdAt: expect.any(Number) });
+  expect(new Studio(dir, run, host).library().director).toEqual(director);
+  expect(readdirSync(process.env.CODEXHOST_DATA_DIR!)).toEqual([]);
+  await expect(studio.setupDirector({ mode: 'bind', thread: 'thread://cc1?hostId=other' })).rejects.toThrow(/本机/);
+  await expect(studio.setupDirector({ mode: 'bind', thread: 'cc1', harness: 'codex' })).rejects.toThrow(/不匹配/);
+  await expect(studio.setupDirector({ mode: 'create', harness: 'codex' })).rejects.toThrow(/不匹配/);
+  expect(studio.directorStatus().director).toEqual(director);
+  expect(await studio.setupDirector({ mode: 'bind', thread: 'thread://cc1?hostId=local', model: 'opus' }))
+    .toMatchObject({ director: { thread: 'cc1', harness: 'claude-code', model: 'opus' } });
+  await studio.setupDirector({ mode: 'clear' });
+  expect(new Studio(dir, run, host).directorStatus()).toMatchObject({ director: null, rolesInstalled: true });
+  const file = join(dir, 'library-v1.json');
+  const data = JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify({ ...data, director: { ...director, thread: '../oops' } }));
+  expect(new Studio(dir, run, host).library()).toMatchObject({ director: null, warnings: [], personas: data.personas });
+});
+
+it('sends only a dispatch line and fixed instruction, then reads the listed child across restarts exactly once', async () => {
+  const { studio, setup, dir, host, handoff, selection, sent, run, children, spawn, finish } = directorFixture();
+  await setup();
+  const config = { model: 'opus-4.6:1~a', thinking: 'high' };
+  const story = studio.configure({ ...selection, writerModels: { 'claude-code': config }, writerRole: 'custom' });
+  const params = { ...selection, revision: story.revision };
+  const prompt = studio.preview(params);
+  const { pending } = await studio.start(params);
+  const key = pending!.key, file = join(handoff, key + '.md'), workspace = join(dir, 'workspace');
+  expect(pending).toMatchObject({ dispatchKind: 'director', stage: 'dispatching', directorThread,
+    thread: directorThread, turnId: 't1', directorTurnId: 't1', handoffFile: key + '.md', ...config });
+  for (const folder of [workspace, handoff]) expect(statSync(folder).mode & 0o777).toBe(0o700);
+  expect(readdirSync(workspace)).toEqual([]);
+  expect(statSync(file).mode & 0o777).toBe(0o600);
+  expect(readFileSync(file, 'utf8')).toBe(prompt);
+  expect(prompt).toContain('铜色船票只能用一次');
+  expect(sent).toEqual(['[TAVERN_DISPATCH] turnKey=' + key +
+    ' role=custom harness=claude-code model=opus-4.6:1~a thinking=high taskName=酒馆写手-' + key.slice(0, 8) +
+    ' cwd=' + workspace + ' taskFile=' + file + '\n请按 story-director 规则直接派发该写手子会话，不要读取 taskFile，不要自行撰写正文。']);
+  expect(sent[0]).not.toMatch(/青禾|船票|渡口/);
+  expect((await studio.sync(params)).pending?.stage).toBe('dispatching');
+  children.push({ threadId: 'wrong', harnessId: 'codex', title: pending!.writerTaskName! },
+    { threadId: 'other', harnessId: selection.harness, title: '旧任务' });
+  spawn('cc-child');
+  finish(directorThread, '导演没有提供正文。');
+  expect((await studio.sync(params)).pending).toMatchObject({ stage: 'writing', writerThread: 'cc-child', writerTurnId: 'w-cc-child' });
+  expect(run.mock.calls.map(([args]) => args)).toContainEqual(['thread', 'list', '--parent', directorThread, '--limit', '10']);
+  finish('cc-child', '上船。<memory_summary>船票已收</memory_summary><update>[{"op":"add","path":"/票","value":1}]</update>');
+  const resumed = new Studio(dir, run, host);
+  await Promise.all([resumed.sync(params), resumed.sync(params)]);
+  const meta = { ...config, writerRole: 'custom', writerThread: 'cc-child' };
+  const view = resumed.view(resumed.get(params));
+  expect(view).toMatchObject({ pending: null, dispatchMode: 'director', writerModels: { 'claude-code': config },
+    bindings: {}, state: { 票: 1 }, floors: [{ text: '上船。', memorySummary: '船票已收', ...meta, candidates: [meta] }] });
+  expect(JSON.parse(JSON.stringify(view))).toStrictEqual(view);
+  expect(readdirSync(handoff)).toEqual([]);
+});
+
+it('rejects director prose and invalid receipts, and falls back to an exact dispatch receipt only', async () => {
+  const { studio, setup, selection, finish, spawn, children, run, handoff } = directorFixture();
+  await setup();
+  const { pending } = await studio.start(selection);
+  const receipt = (key: string, thread: string) =>
+    '[TAVERN_DISPATCHED] turnKey=' + key + ' writerThread=' + thread + ' writerTurn=w-cc2\n🎬 已派发写手（Claude）';
+  for (const text of ['伪造正文。', receipt(pending!.key + 'x', 'cc2'), receipt(pending!.key, 'cc2;bad'),
+    receipt(pending!.key, directorThread), receipt(pending!.key, '../cc2')]) {
+    finish(directorThread, text);
+    await expect(studio.sync(selection)).rejects.toThrow(/未能派发写手子会话/);
+    expect(studio.get(selection).floors).toEqual([]);
+  }
+  expect(run.mock.calls.some(([args]) => args[1] === 'read' && args[2] !== directorThread)).toBe(false);
+  spawn('cc2');
+  children.length = 0;
+  finish(directorThread, receipt(pending!.key, 'cc2'));
+  finish('cc2', '登岸。');
+  expect((await studio.sync(selection)).floors).toMatchObject([{ text: '登岸。', writerThread: 'cc2', turnId: 'w-cc2' }]);
+  expect(readdirSync(handoff)).toEqual([]);
+});
+
+it('resumes an interrupted director, tracks both approvals and salvages the writer draft without unbinding', async () => {
+  const { studio, setup, cc, selection, replies, spawn, handoff, finish, sent } = directorFixture();
+  const { director } = await setup();
+  const { bindings } = await studio.bind(cc);
+  replies.set(directorThread, { status: 'running', pendingQuestions: [{}] });
+  await expect(studio.start(selection)).rejects.toThrow(/等待你的确认/);
+  replies.set(directorThread, { status: 'running' });
+  await expect(studio.start(selection)).rejects.toThrow(/收尾/);
+  expect(sent).toEqual([]);
+  replies.set(directorThread, { status: 'interrupted' });
+  const options = { model: 'opus', thinking: 'max', writerRole: 'none' };
+  await studio.start({ ...cc, ...options, dispatchMode: 'director' });
+  for (const id of [directorThread, 'cc2']) {
+    if (id === 'cc2') spawn(id);
+    const reply = replies.get(id);
+    reply.pendingQuestions = [{}];
+    expect((await studio.sync(cc)).pending?.blockedReason).toBe('approval');
+    reply.pendingQuestions = [];
+    expect((await studio.sync(cc)).pending).not.toHaveProperty('blockedReason');
+  }
+  finish('cc2', '靠岸。<update>bad</update>');
+  const draft = await studio.sync(cc);
+  expect(draft.draft).toMatchObject({ ...options, writerThread: 'cc2', proseText: '靠岸。' });
+  expect(draft.floors).toEqual([]);
+  expect(readdirSync(handoff)).toEqual([]);
+  expect(studio.discardDraft(draft).bindings).toEqual(bindings);
+  expect(studio.library().director).toEqual(director);
+});
+
+it('regenerates through all three backends and restores each candidate’s own writer metadata', async () => {
+  const { studio, setup, selection, spawn, sent, finish, handoff } = directorFixture();
+  const { director } = await setup();
+  const writers = [
+    { harness: 'claude-code', writerThread: 'cc2', writerRole: 'story-writer', thinking: 'high' },
+    { harness: 'antigravity', writerThread: 'ag2', writerRole: 'story-writer', model: 'gemini-4-neon' },
+    { harness: 'codex', writerThread: '019-codex', writerRole: 'none', model: 'gpt-6' },
+  ];
+  for (const [revision, writer] of writers.entries()) {
+    const params = { ...selection, revision, harness: writer.harness };
+    if (!revision) await studio.start({ ...params, thinking: 'high' });
+    else await studio.regenerate({ ...params, ...(revision === 2 && { writerRole: 'none', model: writer.model }) });
+    expect(sent[revision]).toContain('role=' + writer.writerRole + ' harness=' + writer.harness +
+      ' model=' + (writer.model ?? 'default') + ' thinking=' + (writer.thinking ?? 'default'));
+    const prompt = readFileSync(join(handoff, readdirSync(handoff)[0]), 'utf8');
+    expect(prompt).toContain(selection.input);
+    expect(prompt).not.toContain('备选正文');
+    spawn(writer.writerThread);
+    finish(directorThread, '🎬');
+    finish(writer.writerThread, '备选正文' + revision);
+    const done = await studio.sync(selection);
+    expect(done.bindings).toEqual({});
+    expect(done.preferredHarness).toBe(writer.harness);
+  }
+  const latest = studio.view(studio.get(selection));
+  expect(latest.floors).toMatchObject([{ ...writers[2], candidateIndex: 2, candidates: writers }]);
+  expect(JSON.parse(JSON.stringify(latest))).toStrictEqual(latest);
+  const chosen = studio.selectCandidate({ ...latest, floorIndex: 1, candidateIndex: 0 });
+  expect(chosen.floors[0]).toMatchObject({ ...writers[0], text: '备选正文0' });
+  expect(chosen.floors[0]).not.toHaveProperty('model');
+  studio.rollback({ ...chosen, keepFloors: 0 });
+  expect(studio.library().director).toEqual(director);
+});
+
+it.each(['dispatching', 'writing'])('stops only the associated running turns during %s', async stage => {
+  const { studio, setup, selection, spawn, run, handoff } = directorFixture();
+  const { director } = await setup();
+  const { pending } = await studio.start(selection);
+  spawn('cc2');
+  if (stage === 'writing') await studio.sync(selection);
+  const result = await studio.stop({ id: selection.id, key: pending!.key });
+  expect(result.pending).toBeUndefined();
+  expect(run.mock.calls.filter(([args]) => args[1] === 'cancel').map(([args]) => args[2]))
+    .toEqual(stage === 'writing' ? ['cc2'] : ['cc2', directorThread]);
+  expect(studio.library().director).toEqual(director);
+  expect(readdirSync(handoff)).toEqual([]);
+});
+
+it('never cancels a later director turn or commits a late poll while stopping', async () => {
+  const { studio, setup, selection, spawn, replies, run, finish, handoff } = directorFixture();
+  await setup();
+  const { pending } = await studio.start(selection);
+  spawn('cc2');
+  finish('cc2', '迟到的正文');
+  replies.set(directorThread, { status: 'running', turn: { status: 'running', turnId: 'watch' } });
+  const stalled = gate();
+  run.mockImplementationOnce(async () => {
+    await stalled.wait;
+    return { threadId: directorThread, harnessId: 'antigravity', ...replies.get(directorThread) };
+  });
+  const late = studio.sync(selection);
+  await studio.stop({ id: selection.id, key: pending!.key });
+  stalled.release();
+  expect((await late).floors).toEqual([]);
+  expect(run.mock.calls.some(([args]) => args[1] === 'cancel')).toBe(false);
+  expect(readdirSync(handoff)).toEqual([]);
+});
+
+it('retains pending on mismatched, failed, empty or oversized writer results until discard', async () => {
+  const { studio, setup, selection, spawn, replies, finish, handoff, cc } = directorFixture();
+  const { director } = await setup();
+  const { bindings } = await studio.bind(cc);
+  const { pending } = await studio.start(selection);
+  spawn('cc2');
+  await studio.sync(selection);
+  const original = replies.get('cc2');
+  for (const change of [{ threadId: 'wrong' }, { harnessId: 'codex' }, { turn: { turnId: 'late' } }]) {
+    replies.set('cc2', { ...original, ...change });
+    await expect(studio.sync(selection)).rejects.toThrow(/不匹配|切换回合/);
+  }
+  replies.set('cc2', { ...original, status: 'failed' });
+  await expect(studio.sync(selection)).rejects.toThrow(/未返回有效正文/);
+  finish('cc2', '   ');
+  await expect(studio.sync(selection)).rejects.toThrow(/未返回有效正文/);
+  finish('cc2', '雪'.repeat(90000));
+  await expect(studio.sync(selection)).rejects.toThrow(/256 KiB/);
+  expect(readdirSync(handoff)).toEqual([pending!.handoffFile]);
+  const cleared = studio.discard({ id: selection.id, key: pending!.key });
+  expect(cleared.floors).toEqual([]);
+  expect(cleared.pending).toBeUndefined();
+  expect(cleared.bindings).toEqual(bindings);
+  expect(studio.library().director).toEqual(director);
+  expect(readdirSync(handoff)).toEqual([]);
+});
+
+it('rejects unsafe director and writer fields before any CLI call or handoff', async () => {
+  const { studio, setup, selection, handoff, run } = directorFixture();
+  await setup();
+  run.mockClear();
+  for (const value of ['x;id', 'x y', 'x\ny', 'x\n', '$(id)', 'a'.repeat(97), '']) {
+    for (const key of ['model', 'thinking', 'writerRole']) {
+      const field = { [key]: value };
+      await expect(studio.start({ ...selection, ...field })).rejects.toThrow(/无效/);
+      if (key !== 'writerRole') await expect(studio.setupDirector({ mode: 'create', ...field })).rejects.toThrow(/无效/);
+      const config = key === 'writerRole' ? field : { writerModels: { codex: field } };
+      expect(() => studio.configure({ ...selection, ...config })).toThrow(/无效/);
+    }
+  }
+  expect(() => studio.configure({ ...selection, writerModels: { unknown: {} } } as any)).toThrow(/不支持/);
+  expect(() => studio.configure({ ...selection, dispatchMode: 'xyz' } as any)).toThrow(/无效/);
+  await expect(studio.start({ ...selection, input: '字'.repeat(90000) })).rejects.toThrow(/256 KiB/);
+  expect(studio.get(selection).pending).toBeUndefined();
+  expect(run).not.toHaveBeenCalled();
+  expect(readdirSync(handoff)).toEqual([]);
+});
+
+it('recovers the named child after the send receipt was lost without replaying the dispatch', async () => {
+  const { setup, selection, dir, run, host, children, replies, sent, handoff } = directorFixture();
+  await setup();
+  const sender = new Studio(dir, async (args, input) => {
+    const reply = await run(args, input);
+    if (args[1] === 'send') {
+      const reserved = new Studio(dir, run, host).get(selection).pending!;
+      expect(reserved).toMatchObject({ stage: 'dispatching', directorThread });
+      expect(readdirSync(handoff)).toEqual([reserved.handoffFile]);
+      throw Error('send timed out');
+    }
+    return reply;
+  }, host);
+  await expect(sender.start(selection)).rejects.toThrow(/timed out/);
+  const resumed = new Studio(dir, run, host);
+  await expect(resumed.start(selection)).rejects.toThrow(/正在生成/);
+  expect(resumed.get(selection).pending?.turnId).toBeUndefined();
+  const child = 'cc-recovered';
+  const req = resumed.get(selection).pending!;
+  children.push({ threadId: child, title: req.writerTaskName!, harnessId: selection.harness });
+  replies.set(child, { status: 'completed', turn: { turnId: 'recovered', status: 'completed' },
+    result: { availability: 'available', text: '未重复派发。' } });
+  expect((await resumed.sync(selection)).floors).toMatchObject([{ writerThread: child, text: '未重复派发。' }]);
+  expect(sent).toHaveLength(1);
+  expect(readdirSync(handoff)).toEqual([]);
+});
+
+it('polls the director and child list in parallel and defers a writer read near the shared deadline', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+  const { studio, setup, selection, run, spawn, finish, dir, host } = directorFixture();
+  await setup();
+  await studio.start(selection);
+  spawn('cc2');
+  finish('cc2', '完成。');
+  const stalled = gate();
+  const calls: [string, number | undefined][] = [];
+  const polling = new Studio(dir, async (args, input, timeout) => {
+    calls.push([args[1], timeout]);
+    await stalled.wait;
+    return run(args, input);
+  }, host);
+  const poll = polling.sync(selection);
+  expect(calls).toEqual([['read', 8000], ['list', 8000]]);
+  vi.advanceTimersByTime(7500);
+  stalled.release();
+  expect((await poll).pending).toMatchObject({ stage: 'writing', writerThread: 'cc2' });
+  expect(calls).toHaveLength(2);
+  expect((await new Studio(dir, run, host).sync(selection)).floors).toMatchObject([{ text: '完成。' }]);
+  expect(vi.getTimerCount()).toBe(0);
 });

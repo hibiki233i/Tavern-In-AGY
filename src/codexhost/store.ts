@@ -5,43 +5,61 @@ import type { CharacterCard, Lorebook, Preset, RegexScript } from '../core/types
 
 export const harnesses = ['claude-code', 'antigravity', 'codex'] as const;
 export type Harness = typeof harnesses[number];
-export type Pending = {
+export const THREAD_ID = /^[a-zA-Z0-9][\w-]{0,127}$/;
+export const MODEL_OPTION = /^[a-zA-Z0-9._:~-]{1,96}$/;
+export type WriterConfig = { model?: string; thinking?: string };
+export type DirectorBinding = WriterConfig & { thread: string; harness: Harness; createdAt: number };
+type WriterMetadata = WriterConfig & { writerRole?: string; writerThread?: string };
+export type Pending = WriterMetadata & {
+  dispatchKind?: 'direct' | 'director'; stage?: 'dispatching' | 'writing';
+  directorThread?: string; directorTurnId?: string; directorHarness?: Harness;
+  writerTurnId?: string; writerTaskName?: string; handoffFile?: string;
   mode?: 'append' | 'regenerate';
   key: string; harness: Harness; thread: string; input: string;
   turnId?: string; stopping?: boolean; startedAt?: number; matchedLoreCount?: number;
   blockedReason?: 'approval';
 };
-export type Draft = {
+export type Draft = WriterMetadata & {
   key: string; mode: 'append' | 'regenerate'; harness: Harness;
   thread: string; turnId: string; input: string;
   rawText: string; proseText: string; reason: string;
   matchedLoreCount?: number; durationMs?: number;
 };
-export type Candidate = {
+export type Candidate = WriterMetadata & {
   harness: Harness; text: string; state: Record<string, unknown>;
   memorySummary?: string; matchedLoreCount?: number; durationMs?: number;
 };
-export type Floor = Omit<Pending, 'mode' | 'stopping' | 'blockedReason'> & Candidate & {
+export type Floor = Pick<Pending, 'key' | 'thread' | 'input' | 'turnId' | 'startedAt'> & Candidate & {
   candidates?: Candidate[]; activeCandidate?: number;
 };
+
+export function writerMetadata({ model, thinking, writerRole, writerThread }: WriterMetadata): WriterMetadata {
+  return {
+    ...(model === undefined ? {} : { model }), ...(thinking === undefined ? {} : { thinking }),
+    ...(writerRole === undefined ? {} : { writerRole }), ...(writerThread === undefined ? {} : { writerThread }),
+  };
+}
 
 // Keep single-candidate floors compact on disk, including archives from earlier versions.
 export function candidatesOf(floor: Floor): Candidate[] {
   if (floor.candidates?.length) return floor.candidates;
   const { harness, text, state, memorySummary, matchedLoreCount, durationMs } = floor;
-  return [{ harness, text, state, memorySummary, matchedLoreCount, durationMs }];
+  return [{ harness, text, state, memorySummary, matchedLoreCount, durationMs, ...writerMetadata(floor) }];
 }
 
 export function activateCandidate(floor: Floor, candidates: Candidate[], index: number): Floor {
+  const { model, thinking, writerRole, writerThread, ...base } = floor;
   const { harness, text, state, memorySummary, matchedLoreCount, durationMs } = candidates[index];
-  return { ...floor, candidates, activeCandidate: index, harness, text, state,
-    memorySummary, matchedLoreCount, durationMs };
+  return { ...base, candidates, activeCandidate: index, harness, text, state,
+    memorySummary, matchedLoreCount, durationMs, ...writerMetadata(candidates[index]) };
 }
 export type Card = Pick<CharacterCard, 'name' | 'description' | 'personality' | 'scenario' |
   'firstMessage' | 'alternateGreetings' | 'systemPrompt' | 'postHistoryInstructions' |
   'messageExample' | 'embeddedLorebook' | 'regexScripts'>;
 
 export type Story = {
+  dispatchMode: 'director' | 'direct'; writerRole: string;
+  writerModels: Partial<Record<Harness, WriterConfig>>;
   cardId: string; playthroughName: string; preferredHarness: Harness | null;
   memoryEnabled: boolean; recentFullFloors: number;
   ejsEnabled: boolean; richDisplayEnabled: boolean;
@@ -56,6 +74,7 @@ export type Story = {
 
 export type Persona = { id: string; name: string; description: string };
 export type Library = {
+  director?: DirectorBinding;
   presets: Preset[];
   lorebooks: Lorebook[];
   personas: Persona[];
@@ -103,12 +122,19 @@ export function readLibrary(file: string, warnings: string[] = []): Library {
   library.presets ??= [];
   library.lorebooks ??= [];
   library.regexScripts ??= [];
+  const d = library.director;
+  if (!d || typeof d.thread !== 'string' || !THREAD_ID.test(d.thread) || !harnesses.includes(d.harness) ||
+      !Number.isFinite(d.createdAt) || d.createdAt < 0 ||
+      [d.model, d.thinking].some(v => v !== undefined && (typeof v !== 'string' || !MODEL_OPTION.test(v)))) {
+    delete library.director;
+  }
   if (!library.personas.some(p => p.id === library.activePersonaId)) library.activePersonaId = library.personas[0].id;
   return library;
 }
 
 export function storyDefaults() {
   return {
+    dispatchMode: 'director' as const, writerRole: 'story-writer', writerModels: {},
     playthroughName: '周目 1', preferredHarness: null, memoryEnabled: false, recentFullFloors: 10,
     ejsEnabled: true, richDisplayEnabled: false,
     greetingIndex: 0, presetId: null, lorebookIds: [], embeddedLorebookEnabled: true,

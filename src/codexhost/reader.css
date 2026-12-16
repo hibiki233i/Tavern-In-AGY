@@ -555,6 +555,13 @@
   font-weight: 400;
 }
 
+/* The model beside its writer: the same pigment, watered down, so it reads as part of the seal. */
+.ts-model-note {
+  color: color-mix(in srgb, var(--hand) 50%, var(--ts-ink-muted));
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
 /* Pending: the stripe fills top to bottom like ink soaking into paper. */
 .ts-floor.is-pending::before {
   background: linear-gradient(to bottom, var(--hand) 0 50%, var(--ts-rule) 50% 100%) 0 100% / 100% 200%;
@@ -1085,8 +1092,11 @@
 }
 
 .ts-hand-state {
+  overflow: hidden;
   color: var(--ts-ink-muted);
   font-size: 11px;
+  text-overflow: ellipsis; /* a director-mode pill names its model, which may be long */
+  white-space: nowrap;
 }
 
 .ts-hand:hover {
@@ -1522,6 +1532,94 @@
 
 .ts-root .ts-scroll:focus-visible {
   outline-offset: -2px;
+}
+
+/* ---------- director dispatch */
+
+/* Before a director exists: a blank slip in the same dashed rule as the old start-phrase slip,
+   sealed with a small square of the director's pigment. */
+.ts-director-setup {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px 14px;
+  background: var(--ts-paper);
+  border: 1px dashed var(--ts-rule-strong);
+  border-radius: 6px;
+}
+
+.ts-director-title {
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.ts-director-title::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 8px;
+  vertical-align: 0.18em;
+  background: var(--hand);
+  border-radius: 1px;
+}
+
+.ts-director-actions {
+  justify-content: flex-start;
+  gap: 6px 4px;
+  margin-top: 2px;
+}
+
+.ts-director-bind {
+  margin-top: 0;
+}
+
+/* Model, thinking depth and writer role for the next turn: one line of 28px controls,
+   two deliberate rows in a narrow sidebar (see the container rules at the end). */
+.ts-writer-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) auto minmax(0, 1fr) auto;
+  grid-template-areas: "model think role link";
+  align-items: center;
+  gap: 6px;
+}
+
+.ts-writer-bar.is-plain {
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) auto;
+  grid-template-areas: "model role link";
+}
+
+.ts-writer-model { grid-area: model; }
+.ts-writer-think { grid-area: think; }
+.ts-writer-role { grid-area: role; }
+
+.ts-writer-bar .ts-choice {
+  height: 28px;
+  padding: 0 24px 0 8px;
+  font-size: 12px;
+  line-height: 26px;
+  white-space: nowrap;
+}
+
+.ts-writer-bar .ts-writer-think {
+  width: auto;
+  min-width: 5.5rem;
+}
+
+.ts-writer-link {
+  grid-area: link;
+  justify-self: end;
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+}
+
+.ts-director-clear {
+  margin-left: -8px;
 }
 
 /* ---------- import */
@@ -2288,6 +2386,24 @@
   }
 }
 
+/* Below about 520px three selects on one line would cut the role name short: the model takes
+   the first row, the role the second, and thinking and the director link stack in a right column. */
+@container ts (max-width: 520px) {
+  .ts-writer-bar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "model think"
+      "role link";
+  }
+
+  .ts-writer-bar.is-plain {
+    grid-template-columns: minmax(0, 1fr) auto; /* outranks the wide .is-plain columns */
+    grid-template-areas:
+      "model model"
+      "role link";
+  }
+}
+
 @container ts (max-width: 340px) {
   .ts-head,
   .ts-scroll,
@@ -2306,6 +2422,7 @@
   .ts-floor.is-salvage { padding-right: 10px; padding-left: 16px; }
   .ts-floor.is-salvage::before { left: 6px; }
   .ts-asking { padding-inline: 10px; }
+  .ts-director-setup { padding-inline: 10px; }
   .ts-sandbox-head { padding-left: 8px; }
   .ts-sandbox-frame { width: calc(100% - 16px); margin: 8px; }
   .ts-sandbox-src { padding-inline: 8px; }
