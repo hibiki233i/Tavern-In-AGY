@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { chmodSync, constants, copyFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
-import type { CharacterCard, Lorebook, Preset, RegexScript } from '../core/types.js';
+import { createDefaultSensitiveWordFilterConfig, resolveSensitiveWordFilterConfig } from '../core/bopomofo-filter.js';
+import { createDefaultPromptPaddingConfig, resolvePromptPaddingConfig } from '../core/prompt-padding.js';
+import type { CharacterCard, Lorebook, Preset, RegexScript, SensitiveWordFilterConfig, PromptPaddingConfig } from '../core/types.js';
 import { extractCardAnalyzerConfig, type NormalizedCardAnalyzerConfig } from '../core/analyzer-config.js';
 import { DEFAULT_TABLE_DATABASE_CONFIG, DEFAULT_PLOT_PLANNER_CONFIG, resolveTableDatabaseConfig, resolvePlotPlannerConfig,
   type MemoryLongTermMode, type TableDatabaseConfig, type PlotPlannerConfig, type PendingPlotPlan } from '../core/table-db-types.js';
@@ -87,6 +89,9 @@ export type Story = {
   pendingPlotPlan?: PendingPlotPlan;
   backgroundJob?: BackgroundJob;
   memoryEnabled: boolean; recentFullFloors: number;
+  sensitiveFilterConfig: SensitiveWordFilterConfig;
+  promptPaddingConfig: PromptPaddingConfig;
+  chatVariables: Record<string, string>;
   ejsEnabled: boolean; richDisplayEnabled: boolean;
   id: string; revision: number; card: Card; player: string; floors: Floor[];
   bindings: Partial<Record<Harness, { thread: string; cursor: string }>>;
@@ -171,6 +176,9 @@ export function storyDefaults() {
     tableDbConfig: { ...DEFAULT_TABLE_DATABASE_CONFIG },
     plotPlannerConfig: { ...DEFAULT_PLOT_PLANNER_CONFIG },
     analyzerSettings: { enabled: false, activePresetId: '', autoTrigger: true },
+    sensitiveFilterConfig: createDefaultSensitiveWordFilterConfig(),
+    promptPaddingConfig: createDefaultPromptPaddingConfig(),
+    chatVariables: {} as Record<string, string>,
     ejsEnabled: true, richDisplayEnabled: false,
     greetingIndex: 0, presetId: null, lorebookIds: [], embeddedLorebookEnabled: true,
     personaId: null, authorsNote: '', authorsNoteEnabled: false, initState: {},
@@ -181,6 +189,9 @@ export function readStories(file: string, warnings: string[] = []): Story[] {
   const stories = readJson<Story[]>(file, warnings, [], Array.isArray);
   return stories.map(s => ({
     ...storyDefaults(), ...s, cardId: s.cardId || s.id,
+    sensitiveFilterConfig: resolveSensitiveWordFilterConfig(s.sensitiveFilterConfig),
+    promptPaddingConfig: resolvePromptPaddingConfig(s.promptPaddingConfig),
+    chatVariables: s.chatVariables ?? {},
     tableDbConfig: resolveTableDatabaseConfig(s.tableDbConfig),
     plotPlannerConfig: resolvePlotPlannerConfig(s.plotPlannerConfig),
     analyzerSettings: { ...storyDefaults().analyzerSettings, ...s.analyzerSettings },

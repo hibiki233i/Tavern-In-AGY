@@ -5,6 +5,9 @@ import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdi
 import { join, resolve } from 'node:path';
 import { normalizeAnalyzerConfigData } from '../core/analyzer-config.js';
 import { resolvePlotPlannerConfig, resolveTableDatabaseConfig } from '../core/table-db-types.js';
+import { BUILTIN_SENSITIVE_WORDS, filterSensitiveWordsToBopomofo } from '../core/bopomofo-filter.js';
+import { BUILTIN_PADDING_CORPUS } from '../core/prompt-padding.js';
+import * as editors from './editors.js';
 import * as addons from './memory-addons.js';
 import type { BackgroundJob, BackgroundJobKind } from './store.js';
 import { parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
@@ -89,7 +92,8 @@ type Dispatch = Revision & WriterConfig & Partial<Pick<Story,
   'dispatchMode' | 'directorMode' | 'subagentTier' | 'writerRole'>> & { harness: string; thread?: string; input?: string };
 type DirectorSetup = WriterConfig & { mode: 'create' | 'bind' | 'clear' | 'installRoles'; thread?: string; harness?: string };
 type Selection = Dispatch & { input: string };
-type AddonConfig = { [K in 'tableDbConfig' | 'plotPlannerConfig' | 'analyzerSettings']?: Partial<Story[K]> };
+type AddonConfig = { [K in 'sensitiveFilterConfig' | 'promptPaddingConfig' | 'tableDbConfig' |
+  'plotPlannerConfig' | 'analyzerSettings']?: Partial<Story[K]> };
 type Configuration = Revision & AddonConfig & Partial<Pick<Story,
   'dispatchMode' | 'directorMode' | 'subagentTier' | 'writerRole' | 'writerModels' |
   'memoryLongTermMode' | 'memoryEnabled' | 'recentFullFloors' | 'playthroughName' | 'preferredHarness' |
@@ -337,7 +341,7 @@ function presetDetail({ id, name, prompts }: Preset) {
   return { id, name, prompts: prompts.map(p => ({
     identifier: p.identifier, name: p.name, role: p.role, enabled: p.enabled && !p.unused,
     marker: p.marker, injectionPosition: p.injectionPosition, injectionDepth: p.injectionDepth,
-    isSectionHeader: p.isSectionHeader,
+    isSectionHeader: p.isSectionHeader, content: p.content, injectionOrder: p.injectionOrder,
   })) };
 }
 
@@ -346,8 +350,18 @@ function lorebookSummary({ id, name, entries }: Lorebook) {
 }
 
 function lorebookDetail({ id, name, entries }: Lorebook) {
-  return { id, name, entries: entries.map(({ uid, comment, keys, enabled, constant, position, depth, order }) =>
-    ({ uid, comment, keys, enabled, constant, position, depth: depth ?? 0, order })) };
+  return { id, name, entries: entries.map(editors.entryDetail) };
+}
+
+function embeddedBook(s: Story): Lorebook {
+  return s.card.embeddedLorebook ?? parseLorebookJson({}, s.card.name + ' - 内置世界书', 'embedded');
+}
+
+function regexDetail(r: Library['regexScripts'][number]) {
+  const { id, scriptName, findRegex, replaceString, disabled, placement, minDepth = null, maxDepth = null,
+    markdownOnly = false, promptOnly = false, substituteRegex = 0, trimStrings = [] } = r;
+  return { id, scriptName, findRegex, replaceString, disabled, placement, minDepth, maxDepth,
+    markdownOnly, promptOnly, substituteRegex, trimStrings };
 }
 
 export class Studio {
@@ -394,8 +408,7 @@ export class Studio {
     return { personas, activePersonaId };
   }
   regexList() {
-    return { regexScripts: this.data.regexScripts.map(({ id, scriptName, disabled, placement, markdownOnly, promptOnly }) =>
-      ({ id, scriptName, disabled, placement, markdownOnly: !!markdownOnly, promptOnly: !!promptOnly })) };
+    return { regexScripts: this.data.regexScripts.map(regexDetail) };
   }
   directorStatus() {
     return { director: this.data.director ?? null, rolesInstalled: areManagedRolesInstalled(this.codexhostDir),
@@ -438,6 +451,8 @@ export class Studio {
     const { defaultConfig, ...status } = this.directorStatus();
     return {
       ...status, defaultDirector: defaultConfig,
+      paddingCorpus: BUILTIN_PADDING_CORPUS.map(({ id, title }) => ({ id, title })),
+      builtinSensitiveWordCount: BUILTIN_SENSITIVE_WORDS.length,
       stories: this.list(), setup: SETUP, warnings: [...this.warnings], ...this.presetList(), ...this.lorebookList(),
       ...this.personaList(), ...this.regexList(),
     };
@@ -482,7 +497,13 @@ export class Studio {
     if (!preset.prompts.some(p => p.identifier === identifier)) throw Error('预设条目不存在。');
     const prompts = preset.prompts.map(p => p.identifier !== identifier ? p :
       { ...p, enabled: flag(enabled), unused: enabled ? false : p.unused });
-    const next = { ...preset, prompts };
+    return this.savePreset(preset, { ...preset, prompts });
+  }
+  editPrompt(p: Ref, remove: boolean) {
+    const preset = this.getPreset(p);
+    return this.savePreset(preset, editors.editPrompt(preset, p, remove));
+  }
+  private savePreset(preset: Preset, next: Preset) {
     checkSize(next, '预设');
     this.updateLibrary({ presets: this.data.presets.map(p => p === preset ? next : p) });
     return next;
@@ -501,12 +522,15 @@ export class Studio {
     return book;
   }
   getLorebook({ id }: Ref) { return byId(this.data.lorebooks, id, '世界书'); }
+  createLorebook({ name }: { name: string }) {
+    return this.importLorebook({ json: '{}', name: editors.bookName(name) });
+  }
   toggleEntry({ id, uid, enabled }: Ref & { uid: string | number; enabled: boolean }) {
-    const book = this.getLorebook({ id });
-    const entry = book.entries.find(e => e.uid === String(uid));
-    if (!entry) throw Error('世界书词条不存在。');
-    const entries = book.entries.map(e => e === entry ? { ...e, enabled: flag(enabled) } : e);
-    const next = { ...book, entries };
+    return this.editEntry({ id, uid: String(uid), enabled }, 'toggle');
+  }
+  editEntry(p: Ref & editors.EntryChange, op: 'save' | 'delete' | 'toggle') {
+    const book = this.getLorebook(p);
+    const next = editors.editBook(book, op, p);
     checkSize(next, '世界书');
     this.updateLibrary({ lorebooks: this.data.lorebooks.map(b => b === book ? next : b) });
     return next;
@@ -549,14 +573,24 @@ export class Studio {
       return { ...r, id };
     });
     const regexScripts = [...this.data.regexScripts, ...imported];
-    if (Buffer.byteLength(JSON.stringify(regexScripts)) > limit) throw Error('正则库累计超过 512 KiB。');
-    this.updateLibrary({ regexScripts });
+    this.saveRegexLibrary(regexScripts);
     return imported;
+  }
+  saveRegex(p: unknown) {
+    const rules = this.data.regexScripts;
+    const next = editors.editRegex(rules, p);
+    this.saveRegexLibrary(rules.some(r => r.id === next.id)
+      ? rules.map(r => r.id === next.id ? next : r) : [...rules, next]);
+    return regexDetail(next);
+  }
+  private saveRegexLibrary(regexScripts: Library['regexScripts']) {
+    if (jsonBytes(regexScripts) > 512 * 1024) throw Error('正则库累计超过 512 KiB。');
+    this.updateLibrary({ regexScripts });
   }
   toggleRegex({ id, disabled }: Ref & { disabled: boolean }) {
     const rule = byId(this.data.regexScripts, id, '正则');
     const next = { ...rule, disabled: flag(disabled) };
-    this.updateLibrary({ regexScripts: this.data.regexScripts.map(r => r === rule ? next : r) });
+    this.saveRegexLibrary(this.data.regexScripts.map(r => r === rule ? next : r));
     return next;
   }
   deleteRegex({ id }: Ref) {
@@ -622,10 +656,15 @@ export class Studio {
   create(p: Create) {
     return this.save(this.prepare(this.initialStory(p)));
   }
-  async createForHost(p: Create) {
+  async createForHost(p: Create, uploaded = false) {
+    if (!uploaded && jsonBytes(p) >= IPC_LIMIT) throw Error('角色卡超过 2 MiB，请使用分片上传。');
     const story = this.initialStory(p);
     await this.ensureEjsForStory(story);
-    return this.view(this.save(this.prepare(story)));
+    const view = this.view(this.prepare(story));
+    const result = uploaded ? { view, stories: this.list([story, ...this.stories]) } : view;
+    checkedResponse(result);
+    this.save(story);
+    return result;
   }
   view(s: Story) {
     return view(s, this.data, s.tableDbConfig.enabled ? this.table(s) : null,
@@ -643,6 +682,8 @@ export class Studio {
       next.writerModels = {};
       for (const [h, config] of Object.entries(p.writerModels)) next.writerModels[target(h)] = writerConfig(config);
     }
+    if (p.sensitiveFilterConfig !== undefined) next.sensitiveFilterConfig = editors.filterConfig(s, p.sensitiveFilterConfig);
+    if (p.promptPaddingConfig !== undefined) next.promptPaddingConfig = editors.paddingConfig(s, p.promptPaddingConfig);
     if (p.ejsEnabled !== undefined) next.ejsEnabled = flag(p.ejsEnabled);
     if (p.richDisplayEnabled !== undefined) next.richDisplayEnabled = flag(p.richDisplayEnabled);
     if (p.memoryLongTermMode !== undefined) {
@@ -738,6 +779,42 @@ export class Studio {
     if (s.pending || s.revision!==p.revision) throw Error('存档正在生成或已更新，请刷新。');
     return s;
   }
+  filterPreview(p: Ref & { text: string; config?: Partial<Story['sensitiveFilterConfig']> }) {
+    const s = this.get(p);
+    const config = p.config === undefined ? s.sensitiveFilterConfig : editors.filterConfig(s, p.config);
+    return filterSensitiveWordsToBopomofo(editors.previewText(p.text), config, { forceEnable: true });
+  }
+  editVars(p: Revision & { key?: string; value?: string }, op: 'set' | 'delete' | 'clear') {
+    const s = this.idle(p);
+    const next = { ...s, revision: s.revision + 1, chatVariables: editors.variables(s, op, p.key, p.value) };
+    this.checkInitialView(next, this.data);
+    const result = checkedResponse(this.view(next));
+    this.save(next);
+    return result;
+  }
+  getCard(p: Ref) { return editors.cardDetail(this.get(p).card); }
+  getEmbedded(p: Ref) { return { ...lorebookDetail(embeddedBook(this.get(p))), id: 'embedded' }; }
+  async editCard(p: Revision & { patch: unknown }) {
+    const s = this.idle(p);
+    const card = editors.patchCard(s.card, p.patch);
+    return { view: await this.saveCard(s, card), card: editors.cardDetail(card) };
+  }
+  async editEmbedded(p: Revision & editors.EntryChange, op: 'save' | 'toggle' | 'delete') {
+    const s = this.idle(p);
+    const embeddedLorebook = editors.editBook(embeddedBook(s), op, p);
+    const view = await this.saveCard(s, { ...s.card, embeddedLorebook });
+    return { view, lorebook: { ...lorebookDetail(embeddedLorebook), id: 'embedded' } };
+  }
+  private async saveCard(s: Story, card: Story['card']) {
+    checkSize(card, '卡片文本');
+    const next = { ...s, card, revision: s.revision + 1,
+      greetingIndex: Math.min(s.greetingIndex, card.alternateGreetings?.length ?? 0) };
+    await this.ensureEjsForStory(next);
+    this.idle(s);
+    const result = checkedResponse(this.view(this.prepare(next)));
+    this.save(next);
+    return result;
+  }
   private newPlaythrough(s: Story, count: number, name?: string, greetingIndex = s.greetingIndex) {
     const used = new Set(this.stories.filter(x => x.cardId === s.cardId).map(x => x.playthroughName));
     let label = count ? '第 ' + count + ' 楼分支' : '周目 1';
@@ -779,15 +856,18 @@ export class Studio {
     addons.deleteAnalyzerState(this.dir, s.id);
     return response;
   }
-  importChat(p: Revision & { jsonl: string; playthroughName?: string }) {
+  importChat(p: Revision & { jsonl: string; playthroughName?: string }, uploaded = false) {
+    const maxBytes = uploaded ? editors.CHAT_LIMIT : TRANSFER_LIMIT;
+    // A chunked archive may include the whole input plus the existing story and per-turn metadata.
+    const archiveLimit = uploaded ? maxBytes + IPC_LIMIT : IPC_LIMIT;
     const s = this.idle(p);
-    if (typeof p.jsonl !== 'string' || Buffer.byteLength(p.jsonl) > TRANSFER_LIMIT)
-      throw Error('请提供不超过 1.5 MiB 的 JSONL 聊天记录。');
+    if (typeof p.jsonl !== 'string' || Buffer.byteLength(p.jsonl) > maxBytes)
+      throw Error('请提供不超过 ' + maxBytes / 1024 / 1024 + ' MiB 的 JSONL 聊天记录。');
     let chat;
     try {
       chat = parseSillyTavernChatJsonl(p.jsonl, {
         greetings: [s.card.firstMessage, ...(s.card.alternateGreetings ?? [])],
-        fallbackUserName: s.player, maxBytes: TRANSFER_LIMIT,
+        fallbackUserName: s.player, maxBytes,
       });
     } catch {
       throw Error('无法解析聊天记录，请检查 SillyTavern JSONL 文件是否含有效消息。');
@@ -805,7 +885,7 @@ export class Studio {
       };
       // Account for repeated MVU snapshots before building a potentially huge archive.
       bytes += jsonBytes(floor) + (story.floors.length ? 1 : 0);
-      if (bytes > IPC_LIMIT) throw Error('导入楼层或整本存档超过 2 MiB。');
+      if (bytes > archiveLimit) throw Error('导入楼层或整本存档超过 ' + archiveLimit / 1024 / 1024 + ' MiB。');
       story.floors.push(floor);
     }
     return this.addPlaythrough(story, { importedFloors: story.floors.length,
@@ -1561,6 +1641,8 @@ function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbS
     id: s.id, name: card.name, opening, player: s.player, revision: s.revision,
     dispatchMode: s.dispatchMode, writerRole: s.writerRole, writerModels: s.writerModels,
     directorMode: s.directorMode, subagentTier: s.subagentTier,
+    sensitiveFilterConfig: s.sensitiveFilterConfig, promptPaddingConfig: s.promptPaddingConfig,
+    chatVariables: s.chatVariables,
     ejsEnabled: s.ejsEnabled, richDisplayEnabled: s.richDisplayEnabled, hasRichDisplay,
     ...(openingDisplay.displaySegments ? { openingSegments: openingDisplay.displaySegments } : {}),
     cardId: s.cardId, playthroughName: s.playthroughName, preferredHarness: s.preferredHarness,
@@ -1598,9 +1680,9 @@ export function activate(ctx: Context) {
   }
   // A large story and a large detail pane may fit separately but exceed the combined IPC limit.
   // The reader re-fetches a missing pane through its dedicated get RPC.
-  function detailResponse<T extends { view: unknown; analyzer?: unknown; tabledb?: unknown }>(result: T) {
+  function detailResponse<T extends { view: unknown; analyzer?: unknown; tabledb?: unknown; card?: unknown; lorebook?: unknown }>(result: T) {
     if (jsonBytes(result) < IPC_LIMIT) return result;
-    const { analyzer, tabledb, ...compact } = result;
+    const { analyzer, tabledb, card, lorebook, ...compact } = result;
     return compact;
   }
   function registerStory<T extends Ref, R>(method: string, fn: (p: T) => R, project?: (value: R) => unknown) {
@@ -1646,20 +1728,69 @@ export function activate(ctx: Context) {
   registerStory('bg.discard', studio.discardBackground, async job => studio.view(await job));
   registerStory('preview', studio.preview);
   registerStory('previewDetail', studio.previewDetail);
-  register('preset.import', studio.importPreset, p => ({ preset: presetSummary(p), ...studio.presetList() }));
+  const presetResult = (p: Preset) => ({ preset: presetSummary(p), ...studio.presetList() });
+  const lorebookResult = (b: Lorebook) => ({ lorebook: lorebookSummary(b), ...studio.lorebookList() });
+  const regexResult = (rules: Library['regexScripts']) => ({ added: rules.length, ...studio.regexList() });
+  register('preset.import', studio.importPreset, presetResult);
+  register('preset.savePrompt', (p: Ref) => studio.editPrompt(p, false), presetDetail);
+  register('preset.deletePrompt', (p: Ref) => studio.editPrompt(p, true), presetDetail);
   register('preset.get', studio.getPreset, presetDetail);
   register('preset.togglePrompt', studio.togglePrompt, presetDetail);
   register('preset.delete', studio.deletePreset, () => studio.presetList());
-  register('lorebook.import', studio.importLorebook, b => ({ lorebook: lorebookSummary(b), ...studio.lorebookList() }));
+  register('lorebook.import', studio.importLorebook, lorebookResult);
+  register('lorebook.create', studio.createLorebook, lorebookResult);
+  for (const op of ['save', 'delete'] as const)
+    register('lorebook.' + op + 'Entry', (p: Ref & editors.EntryChange) => studio.editEntry(p, op), lorebookDetail);
   register('lorebook.get', studio.getLorebook, lorebookDetail);
   register('lorebook.toggleEntry', studio.toggleEntry, lorebookDetail);
   register('lorebook.delete', studio.deleteLorebook, () => studio.lorebookList());
   register('persona.save', studio.savePersona, persona => ({ persona, ...studio.personaList() }));
   register('persona.activate', studio.activatePersona, () => studio.personaList());
   register('persona.delete', studio.deletePersona, () => studio.personaList());
-  register('regex.import', studio.importRegex, rules => ({ added: rules.length, ...studio.regexList() }));
+  register('regex.import', studio.importRegex, regexResult);
+  register('regex.save', studio.saveRegex, rule => ({ rule, ...studio.regexList() }));
   register('regex.toggle', studio.toggleRegex, () => studio.regexList());
   register('regex.delete', studio.deleteRegex, () => studio.regexList());
+  register('filter.preview', studio.filterPreview);
+  for (const op of ['set', 'delete', 'clear'] as const)
+    registerStory('vars.' + op, (p: Parameters<Studio['editVars']>[0]) => studio.editVars(p, op));
+  register('card.get', studio.getCard);
+  register('card.update', studio.editCard, async result => detailResponse(await result));
+  register('card.lorebook.get', studio.getEmbedded);
+  for (const op of ['save', 'toggle', 'delete'] as const)
+    register('card.lorebook.' + op + 'Entry', (p: Revision & editors.EntryChange) => studio.editEmbedded(p, op),
+      async result => detailResponse(await result));
+
+  const uploads = new editors.Uploads();
+  register('upload.begin', uploads.begin.bind(uploads));
+  register('upload.chunk', uploads.chunk.bind(uploads));
+  register('upload.abort', uploads.abort.bind(uploads));
+  type UploadParams = Partial<Revision & Pick<Create, 'player' | 'personaId'>> &
+    { playthroughName?: string; name?: string; confirmOverwrite?: boolean };
+  register('upload.commit', async ({ uploadId, params = {} }: { uploadId: string; params?: UploadParams }) => {
+    const { kind, name, data } = uploads.take(uploadId);
+    if (!params || typeof params !== 'object' || Array.isArray(params)) throw Error('上传参数无效。');
+    const file = { json: data, name: params.name ?? name };
+    switch (kind) {
+      case 'card_png':
+      case 'card_json':
+        return studio.createForHost({ ...(kind === 'card_png' ? { png: data } : { json: data }),
+          player: params.player, personaId: params.personaId }, true);
+      case 'lorebook': return lorebookResult(studio.importLorebook(file));
+      case 'preset': return presetResult(studio.importPreset(file));
+      case 'regex': return regexResult(studio.importRegex(file));
+    }
+    if (typeof params.id !== 'string' || typeof params.revision !== 'number') throw Error('请提供存档编号和版本。');
+    const revision = { id: params.id, revision: params.revision };
+    await studio.ensureEjsForStory(studio.get(revision));
+    switch (kind) {
+      case 'chat_jsonl':
+        return studio.importChat({ ...revision, jsonl: data, playthroughName: params.playthroughName }, true);
+      case 'tabledb_template':
+        return templateResult(studio.replaceTable({ ...revision, ...file, confirmOverwrite: params.confirmOverwrite }, false));
+      case 'ruby_config': return analyzerResult(studio.analyzerConfig({ ...revision, json: data }, false));
+    }
+  });
   register('create', studio.createForHost);
   register('story.configure', studio.configureForHost);
   registerStory('story.branch', studio.branch);

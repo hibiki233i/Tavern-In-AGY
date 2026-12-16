@@ -1,3 +1,5 @@
+import { buildBopomofoFilterHint, filterSensitiveWordsToBopomofo } from '../core/bopomofo-filter.js';
+import { buildPromptPaddingBlock } from '../core/prompt-padding.js';
 import { scanLorebooks } from '../core/lorebook-engine.js';
 import { evaluateMacros, type MacroContext } from '../core/macro-engine.js';
 import { applyMvuUpdates, extractInitVarFromLorebooks, extractInitVarFromText,
@@ -6,6 +8,7 @@ import { compilePreset, compareInChatDepthBlocks } from '../core/preset-parser.j
 import { applyRegexScripts, closeDanglingCotTags, foldUnknownCustomTags, resolveRegexScripts,
   sanitizeStaticHtml, splitFloorSegments, type FloorSegment } from '../core/regex-engine.js';
 import { blankSpans, findProtectedSpans, removeSpans, type TextSpan } from '../core/text-ranges.js';
+import type { HostEjsContext } from './ejs-sandbox.js';
 import type { Lorebook, RegexScript } from '../core/types.js';
 import { getEffectiveDbBoundaryOrdinal, hasAnyDbDataRows } from '../core/table-db-engine.js';
 import type { PendingPlotPlan, StoryTableDatabaseState } from '../core/table-db-types.js';
@@ -103,14 +106,22 @@ export function macroContext(s: Story, persona: string, input?: string, turn = s
   };
 }
 
+// The sandbox exposes the current variable map as "variables". Keep its raw-template fallback.
+function renderWithVars(raw: string, context: HostEjsContext) {
+  if (!/\bvars\b/.test(raw)) return renderTemplate!(raw, context);
+  const template = raw.replace(/^(\s*@@preprocessing\s*\r?\n)?/i, '$1<% locals.vars = variables; %>');
+  const result = renderTemplate!(template, context);
+  return result === template ? raw : result;
+}
+
 function openingResult(s: Story, persona: string, books: Lorebook[]) {
   const raw = greeting(s.card, s.greetingIndex);
   let narrative = removeSpans(raw, findMvuBlocks(raw)).replace(/<initvar>[\s\S]*?<\/initvar>/gi, '');
   const ejsEvaluated = s.ejsEnabled && hasEjsTemplate(narrative) && isHostEjsLoaded();
   const statData = ejsEvaluated ? structuredClone(s.initState) : s.initState;
-  const vars = {};
+  const vars = { ...s.chatVariables };
   if (ejsEvaluated) {
-    narrative = renderTemplate!(narrative, { statData, vars, card: s.card, userName: s.player,
+    narrative = renderWithVars(narrative, { statData, vars, card: s.card, userName: s.player,
       lorebooks: selectedBooks(s.card, books, s.embeddedLorebookEnabled) });
     if (Buffer.byteLength(narrative) > VIEW_LIMIT) throw viewError();
   }
@@ -148,7 +159,7 @@ export function composePrompt(s: Story, input: string, library: Library,
   const active = activeBooks(s, books, options);
   const takeover = tableTakesOver(s, options);
   const ejsStatData = structuredClone(options.baseState ?? ctx.statData ?? {});
-  const ejsVars: Record<string, string> = {};
+  const ejsVars = { ...s.chatVariables };
   ctx.vars = ejsVars;
   ctx.statData = ejsStatData;
   const initial = openingResult(s, persona, books);
@@ -158,7 +169,7 @@ export function composePrompt(s: Story, input: string, library: Library,
   const renderEjs = (raw: string) => {
     if (!s.ejsEnabled || !hasEjsTemplate(raw) || !renderTemplate) return raw;
     ejsEvaluated = true;
-    return renderTemplate(raw, { statData: ejsStatData, vars: ejsVars, card, lorebooks: active, userName: player });
+    return renderWithVars(raw, { statData: ejsStatData, vars: ejsVars, card, lorebooks: active, userName: player });
   };
   const expand = (raw: string) => evaluateMacros(renderEjs(raw), ctx);
   const scripts = resolveRegexScripts(globalRegex, preset, card);
@@ -208,7 +219,8 @@ export function composePrompt(s: Story, input: string, library: Library,
       order: entry.order, seq: blocks.length });
   }
   blocks.sort(compareInChatDepthBlocks);
-  const head = ['【人物与世界】' + card.name, settings, opening, '【近期剧情】'].filter(Boolean);
+  const padding = s.promptPaddingConfig.enabled ? buildPromptPaddingBlock(s.promptPaddingConfig).block : '';
+  const head = [padding, '【人物与世界】' + card.name, settings, opening, '【近期剧情】'].filter(Boolean);
   const tail = [
     ...blocks.filter(b => b.depth >= 1).map(b => b.text),
     '【当前状态】', JSON.stringify(ctx.statData),
@@ -226,11 +238,19 @@ export function composePrompt(s: Story, input: string, library: Library,
 
   // Freeze macro/regex output across retries (random macros must only run once).
   for (;;) {
-    const prompt = [...head, ...history, ...tail].join('\n');
+    let prompt = [...head, ...history, ...tail].join('\n');
+    let filteredHitCount = 0;
+    if (s.sensitiveFilterConfig.enabled) {
+      const filtered = filterSensitiveWordsToBopomofo(prompt, s.sensitiveFilterConfig);
+      prompt = filtered.text;
+      filteredHitCount = filtered.hitCount;
+      if (filteredHitCount && s.sensitiveFilterConfig.injectHint)
+        prompt += '\n' + buildBopomofoFilterHint(s.sensitiveFilterConfig);
+    }
     const bytes = Buffer.byteLength(prompt);
     if (bytes <= PROMPT_LIMIT) {
       return { prompt, bytes, truncatedFloors: floors.length - history.length,
-        matchedLore, presetName: preset?.name ?? null, ejsEvaluated };
+        matchedLore, presetName: preset?.name ?? null, ejsEvaluated, filteredHitCount, paddingApplied: !!padding };
     }
     if (!history.length) throw Error('本轮设定和输入超过 256 KiB，请精简。');
     history.shift();

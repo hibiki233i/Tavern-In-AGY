@@ -3,6 +3,7 @@ import { load as parseYaml } from 'js-yaml';
 import { chmodSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { buildHostExtension } from '../scripts/build-host.mjs';
+import { crc32, deflateSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isHostEjsLoaded, renderDisplayText } from '../src/codexhost/composer.js';
@@ -614,10 +615,10 @@ function ordered(text: string, parts: string[]) {
   }
 }
 
-it('exposes the 41 existing and 22 memory and analysis RPCs and initializes private JSON files', async () => {
+it('exposes all 83 Host RPCs and initializes private JSON files', async () => {
   const { dir } = fixture();
   const { names, call } = api(dir);
-  expect(names).toHaveLength(63);
+  expect(names).toHaveLength(83);
   expect(names.sort()).toEqual([
     'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
     'catalog', 'previewDetail', 'story.configure', 'preset.import', 'preset.get', 'preset.togglePrompt',
@@ -631,6 +632,11 @@ it('exposes the 41 existing and 22 memory and analysis RPCs and initializes priv
     'qrf.planStart', 'qrf.clear', 'analyzer.get', 'analyzer.importConfig', 'analyzer.clearConfig',
     'analyzer.toggleEntry', 'analyzer.deleteEntry', 'analyzer.rollback', 'analyzer.runStart',
     'bg.sync', 'bg.stop', 'bg.discard',
+    'filter.preview', 'vars.set', 'vars.delete', 'vars.clear',
+    'lorebook.create', 'lorebook.saveEntry', 'lorebook.deleteEntry', 'card.get', 'card.update',
+    'card.lorebook.get', 'card.lorebook.saveEntry', 'card.lorebook.toggleEntry', 'card.lorebook.deleteEntry',
+    'regex.save', 'preset.savePrompt', 'preset.deletePrompt',
+    'upload.begin', 'upload.chunk', 'upload.commit', 'upload.abort',
   ].sort());
   expect(await call('library')).toMatchObject({
     stories: [{ name: '青禾', count: 0, presetId: null }], setup: SETUP,
@@ -786,10 +792,11 @@ it('keeps raw floors, separates display and prompt rules and persists timing and
   const studio = new Studio(dir, run);
   const ids = studio.library().regexScripts.map(r => r.id);
   expect(new Set(ids).size).toBe(3);
+  const defaults = { minDepth: null, maxDepth: null, substituteRegex: 0, trimStrings: [] };
   const summaries = [
-    { id: ids[0], scriptName: '输入', disabled: false, placement: [1], markdownOnly: false, promptOnly: true },
-    { id: ids[1], scriptName: '正文', disabled: false, placement: [2], markdownOnly: true, promptOnly: false },
-    { id: ids[2], scriptName: '历史', disabled: false, placement: [2], markdownOnly: false, promptOnly: true },
+    { ...defaults, findRegex: '查看', replaceString: '拿起', id: ids[0], scriptName: '输入', disabled: false, placement: [1], markdownOnly: false, promptOnly: true },
+    { ...defaults, findRegex: '原文', replaceString: '展示', id: ids[1], scriptName: '正文', disabled: false, placement: [2], markdownOnly: true, promptOnly: false },
+    { ...defaults, findRegex: '原文', replaceString: '历史', id: ids[2], scriptName: '历史', disabled: false, placement: [2], markdownOnly: false, promptOnly: true },
   ];
   expect(rules).toStrictEqual({ added: 3, regexScripts: summaries });
   await studio.bind(cc);
@@ -949,7 +956,7 @@ it('resolves global, preset and card regex in order and preserves historical mac
   expect(new Studio(dir, run).get(sel).floors.map(f => f.text)).toEqual(['甲', '甲']);
 });
 
-it('returns exact workshop summaries and omits large prompt and lore bodies from get and toggle', async () => {
+it('keeps summaries light and returns complete editable prompt and lore bodies from get and toggle', async () => {
   const { dir } = fixture();
   const { call } = api(dir);
   const content = '正文'.repeat(60000);
@@ -959,7 +966,7 @@ it('returns exact workshop summaries and omits large prompt and lore bodies from
   const preset = { id: imported.preset.id, name: '航线', promptCount: 1, enabledCount: 1 };
   expect(imported).toStrictEqual({ preset, presets: [preset] });
   const prompt = { identifier: 'route', name: '方向', role: 'user', enabled: true, marker: false,
-    injectionPosition: 1, injectionDepth: 2, isSectionHeader: false };
+    injectionPosition: 1, injectionDepth: 2, injectionOrder: 100, content, isSectionHeader: false };
   const detail = { id: preset.id, name: '航线', prompts: [prompt] };
   expect(await call('preset.get', preset)).toStrictEqual(detail);
   expect(await call('preset.togglePrompt', { id: preset.id, identifier: 'route', enabled: false }))
@@ -972,7 +979,8 @@ it('returns exact workshop summaries and omits large prompt and lore bodies from
   const lorebook = { id: loaded.lorebook.id, name: '港口', entryCount: 1 };
   expect(loaded).toStrictEqual({ lorebook, lorebooks: [lorebook] });
   const entry = { uid: '7', comment: '灯塔', keys: ['光'], enabled: true, constant: false,
-    position: 'in_chat', depth: 2, order: 3 };
+    position: 'in_chat', depth: 2, order: 3, content, role: 'system', secondaryKeys: [], selective: false,
+    selectiveLogic: 0, preventRecursion: false, excludeRecursion: false, caseSensitive: false };
   const book = { id: lorebook.id, name: '港口', entries: [entry] };
   expect(await call('lorebook.get', lorebook)).toStrictEqual(book);
   expect(await call('lorebook.toggleEntry', { id: lorebook.id, uid: '7', enabled: false }))
@@ -2560,4 +2568,339 @@ it('filters keyword misses from both due counts and automatic RUBY dispatch', as
     { ...task, keywordScanKeywords: ['望向水面'] }] }) });
   expect(match.view.dueBackground.rubyDueNames).toEqual(['行踪']);
   expect(sent).toHaveLength(0);
+});
+
+it('migrates legacy stories with both preprocessors off and exposes only the corpus directory', async () => {
+  const { dir, cc, studio } = fixture();
+  const { sensitiveFilterConfig, promptPaddingConfig, chatVariables, ...legacy } = studio.get(cc);
+  writeFileSync(join(dir, 'stories-v1.json'), JSON.stringify([legacy]));
+  const { call } = api(dir);
+  expect(await call('get', cc)).toMatchObject({ sensitiveFilterConfig: { enabled: false },
+    promptPaddingConfig: { enabled: false }, chatVariables: {} });
+  const detail = await call('previewDetail', { ...cc, input: '交流' });
+  expect(detail).toMatchObject({ filteredHitCount: 0, paddingApplied: false });
+  expect(detail.prompt).toMatch(/^【人物与世界】/);
+  expect(detail.prompt).toContain('交流');
+  expect(detail.prompt).not.toContain('Bopomofo');
+  const library = await call('library');
+  expect(library.builtinSensitiveWordCount).toBeGreaterThan(0);
+  expect(library.paddingCorpus[0]).toStrictEqual({ id: 'builtin-1', title: expect.any(String) });
+});
+
+it('previews disabled rules and filters final prompt text while protecting tags, updates and scripts', async () => {
+  const { dir, cc } = fixture(), { call } = api(dir);
+  const protectedText = '<update>测试</update><style>测试</style><script>测试</script><b title="测试">';
+  const input = protectedText + '测试</b>船票';
+  const config = { useBuiltInWords: false, customWordsText: '测试\n船票=票', excludeWordsText: '船票' };
+  expect(await call('filter.preview', { id: cc.id, text: input, config })).toStrictEqual({
+    hitCount: 1, activeWordCount: 1, matchedWords: ['测试'], text: protectedText + 'ㄘㄜˋ ㄕˋ</b>船票',
+  });
+  expect((await call('get', cc)).sensitiveFilterConfig.customWordsText).toBe('');
+  const s = await call('story.configure', { ...cc, sensitiveFilterConfig: { ...config, enabled: true } });
+  const detail = await call('previewDetail', { ...s, input });
+  expect(detail.filteredHitCount).toBe(1);
+  expect(detail.prompt).toContain(protectedText + 'ㄘㄜˋ ㄕˋ</b>船票');
+  expect(detail.prompt).toContain('[Bopomofo Reading Note]');
+  expect(await call('preview', { ...s, input: '船票' })).not.toContain('Bopomofo');
+  const off = await call('story.configure', { ...s, sensitiveFilterConfig: { injectHint: false } });
+  const prompt = await api(dir).call('preview', { ...off, input });
+  expect(prompt).toContain('ㄘㄜˋ ㄕˋ');
+  expect(prompt).not.toContain('Bopomofo');
+});
+
+it('pins built-in and custom padding and retries with fewer floors after filter expansion', async () => {
+  const { dir, cc } = fixture(), { call } = api(dir);
+  const { story } = await call('story.importChat', { ...cc, jsonl: JSON.stringify({ mes: '测试'.repeat(20000) }) });
+  let s = await call('story.configure', { id: story.id, revision: story.revision, promptPaddingConfig: { enabled: true } });
+  expect(await call('preview', { ...s, input: '看' })).toMatch(/^<layout_calibration_noise ignore="true">/);
+  s = await call('story.configure', { id: s.id, revision: s.revision, promptPaddingConfig: { mode: 'fixed', fixedEntryId: 'builtin-1' } });
+  const fixed = await call('preview', { ...s, input: '看' });
+  expect(await call('preview', { ...s, input: '看' })).toBe(fixed);
+  s = await call('story.configure', { id: s.id, revision: s.revision, promptPaddingConfig: { useBuiltInPool: false,
+    customIgnoreInstruction: '只校准', customCorpusText: '甲\n---\n乙', fixedEntryId: 'custom-2' },
+    sensitiveFilterConfig: { enabled: true, useBuiltInWords: false, customWordsText: '测试' } });
+  const result = await call('previewDetail', { ...s, input: '测试' });
+  expect(result.prompt).toMatch(/^<layout_calibration_noise ignore="true">\n只校准\n---\n乙\n<\/layout_calibration_noise>\n【人物/);
+  expect(result).toMatchObject({ truncatedFloors: 1, filteredHitCount: 1, paddingApplied: true });
+  expect(result.bytes).toBe(Buffer.byteLength(result.prompt));
+  expect(result.bytes).toBeLessThanOrEqual(256 * 1024);
+  await expect(call('preview', { ...s, input: '测试'.repeat(20000) })).rejects.toThrow(/256 KiB/);
+});
+
+it('checks UTF-8 config limits, preview length and partial config types before saving', async () => {
+  const { dir, cc } = fixture(), { call } = api(dir);
+  for (const patch of [
+    { sensitiveFilterConfig: { enabled: 1 } }, { sensitiveFilterConfig: { customWordsText: '字'.repeat(22000) } },
+    { sensitiveFilterConfig: { excludeWordsText: 'a'.repeat(32769) } }, { promptPaddingConfig: { mode: 'none' } },
+    { promptPaddingConfig: { customCorpusText: 'a'.repeat(131073) } },
+    { promptPaddingConfig: { customIgnoreInstruction: 'a'.repeat(2049) } },
+  ]) await expect(call('story.configure', { ...cc, ...patch })).rejects.toThrow();
+  await expect(call('filter.preview', { ...cc, text: '字'.repeat(22000) })).rejects.toThrow(/64 KiB/);
+  expect((await call('get', cc)).revision).toBe(0);
+});
+
+it('creates and edits external lore entries with full details, validation and deletion', async () => {
+  const { dir, cc } = fixture(), { call } = api(dir);
+  await expect(call('lorebook.create', { name: ' ' })).rejects.toThrow();
+  const { lorebook, lorebooks } = await call('lorebook.create', { name: ' 航线 ' });
+  expect(lorebooks).toStrictEqual([{ id: lorebook.id, name: '航线', entryCount: 0 }]);
+  const entry = { comment: '南岸', keys: ['泊船'], secondaryKeys: ['雾'], selective: true, selectiveLogic: 2,
+    enabled: true, constant: true, content: '南岸有亭', position: 'in_chat', role: 'assistant', order: -10,
+    depth: 2, caseSensitive: true, preventRecursion: true, excludeRecursion: true };
+  const book = await call('lorebook.saveEntry', { ...lorebook, entry });
+  const uid = book.entries[0].uid;
+  expect(uid).toHaveLength(12);
+  expect(book.entries).toStrictEqual([{ uid, ...entry }]);
+  for (const invalid of [{ uid: 'missing' }, { depth: 100 }, { order: -10001 }, { selectiveLogic: 4 },
+    { selective: 'false' }, { role: 'tool' }, { keys: [1] }, { position: 'x' }, { content: 'z'.repeat(131073) }])
+    await expect(call('lorebook.saveEntry', { ...lorebook, entry: invalid })).rejects.toThrow();
+  const changed = await call('lorebook.saveEntry', { ...lorebook, entry: { uid, content: '南岸有灯' } });
+  expect(changed.entries).toStrictEqual([{ ...entry, uid, content: '南岸有灯' }]);
+  expect(await api(dir).call('lorebook.get', lorebook)).toStrictEqual(changed);
+  const s = await call('story.configure', { ...cc, lorebookIds: [lorebook.id] });
+  expect(await call('preview', { ...s, input: '看' })).toContain('南岸有灯');
+  expect((await call('lorebook.deleteEntry', { ...lorebook, uid })).entries).toEqual([]);
+});
+
+it('creates an embedded book and recomputes zero-floor init state without mutating another story', async () => {
+  const { dir, cc } = fixture(), { call } = api(dir);
+  const s = await call('create', { json: JSON.stringify({ name: '澜', first_mes: '夜' }) });
+  expect(await call('card.lorebook.get', s)).toStrictEqual({ id: 'embedded', name: '澜 - 内置世界书', entries: [] });
+  const created = await call('card.lorebook.saveEntry', { ...s, entry: { comment: '[InitVar]', content: '{"灯":1}' } });
+  expect(created.view.state).toEqual({ 灯: 1 });
+  const uid = created.lorebook.entries[0].uid;
+  const changed = await call('card.lorebook.saveEntry', { ...created.view, entry: { uid, content: '{"灯":2}' } });
+  expect(changed.view.state).toEqual({ 灯: 2 });
+  const disabled = await call('card.lorebook.toggleEntry', { ...changed.view, uid, enabled: false });
+  expect(disabled.lorebook.entries[0]).toMatchObject({ enabled: false, content: '{"灯":2}' });
+  expect(await api(dir).call('card.lorebook.get', s)).toStrictEqual(disabled.lorebook);
+  await expect(call('card.lorebook.deleteEntry', { ...s, uid })).rejects.toThrow(/刷新/);
+  const deleted = await call('card.lorebook.deleteEntry', { ...disabled.view, uid });
+  expect(deleted.view.state).toEqual({});
+  expect(deleted.lorebook.entries).toEqual([]);
+  expect((await call('card.lorebook.get', cc)).entries).toHaveLength(1);
+});
+
+it('validates and round-trips global regex editor fields and applies changes immediately', async () => {
+  const { dir, cc } = fixture(), { call } = api(dir);
+  const fields = { scriptName: '换词', findRegex: '/查看/g', replaceString: '取出', placement: [1], disabled: false,
+    minDepth: 0, maxDepth: 2, markdownOnly: false, promptOnly: true, substituteRegex: 1, trimStrings: ['牌'] };
+  const { rule, regexScripts } = await call('regex.save', fields);
+  expect(rule).toStrictEqual({ ...fields, id: expect.any(String) });
+  expect(regexScripts).toStrictEqual([rule]);
+  expect(await call('preview', cc)).toContain('取出船票');
+  const changed = await call('regex.save', { ...rule, findRegex: '查看', replaceString: '收好' });
+  expect(await call('preview', cc)).toContain('收好船票');
+  for (const findRegex of ['[', '/(/g', '/a/gg', '/a/x', ' ', 'a'.repeat(8193)])
+    await expect(call('regex.save', { ...rule, findRegex })).rejects.toThrow(/正则/);
+  expect((await api(dir).call('library')).regexScripts).toStrictEqual([changed.rule]);
+});
+
+it('saves and deletes preset prompts, preserves metadata and protects structural markers', async () => {
+  const { dir } = fixture(), { call } = api(dir);
+  const { preset } = await call('preset.import', { json: JSON.stringify({ prompts: [
+    { identifier: 'chatHistory', marker: true }, { identifier: 'scene', content: '昼', extra: { tag: 'sky' } },
+  ] }) });
+  const fields = { name: '夜色', role: 'user', content: '夜', enabled: true,
+    injectionPosition: 1, injectionDepth: 3, injectionOrder: 400 };
+  const result = await call('preset.savePrompt', { ...preset, ...fields, identifier: 'scene' });
+  expect(result.prompts[1]).toMatchObject(fields);
+  expect(new Studio(dir).getPreset(preset).prompts[1].extra).toEqual({ tag: 'sky' });
+  const created = await call('preset.savePrompt', { ...preset, ...fields });
+  const custom = created.prompts[2];
+  expect(custom).toMatchObject({ ...fields, identifier: expect.stringMatching(/^custom-.{8}$/),
+    marker: false, isSectionHeader: false });
+  expect(await api(dir).call('preset.get', preset)).toStrictEqual(created);
+  await expect(call('preset.deletePrompt', { ...preset, identifier: 'chatHistory' })).rejects.toThrow(/占位/);
+  await expect(call('preset.savePrompt', { ...preset, ...fields, role: 'tool' })).rejects.toThrow();
+  expect(await call('preset.deletePrompt', { ...preset, identifier: custom.identifier })).toStrictEqual(result);
+});
+
+it('patches only editable card fields, clamps greetings and preserves existing floor state', async () => {
+  const { dir, cc } = fixture(), { call } = api(dir);
+  const patch = { name: '岚', description: '守塔人', personality: '静', scenario: '夜', systemPrompt: '叙事',
+    firstMessage: '早<initvar>{"时":1}</initvar>', alternateGreetings: ['午<initvar>{"时":2}</initvar>', '晚'],
+    postHistoryInstructions: '结尾', messageExample: '你好' };
+  const result = await call('card.update', { ...cc, patch });
+  expect(result.card).toStrictEqual(patch);
+  expect(await api(dir).call('card.get', cc)).toStrictEqual(patch);
+  expect(result.view.state).toEqual({ 时: 1 });
+  const s = await call('story.configure', { ...result.view, greetingIndex: 2 });
+  const { view } = await call('card.update', { ...s, patch: { alternateGreetings: patch.alternateGreetings.slice(0, 1) } });
+  expect(view).toMatchObject({ greetingIndex: 1, opening: '午', state: { 时: 2 } });
+  for (const bad of [{ name: '' }, { alternateGreetings: Array(33).fill('字') }, { alternateGreetings: [4] },
+    { embeddedLorebook: {} }, { description: 'a'.repeat(524288) }])
+    await expect(call('card.update', { ...view, patch: bad })).rejects.toThrow();
+  const { story } = await call('story.importChat', { ...view, jsonl: '{"mes":"船靠岸"}' });
+  const edited = await call('card.update', { ...story, patch: { firstMessage: '<initvar>{"时":8}</initvar>新' } });
+  expect(edited.view.state).toStrictEqual(story.state);
+});
+
+it('shares cloned story variables with opening, card, lore, preset and note EJS and macros', async () => {
+  const { dir, cc } = fixture(), { call } = api(dir);
+  const read = '{{getvar::port}}/<%= vars.port %>';
+  const { view } = await call('card.update', { ...cc, patch: {
+    firstMessage: '开场' + read + '{{setvar::port::临时}}', description: '角色' + read,
+  } });
+  const { preset } = await call('preset.import', { json: JSON.stringify({ prompts: [
+    { identifier: 'charDescription', marker: true }, { identifier: 'text', content: '预设' + read },
+  ] }) });
+  const world = await call('card.lorebook.saveEntry', { ...view, entry: {
+    constant: true, position: 'in_chat', content: '世界' + read,
+  } });
+  const s = await call('story.configure', { ...world.view, presetId: preset.id, authorsNoteEnabled: true,
+    authorsNote: '注释' + read + '{{setvar::port::改写}}' });
+  for (const key of ['__proto__', 'prototype', ' constructor ', ' ', 'a'.repeat(129)])
+    await expect(call('vars.set', { ...s, key, value: 'x' })).rejects.toThrow(/变量/);
+  for (const value of [42, '字'.repeat(5500)])
+    await expect(call('vars.set', { ...s, key: 'port', value })).rejects.toThrow(/变量/);
+  const next = await call('vars.set', { ...s, key: ' port ', value: '东岸' });
+  expect(next.opening).toBe('开场东岸/东岸');
+  const prompt = await call('preview', { ...next, input: '去' });
+  for (const label of ['开场', '角色', '预设', '世界', '注释']) expect(prompt).toContain(label + '东岸/东岸');
+  expect((await call('get', cc)).chatVariables).toStrictEqual({ port: '东岸' });
+  const { story } = await call('story.branch', next);
+  const deleted = await call('vars.delete', { ...story, key: 'port' });
+  expect(deleted.chatVariables).toStrictEqual({});
+  expect((await api(dir).call('get', cc)).chatVariables).toStrictEqual({ port: '东岸' });
+  expect((await call('vars.clear', next)).chatVariables).toStrictEqual({});
+});
+
+it('rejects count, aggregate size and expanded opening overflow without committing variables', async () => {
+  const { dir, cc, studio } = fixture();
+  const chatVariables = Object.fromEntries(Array.from({ length: 200 }, (_, i) => ['k' + i, '']));
+  writeFileSync(join(dir, 'stories-v1.json'), JSON.stringify([{ ...studio.get(cc), chatVariables }]));
+  const { call } = api(dir);
+  await expect(call('vars.set', { ...cc, key: 'more', value: '' })).rejects.toThrow(/200/);
+  let s = await call('vars.clear', cc);
+  for (const key of ['a', 'b', 'c']) s = await call('vars.set', { ...s, key, value: 'a'.repeat(16384) });
+  await expect(call('vars.set', { ...s, key: 'd', value: 'a'.repeat(16384) })).rejects.toThrow(/64 KiB/);
+  const { view } = await call('card.update', { ...s, patch: { firstMessage: '{{getvar::x}}'.repeat(100) } });
+  await expect(call('vars.set', { ...view, key: 'x', value: 'a'.repeat(10000) })).rejects.toThrow(/1 MiB/);
+  expect((await call('get', cc)).revision).toBe(view.revision);
+});
+
+function largeCardPng() {
+  function chunk(type: string, data: Buffer) {
+    const out = Buffer.alloc(data.length + 12);
+    out.writeUInt32BE(data.length, 0);
+    out.write(type, 4);
+    data.copy(out, 8);
+    out.writeUInt32BE(crc32(out.subarray(4, -4)), out.length - 4);
+    return out;
+  }
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(1024, 0);
+  header.writeUInt32BE(768, 4);
+  header[8] = 8;
+  header[9] = 2;
+  const data = Buffer.alloc((3 * 1024 + 1) * 768);
+  return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header),
+    chunk('tEXt', Buffer.from('chara\0' + Buffer.from(JSON.stringify(card)).toString('base64'))),
+    chunk('IDAT', deflateSync(data, { level: 0 })), chunk('IEND', Buffer.alloc(0))]);
+}
+
+it('imports a valid >2 MiB PNG in individually encoded chunks and stores only card text', async () => {
+  const { dir } = fixture(), { call } = api(dir);
+  const png = largeCardPng();
+  expect(png.length).toBeGreaterThan(2 * 1024 * 1024);
+  await expect(call('create', { png: png.toString('base64') })).rejects.toThrow(/分片/);
+  const { uploadId, chunkBytes } = await call('upload.begin', { kind: 'card_png', totalBytes: png.length });
+  expect(chunkBytes).toBe(512 * 1024);
+  await expect(call('upload.chunk', { uploadId, index: 0, data: '!!!' })).rejects.toThrow(/Base64/);
+  for (let start = 0, index = 0; start < png.length; start += chunkBytes, index++) {
+    const data = png.subarray(start, start + chunkBytes).toString('base64');
+    expect(await call('upload.chunk', { uploadId, index, data })).toStrictEqual({
+      uploadId, index, receivedBytes: Math.min(png.length, start + chunkBytes),
+    });
+  }
+  const result = await call('upload.commit', { uploadId, params: { player: '舟' } });
+  expect(result.view).toMatchObject({ name: '青禾', player: '舟', opening: '青禾望向水面。' });
+  expect(result.stories).toHaveLength(2);
+  expect(statSync(join(dir, 'stories-v1.json')).size).toBeLessThan(512 * 1024);
+  await expect(call('upload.commit', { uploadId })).rejects.toThrow(/会话/);
+});
+
+it('enforces upload limits, order, byte accounting, expiry and cleanup on abort or failed commit', async () => {
+  vi.useFakeTimers();
+  const { dir } = fixture(), { call } = api(dir);
+  const MiB = 1024 * 1024;
+  for (const [kind, totalBytes] of [['bad', 1], ['card_png', 12 * MiB + 1], ['chat_jsonl', 6 * MiB + 1],
+    ['lorebook', 2 * MiB + 1], ['preset', 0], ['regex', 1.5]])
+    await expect(call('upload.begin', { kind, totalBytes })).rejects.toThrow();
+  const begin = () => call('upload.begin', { kind: 'card_json', totalBytes: 3 });
+  const [a, b, c, d] = await Promise.all([begin(), begin(), begin(), begin()]);
+  await expect(begin()).rejects.toThrow(/4/);
+  await expect(call('upload.chunk', { ...a, index: 1, data: '字' })).rejects.toThrow(/顺序/);
+  await expect(call('upload.chunk', { ...a, index: 0, data: 'a'.repeat(MiB + 1) })).rejects.toThrow(/1 MiB/);
+  await expect(call('upload.chunk', { ...a, index: 0, data: '字a' })).rejects.toThrow(/累计/);
+  expect((await call('upload.chunk', { ...a, index: 0, data: '字' })).receivedBytes).toBe(3);
+  await expect(call('upload.commit', a)).rejects.toThrow();
+  await expect(call('upload.commit', a)).rejects.toThrow(/会话/);
+  await expect(call('upload.commit', b)).rejects.toThrow(/完整/);
+  await expect(call('upload.commit', b)).rejects.toThrow(/会话/);
+  expect(await call('upload.abort', c)).toStrictEqual({ aborted: true });
+  await expect(call('upload.chunk', { ...c, index: 0, data: 'a' })).rejects.toThrow(/会话/);
+  await vi.advanceTimersByTimeAsync(300001);
+  await expect(call('upload.commit', d)).rejects.toThrow(/过期/);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('routes each text upload through its existing importer including a multi-MiB chat with a bounded view', async () => {
+  const { dir, cc } = fixture(), { call } = api(dir);
+  async function upload(kind: string, parts: string[], params = {}) {
+    const { uploadId } = await call('upload.begin', { kind, totalBytes: Buffer.byteLength(parts.join('')), name: '航线' });
+    for (const [index, data] of parts.entries()) await call('upload.chunk', { uploadId, index, data });
+    const result = await call('upload.commit', { uploadId, params });
+    expect(result).toStrictEqual(JSON.parse(JSON.stringify(result)));
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThan(2 * 1024 * 1024);
+    return result;
+  }
+  expect((await upload('card_json', [JSON.stringify(card)], { personaId: 'default' })).view.personaId).toBe('default');
+  expect((await upload('lorebook', ['{"entries":[]}'])).lorebook.name).toBe('航线');
+  expect((await upload('preset', ['{"main_prompt":"启程"}'])).preset.name).toBe('航线');
+  expect((await upload('regex', ['{"scriptName":"换","findRegex":"a","replaceString":"b"}'])).added).toBe(1);
+  const table = await upload('tabledb_template', ['{"sheet_trip":{"name":"港","content":[["row_id","地点"]]}}'], cc);
+  expect(table).toMatchObject({ needsConfirm: false, templateName: '航线', sheetCount: 1 });
+  const ruby = await upload('ruby_config', [JSON.stringify({ tasks: [rubyTask] })], table.view);
+  expect(ruby.view.analyzerSummary.source).toBe('imported');
+  const parts = Array.from({ length: 22 }, (_, i) => JSON.stringify({ mes: i + '海'.repeat(35000) }) + '\n');
+  const imported = await upload('chat_jsonl', parts, { ...ruby.view, playthroughName: '泊岸' });
+  expect(imported).toMatchObject({ importedFloors: 22, story: { playthroughName: '泊岸', totalFloors: 22 } });
+  expect(imported.story.floors.length).toBeLessThan(22);
+  expect(new Studio(dir).get(imported.story).floors).toHaveLength(22);
+});
+
+it('counts the reading hint itself when a filtered prompt is exactly at the byte limit', async () => {
+  const { dir, cc } = fixture(), { call } = api(dir);
+  const { story } = await call('story.importChat', { ...cc, jsonl: JSON.stringify({ mes: '旧'.repeat(500) }) });
+  const { id, revision } = story;
+  const s = await call('story.configure', { id, revision, sensitiveFilterConfig: {
+    enabled: true, injectHint: false, useBuiltInWords: false, customWordsText: '码头=港',
+  } });
+  const base = await call('previewDetail', { ...s, input: '码头' });
+  const input = '码头' + 'a'.repeat(256 * 1024 - base.bytes);
+  expect(await call('previewDetail', { ...s, input })).toMatchObject({ bytes: 256 * 1024, truncatedFloors: 0 });
+  const on = await call('story.configure', { id, revision: s.revision, sensitiveFilterConfig: { injectHint: true } });
+  const withHint = await call('previewDetail', { ...on, input });
+  expect(withHint.truncatedFloors).toBe(1);
+  expect(withHint.prompt).toContain('[Bopomofo Reading Note]');
+  expect(withHint.bytes).toBeLessThanOrEqual(256 * 1024);
+});
+
+it('returns a compact view when full editable card and floor window would exceed the IPC limit', async () => {
+  const { dir, cc, studio } = fixture();
+  const floors = [{ harness: cc.harness, input: '继续', text: 'b'.repeat(318 * 1024), state: {} }];
+  writeFileSync(join(dir, 'stories-v1.json'), JSON.stringify([{ ...studio.get(cc), floors }]));
+  const { call } = api(dir);
+  const patch = { firstMessage: '{{char}}'.repeat(8200), name: 'x'.repeat(120), description: 'd'.repeat(440 * 1024) };
+  const result = await call('card.update', { ...cc, patch });
+  const full = await call('card.get', cc);
+  expect(full).toMatchObject(patch);
+  const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+  expect(bytes(result)).toBeLessThan(2 * 1024 * 1024);
+  expect(result).toStrictEqual(JSON.parse(JSON.stringify(result)));
+  expect(result.view.revision).toBe(1);
+  expect(bytes({ ...result, card: full })).toBeGreaterThanOrEqual(2 * 1024 * 1024);
+  expect(result).not.toHaveProperty('card');
 });

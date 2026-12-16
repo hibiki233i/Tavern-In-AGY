@@ -20,22 +20,34 @@ const TABS = [
   { id: 'regex', name: '正则' },
 ];
 const KINDS = {
-  preset: { name: '预设', get: 'preset.get', remove: 'preset.delete', import: 'preset.import' },
-  lorebook: { name: '世界书', get: 'lorebook.get', remove: 'lorebook.delete', import: 'lorebook.import' },
+  preset: { name: '预设', get: 'preset.get', remove: 'preset.delete', import: 'preset.import', upload: 'preset' },
+  lorebook: { name: '世界书', get: 'lorebook.get', remove: 'lorebook.delete', import: 'lorebook.import', upload: 'lorebook' },
   persona: { name: '人设', remove: 'persona.delete' },
-  regex: { name: '正则', remove: 'regex.delete', import: 'regex.import' },
+  regex: { name: '正则', remove: 'regex.delete', import: 'regex.import', upload: 'regex' },
 };
 const LAST_STORY_KEY = 'tavern-studio:last-story';
-const MAX_CARD_BYTES = 1.4 * 1024 * 1024; // base64 must stay under the 2 MiB Host IPC limit
+const MIB = 1024 * 1024;
 const MAX_JSON_BYTES = 512 * 1024;
-const MAX_TEMPLATE_BYTES = 768 * 1024; // a TableDB template; the backend takes up to 768 KiB
+// Stage eight: an import too large for one 2 MiB Host message goes up in chunks.
+// legacy: the single-shot ceiling an older backend accepts; direct: the largest file still sent
+// whole; max: the ceiling of a chunked upload. A PNG travels as base64, a third larger than the file.
+const UPLOAD_CHUNK = 512 * 1024;
+const UPLOADS = {
+  card_png: { legacy: 1.4 * MIB, direct: 1.2 * MIB, max: 12 * MIB },
+  card_json: { legacy: 1.4 * MIB, direct: 900 * 1024, max: 2 * MIB },
+  chat_jsonl: { legacy: 1.4 * MIB, direct: 900 * 1024, max: 6 * MIB },
+  lorebook: { legacy: MAX_JSON_BYTES, direct: MAX_JSON_BYTES, max: 2 * MIB },
+  preset: { legacy: MAX_JSON_BYTES, direct: MAX_JSON_BYTES, max: 2 * MIB },
+  regex: { legacy: MAX_JSON_BYTES, direct: MAX_JSON_BYTES, max: 2 * MIB },
+  tabledb_template: { legacy: 768 * 1024, direct: 768 * 1024, max: 2 * MIB },
+  ruby_config: { legacy: MAX_JSON_BYTES, direct: MAX_JSON_BYTES, max: 2 * MIB },
+};
 const MAX_NAME_CHARS = 64;
 const MAX_PERSONA_BYTES = 8 * 1024;
 const PROMPT_BUDGET = 256 * 1024; // the context size the preview gauge measures against
 const POLL_MS = 2500;
 const ASK_POLL_MS = 6000; // a turn held for approval is re-read gently; returning to the page reads it at once
 const CUSTOM = '__custom__';
-const MAX_CHAT_BYTES = 1.4 * 1024 * 1024; // a SillyTavern .jsonl crosses the same 2 MiB Host IPC limit as a card
 const MAX_STATE_BYTES = 128 * 1024;
 const FULL_FLOORS_MIN = 1;
 const FULL_FLOORS_MAX = 50;
@@ -108,9 +120,32 @@ const LORE_POSITIONS = new Map([
   [5, '示例前'], [6, '示例后'], [7, '指定出口'],
   ['before', '角色定义前'], ['after', '角色定义后'], ['ANTop', '作者注释前'], ['ANBottom', '作者注释后'],
   ['EMTop', '示例前'], ['EMBottom', '示例后'], ['outlet', '指定出口'],
+  ['before_char', '角色定义前'], ['after_char', '角色定义后'],
 ]);
 const REGEX_PLACES = new Map([[1, '玩家输入'], [2, 'AI 输出'], [3, '快捷命令'], [5, '世界书'], [6, '思考过程']]);
 const PROMPT_ROLES = new Map([['user', '用户'], ['assistant', '助手']]);
+
+// Stage eight: the asset editors. Every write goes through its own RPC; a field the backend
+// did not send is never guessed, so an entry without its text cannot be opened for editing.
+const ROLES = [['system', '系统'], ['user', '用户'], ['assistant', '助手']];
+const ROLE_IDS = new Set(ROLES.map(([id]) => id));
+const LORE_PLACES = [['before_char', '角色定义前'], ['after_char', '角色定义后'], ['in_chat', '对话中']];
+const REGEX_SCOPES = [['both', '双向（显示与提示词）'], ['display', '仅显示'], ['prompt', '仅提示词']];
+const CARD_TEXT_KEYS = ['name', 'description', 'personality', 'scenario', 'firstMessage', 'systemPrompt', 'postHistoryInstructions', 'messageExample'];
+const CARD_GROUPS = [
+  { title: '人物', fields: [
+    { key: 'description', label: '外貌与设定', rows: 6, hint: '角色的外貌、来历与世界观，写手每一轮都会读到。' },
+    { key: 'personality', label: '性格', rows: 3 },
+    { key: 'scenario', label: '情景', rows: 3 },
+  ] },
+  { title: '指令', fields: [
+    { key: 'systemPrompt', label: '系统提示词', rows: 4, hint: '留空时使用预设里的主提示词。' },
+    { key: 'postHistoryInstructions', label: '历史后指令', rows: 3, hint: '放在对话记录之后、写手下笔之前的叮嘱。' },
+    { key: 'messageExample', label: '对话示例', rows: 5, hint: '每段以 <START> 开头，示范角色说话的口吻。' },
+  ] },
+];
+const FILTER_TRIAL_CHARS = 2000; // the 注音 trial box; a quick check, not a whole chapter
+const MAX_VAR_KEY_CHARS = 128;
 
 const handName = (id) => HANDS.find((x) => x.id === id)?.name ?? id ?? '未知后端';
 const lastIndex = (story) => story?.floors?.at(-1)?.index ?? 0;
@@ -225,8 +260,31 @@ function formatDuration(ms) {
 }
 
 function lorePosition(position, depth) {
-  if (position === 4 || position === 'atDepth') return Number.isFinite(depth) ? `深度 ${depth}` : '按深度插入';
+  if (position === 4 || position === 'atDepth' || position === 'in_chat') return Number.isFinite(depth) ? `深度 ${depth}` : '按深度插入';
   return LORE_POSITIONS.get(position) ?? '';
+}
+
+// 12 MiB, 900 KiB: the limits the reader states, rounded the way a person would say them.
+function sizeText(bytes) {
+  if (bytes >= MIB) return `${Number((bytes / MIB).toFixed(1))} MiB`;
+  return `${Math.round(bytes / 1024)} KiB`;
+}
+
+// The chunks of one upload, made one at a time as they are sent. A PNG is cut on multiples of
+// three bytes, so every chunk's base64 ends without padding and the joined chunks equal the
+// whole file's base64. Text is cut on UTF-8 character boundaries, so the joined chunks are the text.
+function uploadPieces(bytes, size, binary) {
+  const step = binary ? Math.max(3, size - (size % 3)) : Math.max(4, size);
+  const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+  const pieces = [];
+  for (let at = 0; at < bytes.length;) {
+    let end = Math.min(bytes.length, at + step);
+    if (!binary) while (end < bytes.length && end > at + 1 && (bytes[end] & 0xc0) === 0x80) end -= 1;
+    const slice = bytes.subarray(at, end);
+    pieces.push(() => (binary ? toBase64(slice) : decoder.decode(slice)));
+    at = end;
+  }
+  return pieces;
 }
 
 // Preset section headers often carry their own rules ("━━ 世界观 ━━"); the divider draws its own.
@@ -245,7 +303,7 @@ function regexScope(script) {
 async function readJsonFile(file, label, limit = MAX_JSON_BYTES) {
   const isJson = file.type === 'application/json' || /\.json$/i.test(file.name);
   if (!isJson) throw new Error(`只支持 JSON 格式的${label}文件。`);
-  if (file.size > limit) throw new Error(`文件超过 ${Math.round(limit / 1024)} KiB，请确认选的是${label}导出文件。`);
+  if (file.size > limit) throw new Error(`文件超过 ${sizeText(limit)}，请确认选的是${label}导出文件。`);
   const text = await file.text();
   let data;
   try {
@@ -257,10 +315,10 @@ async function readJsonFile(file, label, limit = MAX_JSON_BYTES) {
 }
 
 // A SillyTavern chat export: one JSON object per line, the first being chat metadata.
-async function readChatFile(file) {
+async function readChatFile(file, limit) {
   const isJsonl = /\.jsonl$/i.test(file.name) || /jsonl|ndjson/i.test(file.type);
   if (!isJsonl) throw new Error('只支持 SillyTavern 导出的 .jsonl 聊天记录。');
-  if (file.size > MAX_CHAT_BYTES) throw new Error('聊天记录超过 1.4 MiB，无法一次导入。');
+  if (file.size > limit) throw new Error(`聊天记录超过 ${sizeText(limit)}，无法导入。`);
   const text = await file.text();
   const lines = text.split(/\r?\n/).filter((line) => line.trim());
   if (!lines.length) throw new Error('这个聊天记录是空的。');
@@ -537,6 +595,134 @@ function rubyCycle(preset) {
   return max;
 }
 
+// ---------- stage eight: defensive readers for context preprocessing, chat variables and the editors
+
+const isStage8 = (story) => isPlainObject(story?.chatVariables)
+  || isPlainObject(story?.sensitiveFilterConfig) || isPlainObject(story?.promptPaddingConfig);
+const textOf = (value) => (typeof value === 'string' ? value : '');
+
+function filterConfigOf(story) {
+  const raw = objOf(story?.sensitiveFilterConfig);
+  return {
+    enabled: raw.enabled === true,
+    useBuiltInWords: raw.useBuiltInWords !== false,
+    customWordsText: textOf(raw.customWordsText),
+    excludeWordsText: textOf(raw.excludeWordsText),
+    injectHint: raw.injectHint !== false,
+  };
+}
+
+function paddingConfigOf(story) {
+  const raw = objOf(story?.promptPaddingConfig);
+  return {
+    enabled: raw.enabled === true,
+    mode: raw.mode === 'fixed' ? 'fixed' : 'random',
+    fixedEntryId: str(raw.fixedEntryId),
+    useBuiltInPool: raw.useBuiltInPool !== false,
+    customCorpusText: textOf(raw.customCorpusText),
+    customIgnoreInstruction: textOf(raw.customIgnoreInstruction),
+  };
+}
+
+// The backend numbers custom corpus entries custom-1, custom-2… in the order they are written,
+// split on a line holding only ---; the fixed-entry list follows the same rule.
+function customCorpus(text) {
+  if (!text.trim()) return [];
+  return text.replace(/\r\n/g, '\n').split(/\n[ \t]*---[ \t]*\n/).map((part) => part.trim()).filter(Boolean)
+    .map((part, i) => {
+      const first = [...part.split('\n')[0].trim()];
+      return { id: `custom-${i + 1}`, title: `自定义语料 #${i + 1}：${first.slice(0, 18).join('')}${first.length > 18 ? '…' : ''}` };
+    });
+}
+
+// card.get: every text field as a string, the alternate greetings as a list.
+function cardData(raw) {
+  if (!isPlainObject(raw)) return null;
+  const card = {};
+  for (const key of CARD_TEXT_KEYS) card[key] = textOf(raw[key]);
+  card.alternateGreetings = list(raw.alternateGreetings).map((g) => (typeof g === 'string' ? g : String(g ?? '')));
+  return card;
+}
+
+const sameList = (a, b) => a.length === b.length && a.every((item, i) => item === b[i]);
+const splitKeys = (text) => [...new Set(String(text).split(/[,，\n]/).map((k) => k.trim()).filter(Boolean))];
+const isInt = (text) => /^-?\d+$/.test(String(text).trim());
+
+// A lorebook entry as the form edits it: every field a string or a boolean.
+function loreDraft(entry) {
+  const e = objOf(entry);
+  const position = LORE_PLACES.some(([id]) => id === e.position) ? e.position
+    : e.position === 4 || e.position === 'atDepth' ? 'in_chat'
+      : e.position === 1 || e.position === 'after' ? 'after_char' : entry ? 'before_char' : 'after_char';
+  return {
+    comment: textOf(e.comment),
+    constant: e.constant === true,
+    keysText: list(e.keys).map(String).filter(Boolean).join(', '),
+    content: textOf(e.content),
+    position,
+    depth: String(Math.min(99, Math.max(0, intOf(e.depth, 4)))),
+    order: String(intOf(e.order, 100)),
+    role: ROLE_IDS.has(e.role) ? e.role : 'system',
+    preventRecursion: e.preventRecursion === true,
+    excludeRecursion: e.excludeRecursion === true,
+  };
+}
+
+// What the form does not show but an existing entry carries; it is sent back unchanged.
+function loreKeep(entry) {
+  const e = objOf(entry);
+  const keep = {};
+  if (Array.isArray(e.secondaryKeys)) keep.secondaryKeys = e.secondaryKeys.map(String);
+  if (typeof e.selective === 'boolean') keep.selective = e.selective;
+  if ([0, 1, 2, 3].includes(e.selectiveLogic)) keep.selectiveLogic = e.selectiveLogic;
+  if (typeof e.caseSensitive === 'boolean') keep.caseSensitive = e.caseSensitive;
+  keep.enabled = entry ? e.enabled !== false : true;
+  return keep;
+}
+
+function regexDraft(script) {
+  const s = objOf(script);
+  const places = list(s.placement).map(Number);
+  return {
+    scriptName: textOf(s.scriptName),
+    findRegex: textOf(s.findRegex),
+    replaceString: textOf(s.replaceString),
+    user: script ? places.includes(1) : false,
+    ai: script ? places.includes(2) : true,
+    scope: s.markdownOnly && !s.promptOnly ? 'display' : s.promptOnly && !s.markdownOnly ? 'prompt' : 'both',
+    minDepth: Number.isInteger(s.minDepth) ? String(s.minDepth) : '',
+    maxDepth: Number.isInteger(s.maxDepth) ? String(s.maxDepth) : '',
+  };
+}
+
+// The backend reads /pattern/flags or a bare pattern, and accepts the flags g i m s u y d.
+function regexProblem(raw) {
+  if (!raw.trim()) return '查找正则不能为空。';
+  if (byteLength(raw) > 8 * 1024) return '查找正则超过 8 KiB。';
+  const literal = /^\/([\s\S]*)\/([a-z]*)$/i.exec(raw.trim());
+  if (literal && !literal[1]) return '斜杠之间还没有写正则。';
+  if (literal && /[^gimsuyd]/.test(literal[2])) return `不支持的标志「${literal[2].replace(/[gimsuyd]/g, '')}」，可用 g i m s u y d。`;
+  try {
+    if (literal) new RegExp(literal[1], literal[2]);
+    else new RegExp(raw.trim());
+  } catch (error) {
+    return `查找正则无法解析：${errorText(error)}`;
+  }
+  return '';
+}
+
+function promptDraft(prompt) {
+  const p = objOf(prompt);
+  return {
+    name: textOf(p.name),
+    role: ROLE_IDS.has(p.role) ? p.role : 'system',
+    content: textOf(p.content),
+    position: Number(p.injectionPosition) === 1 ? '1' : '0',
+    depth: String(intOf(p.injectionDepth, 4)),
+    order: String(intOf(p.injectionOrder, 100)),
+  };
+}
+
 function builder(doc) {
   return function h(tag, attrs, ...kids) {
     const el = doc.createElement(tag);
@@ -717,7 +903,12 @@ export function mount(container, api, context) {
     directorBusy: false, // 'create' | 'bind' | 'clear' | 'installRoles' while director.setup runs
     writerPicks: new Map(), // story id -> { hands: { [harness]: { model, thinking } }, role } chosen in the dock
     writerSaving: false, // a writer choice is being saved, not a turn being sent
-    lib: { presets: [], lorebooks: [], personas: [], activePersonaId: '', regexScripts: [] },
+    // stage8: the backend reported a stage-eight field (editors, chunked uploads, preprocessing).
+    lib: {
+      presets: [], lorebooks: [], personas: [], activePersonaId: '', regexScripts: [],
+      paddingCorpus: [], builtinWords: null, stage8: false,
+    },
+    upload: null, // { scope, sent, total, committing } while a chunked upload is on its way
     libRev: 0,
     story: null,
     view: 'reader', // 'reader' | 'import'
@@ -772,6 +963,17 @@ export function mount(container, api, context) {
       intel: null, // { id, data, loading, error, open: Set, snapshot, logOpen } 规划与分析 archive
       tdbCfg: null, // { id, base, values } TableDB knobs being edited
       qrfCfg: null, // { id, base, values } plot planner settings being edited
+      // Stage eight. One editor form of each kind at a time; each keeps its draft until saved or cancelled.
+      filterCfg: null, // { id, base, values } 注音过滤 settings being edited
+      padCfg: null, // { id, base, values } 前置校准语料 settings being edited
+      trial: null, // { id, text, result } the 注音 trial box
+      vars: null, // { id, edit: { key, text, base }, add: { key, value }, filter } chat variables
+      card: null, // { id, open, loading, error, base, values } the card and its greetings
+      cardBook: null, // { id, open, loading, error, data } the card's own lorebook
+      loreForm: null, // { scope: 'book' | 'card', bookId, uid, base, values, keep } an entry being written
+      bookNew: null, // { name } a lorebook being created
+      regexForm: null, // { id, base, values, keep } a global regex being written
+      promptForm: null, // { presetId, identifier, marker, base, values, keep } a preset prompt being written
     },
   };
 
@@ -799,6 +1001,8 @@ export function mount(container, api, context) {
   let endingJob = null; // key of a job the reader is stopping or discarding; they report it themselves
   let tdbSeq = 0;
   let intelSeq = 0;
+  let cardSeq = 0;
+  let cardBookSeq = 0;
   const sandboxFrames = new Map(); // token -> iframe in the current manuscript
   const sandboxHeights = new Map(); // plate key -> last reported height, so rebuilds keep their layout
 
@@ -1054,6 +1258,8 @@ export function mount(container, api, context) {
       if (state.autoSend?.storyId !== view.id) state.autoSend = null;
       if (state.qrfAsk?.storyId !== view.id) state.qrfAsk = null;
       state.desk.ask = null;
+      // An entry of the previous card's own lorebook is not this story's to save.
+      if (state.desk.loreForm?.scope === 'card') state.desk.loreForm = null;
       win.clearTimeout(upkeepTimer);
       win.clearTimeout(followTimer);
       upkeepTimer = 0;
@@ -1113,6 +1319,16 @@ export function mount(container, api, context) {
     if (Array.isArray(result.personas)) lib.personas = result.personas;
     if (typeof result.activePersonaId === 'string') lib.activePersonaId = result.activePersonaId;
     if (Array.isArray(result.regexScripts)) lib.regexScripts = result.regexScripts;
+    // Stage eight: only library() carries these; a workshop response leaves them alone.
+    if (Array.isArray(result.paddingCorpus)) {
+      lib.paddingCorpus = result.paddingCorpus.filter(isPlainObject)
+        .map((c) => ({ id: str(c.id), title: str(c.title) || str(c.id) })).filter((c) => c.id);
+      lib.stage8 = true;
+    }
+    if (Number.isFinite(result.builtinSensitiveWordCount)) {
+      lib.builtinWords = Math.max(0, Math.floor(result.builtinSensitiveWordCount));
+      lib.stage8 = true;
+    }
     // Older backends send no warnings; workshop responses leave the last library() reading alone.
     if (Array.isArray(result.warnings)) {
       state.warnings = result.warnings.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim());
@@ -1584,20 +1800,98 @@ export function mount(container, api, context) {
     });
   }
 
+  // ---------- uploads: whole when a file fits one Host message, in chunks when it does not
+
+  // A stage-eight backend takes chunked uploads; an older one keeps its single-shot ceilings.
+  const stage8Ready = () => state.lib.stage8 || isStage8(state.story);
+  const uploadMax = (kind) => (stage8Ready() ? UPLOADS[kind].max : UPLOADS[kind].legacy);
+  const uploadNote = (kind) => (stage8Ready()
+    ? `最大 ${sizeText(UPLOADS[kind].max)}，较大的文件会自动分片上传`
+    : `${sizeText(UPLOADS[kind].legacy)} 以内`);
+  const willChunk = (kind, bytes) => stage8Ready() && bytes > UPLOADS[kind].direct;
+
+  // upload.begin → upload.chunk… → upload.commit; commit answers like the import RPC itself.
+  // Any failure after begin asks the backend to drop the half-received file.
+  async function chunkedUpload(kind, source, params, onProgress) {
+    const binary = kind === 'card_png';
+    const bytes = binary ? source.bytes : utf8.encode(source.text);
+    let begun;
+    try {
+      // The backend falls back to this name for a lorebook or template, so only the name the
+      // single-shot import would have sent goes with it, never the raw file name.
+      begun = await invoke('upload.begin', { kind, totalBytes: bytes.length, ...(str(params.name) ? { name: str(params.name) } : {}) });
+    } catch (error) {
+      if (!state.lib.stage8) {
+        throw new Error(`这个文件有 ${sizeText(bytes.length)}，超过单次导入的 ${sizeText(UPLOADS[kind].legacy)}；当前后端还不支持分片上传。`);
+      }
+      throw error;
+    }
+    const uploadId = str(begun?.uploadId);
+    if (!uploadId) throw new Error('没有收到上传编号，请重试。');
+    const asked = Math.floor(Number(begun.chunkBytes));
+    const size = asked >= 16 * 1024 && asked <= UPLOAD_CHUNK ? asked : UPLOAD_CHUNK;
+    try {
+      const pieces = uploadPieces(bytes, size, binary);
+      for (let index = 0; index < pieces.length; index += 1) {
+        if (disposed) throw new Error('页面已关闭，上传已取消。');
+        onProgress({ sent: index, total: pieces.length, committing: false });
+        await invoke('upload.chunk', { uploadId, index, data: pieces[index]() });
+      }
+      onProgress({ sent: pieces.length, total: pieces.length, committing: true });
+      return await invoke('upload.commit', { uploadId, ...(Object.keys(params).length ? { params } : {}) });
+    } catch (error) {
+      invoke('upload.abort', { uploadId }).catch(() => { /* the backend lets it expire */ });
+      throw error;
+    }
+  }
+
+  // One import. Answers like call(): { view, seq }, where view is the import RPC's own result.
+  async function sendUpload(kind, source, { method, field, params = {}, scope = 'desk' }) {
+    let seq = ++reqSeq;
+    const binary = kind === 'card_png';
+    const size = binary ? source.bytes.length : byteLength(source.text);
+    if (size > uploadMax(kind)) throw new Error(`这个文件有 ${sizeText(size)}，超过 ${sizeText(uploadMax(kind))} 的上限。`);
+    if (!willChunk(kind, size)) {
+      return { view: await invoke(method, { ...params, [field]: binary ? toBase64(source.bytes) : source.text }), seq };
+    }
+    try {
+      const view = await chunkedUpload(kind, source, params, (progress) => {
+        // The answer reflects the story as of the commit, not as of the first chunk: a read
+        // answered while the chunks were on their way must not outrank it.
+        if (progress.committing) seq = ++reqSeq;
+        state.upload = { scope, ...progress };
+        if (!disposed) render();
+      });
+      return { view, seq };
+    } finally {
+      state.upload = null;
+    }
+  }
+
   async function pickFile(file) {
     if (!file || state.busy) return;
     const isPng = file.type === 'image/png' || /\.png$/i.test(file.name);
     const isJson = file.type === 'application/json' || /\.json$/i.test(file.name);
+    const kind = isPng ? 'card_png' : 'card_json';
     state.notice = null;
     if (!isPng && !isJson) {
       state.notice = { tone: 'error', text: '只支持 PNG 或 JSON 格式的角色卡。' };
-    } else if (file.size > MAX_CARD_BYTES) {
-      state.notice = { tone: 'error', text: '卡片文件超过 1.4 MB。请压缩图片，或改用 JSON 卡。' };
+    } else if (file.size > uploadMax(kind)) {
+      state.notice = {
+        tone: 'error',
+        text: isPng ? `PNG 卡片超过 ${sizeText(uploadMax(kind))}。请压缩图片，或改用 JSON 卡。`
+          : `JSON 卡片超过 ${sizeText(uploadMax(kind))}，请确认选的是角色卡文件。`,
+      };
     } else {
       try {
-        const data = isPng ? toBase64(new Uint8Array(await file.arrayBuffer())) : await file.text();
-        if (!isPng) JSON.parse(data);
-        state.importFile = { name: file.name, kind: isPng ? 'png' : 'json', data };
+        // The PNG stays as bytes: it is encoded only when it goes out, whole or chunk by chunk.
+        if (isPng) {
+          state.importFile = { name: file.name, kind: 'png', bytes: new Uint8Array(await file.arrayBuffer()), size: file.size };
+        } else {
+          const text = await file.text();
+          JSON.parse(text);
+          state.importFile = { name: file.name, kind: 'json', text, size: byteLength(text) };
+        }
       } catch {
         state.notice = { tone: 'error', text: isPng ? '读取图片失败，请重新选择。' : '这个 JSON 文件无法解析，请检查卡片内容。' };
       }
@@ -1620,14 +1914,21 @@ export function mount(container, api, context) {
     if (!file) return;
     const personaId = importPersonaChoice();
     void act(async () => {
-      const params = file.kind === 'png' ? { png: file.data } : { json: file.data };
+      const params = {};
       if (personaId) {
         params.personaId = personaId;
       } else {
         const player = state.importPlayer.trim();
         if (player) params.player = player;
       }
-      const { view, seq } = await call('create', params);
+      const png = file.kind === 'png';
+      const { view: result, seq } = await sendUpload(png ? 'card_png' : 'card_json', png ? { bytes: file.bytes } : { text: file.text }, {
+        method: 'create', field: png ? 'png' : 'json', params, scope: 'main',
+      });
+      // A chunked create answers { view, stories }; the single-shot one answers the view.
+      const view = viewIn(result);
+      if (!view) throw new Error('没有收到新故事，请刷新后再试。');
+      adoptStories(result?.stories);
       state.importFile = null;
       state.importPlayer = '';
       state.view = 'reader';
@@ -2212,12 +2513,15 @@ export function mount(container, api, context) {
           matchedLore: list(detail.matchedLore),
           presetName: typeof detail.presetName === 'string' ? detail.presetName : '',
           ejsEvaluated: detail.ejsEvaluated === true,
+          filteredHits: Math.max(0, intOf(detail.filteredHitCount, 0)),
+          padded: detail.paddingApplied === true,
         };
       } catch {
         // Older backends only know preview(); its errors are the ones worth showing.
         const prompt = String(await invoke('preview', params));
         result = {
           detailed: false, prompt, bytes: byteLength(prompt), truncatedFloors: 0, matchedLore: [], presetName: '', ejsEvaluated: false,
+          filteredHits: 0, padded: false,
         };
       }
       state.preview = result;
@@ -2673,10 +2977,12 @@ export function mount(container, api, context) {
     const story = state.story;
     if (!file || !story || held(story) || state.busy) return;
     void act(async () => {
-      const picked = await readChatFile(file);
-      const params = { id: story.id, revision: story.revision, jsonl: picked.text };
+      const picked = await readChatFile(file, uploadMax('chat_jsonl'));
+      const params = { id: story.id, revision: story.revision };
       if (picked.base) params.playthroughName = picked.base;
-      const { view: result, seq } = await call('story.importChat', params);
+      const { view: result, seq } = await sendUpload('chat_jsonl', { text: picked.text }, {
+        method: 'story.importChat', field: 'jsonl', params,
+      });
       if (!result?.story) throw new Error('没有收到导入结果，请刷新后再试。');
       adoptStories(result.stories);
       applyView(result.story, seq);
@@ -2745,13 +3051,14 @@ export function mount(container, api, context) {
   function importJson(kind, file) {
     if (!file || state.busy) return;
     const label = KINDS[kind].name;
+    const upload = KINDS[kind].upload;
     void act(async () => {
-      const picked = await readJsonFile(file, label);
-      const params = { json: picked.text };
+      const picked = await readJsonFile(file, label, uploadMax(upload));
+      const params = {};
       // Presets carry no name of their own; a lorebook keeps its embedded name when it has one.
       if (kind === 'preset' && picked.base) params.name = picked.base;
       if (kind === 'lorebook' && picked.base && typeof picked.data?.name !== 'string') params.name = picked.base;
-      const result = await invoke(KINDS[kind].import, params);
+      const { view: result } = await sendUpload(upload, { text: picked.text }, { method: KINDS[kind].import, field: 'json', params });
       applyLibrary(result);
       if (kind === 'preset') say(`已导入预设「${result?.preset?.name ?? picked.base}」。`);
       else if (kind === 'lorebook') say(`已导入世界书「${result?.lorebook?.name ?? picked.base}」。`);
@@ -2841,6 +3148,9 @@ export function mount(container, api, context) {
       desk.details.delete(detailKey(kind, id));
       if (isExpanded(kind, id)) desk.expanded = null;
       if (kind === 'persona' && desk.form?.id === id) desk.form = null;
+      if (kind === 'lorebook' && desk.loreForm?.scope === 'book' && desk.loreForm.bookId === id) desk.loreForm = null;
+      if (kind === 'preset' && desk.promptForm?.presetId === id) desk.promptForm = null;
+      if (kind === 'regex' && desk.regexForm?.id === id) desk.regexForm = null;
       say(`已删除${KINDS[kind].name}「${name}」。`);
       focusNext = kind === 'persona' ? 'persona-new' : `${kind}-import`;
       // The open story may have been using what was just deleted.
@@ -3095,9 +3405,11 @@ export function mount(container, api, context) {
     const story = state.story;
     if (!file || !story || held(story) || state.busy) return;
     void act(async () => {
-      const picked = await readJsonFile(file, '表格模板', MAX_TEMPLATE_BYTES);
-      const params = { id: story.id, revision: story.revision, json: picked.text, ...(picked.base ? { name: picked.base } : {}) };
-      const { view: result, seq } = await call('tabledb.importTemplate', params);
+      const picked = await readJsonFile(file, '表格模板', uploadMax('tabledb_template'));
+      const params = { id: story.id, revision: story.revision, ...(picked.base ? { name: picked.base } : {}) };
+      const { view: result, seq } = await sendUpload('tabledb_template', { text: picked.text }, {
+        method: 'tabledb.importTemplate', field: 'json', params,
+      });
       if (result?.needsConfirm) {
         // Keep the file's text for the confirmed call; nothing has been written yet.
         state.desk.ask = {
@@ -3175,10 +3487,11 @@ export function mount(container, api, context) {
       const story = state.story;
       if (held(story) || state.busy) return;
       void act(async () => {
-        const params = {
-          id: story.id, revision: story.revision, json: ask.json, confirmOverwrite: true, ...(ask.name ? { name: ask.name } : {}),
-        };
-        const { view: result, seq } = await call('tabledb.importTemplate', params);
+        // A chunked upload is consumed by its commit, so the confirmed import sends the text again.
+        const params = { id: story.id, revision: story.revision, confirmOverwrite: true, ...(ask.name ? { name: ask.name } : {}) };
+        const { view: result, seq } = await sendUpload('tabledb_template', { text: ask.json }, {
+          method: 'tabledb.importTemplate', field: 'json', params,
+        });
         done();
         applyDetail('tabledb.importTemplate', result, seq, story.id);
         say(`已导入表格模板「${str(result?.templateName) || ask.templateName || '未命名'}」，原有内容已覆盖。`);
@@ -3201,6 +3514,16 @@ export function mount(container, api, context) {
     } else if (ask.kind === 'ruby-rollback') {
       deskWrite('analyzer.rollback', { snapshotId: ask.snapshotId }, {
         message: '周期档案已回滚到所选快照。', focus: 'ruby-rollback', after: done,
+      });
+    } else if (ask.kind === 'var-delete') {
+      deskWrite('vars.delete', { key: ask.key }, {
+        message: `已删除变量「${ask.key}」。`, focus: 'var-add',
+        after: () => { done(); if (state.desk.vars?.edit?.key === ask.key) state.desk.vars.edit = null; },
+      });
+    } else if (ask.kind === 'var-clear') {
+      deskWrite('vars.clear', {}, {
+        message: '本故事的作用域变量已全部清空。', focus: 'var-add',
+        after: () => { done(); if (state.desk.vars) state.desk.vars.edit = null; },
       });
     }
   }
@@ -3330,8 +3653,10 @@ export function mount(container, api, context) {
     const story = state.story;
     if (!file || !story || held(story) || state.busy) return;
     void act(async () => {
-      const picked = await readJsonFile(file, 'RUBY 配置');
-      const { view: result, seq } = await call('analyzer.importConfig', { id: story.id, revision: story.revision, json: picked.text });
+      const picked = await readJsonFile(file, 'RUBY 配置', uploadMax('ruby_config'));
+      const { view: result, seq } = await sendUpload('ruby_config', { text: picked.text }, {
+        method: 'analyzer.importConfig', field: 'json', params: { id: story.id, revision: story.revision },
+      });
       applyDetail('analyzer.importConfig', result, seq, story.id);
       say(`已导入 RUBY 配置「${picked.base || '未命名'}」。`);
       focusNext = 'ruby-import';
@@ -3375,6 +3700,707 @@ export function mount(container, api, context) {
     }, { refresh: true, scope: 'desk' });
   }
 
+  // ---------- stage eight: context preprocessing, chat variables and the asset editors
+
+  const changedOf = (draft) => Object.fromEntries(Object.keys(draft.base)
+    .filter((key) => draft.values[key] !== draft.base[key]).map((key) => [key, draft.values[key]]));
+
+  function blocked(problem) {
+    deskError(problem.text);
+    focusNext = problem.focus;
+    revealFocus = true;
+    render();
+  }
+
+  // ----- 注音过滤 and 前置校准语料: the switches save at once, the rest with their own save button
+
+  function filterDraft(story) {
+    const c = filterConfigOf(story);
+    return syncDraft('filterCfg', story.id, {
+      useBuiltInWords: c.useBuiltInWords, injectHint: c.injectHint,
+      customWordsText: c.customWordsText, excludeWordsText: c.excludeWordsText,
+    });
+  }
+
+  function padDraft(story) {
+    const c = paddingConfigOf(story);
+    return syncDraft('padCfg', story.id, {
+      mode: c.mode, fixedEntryId: c.fixedEntryId, useBuiltInPool: c.useBuiltInPool,
+      customCorpusText: c.customCorpusText, customIgnoreInstruction: c.customIgnoreInstruction,
+    });
+  }
+
+  function toggleFilter(on) {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return;
+    focusNext = 'filter-enabled';
+    configure({ sensitiveFilterConfig: { enabled: on } }, on
+      ? '敏感词注音过滤已开启：发送前，命中的词会改写成台湾注音。'
+      : '敏感词注音过滤已关闭，上下文按原文发送。');
+  }
+
+  function filterProblem(values) {
+    if (byteLength(values.customWordsText) > 64 * 1024) return { text: '自定义词条超过 64 KiB。', focus: 'filter-words' };
+    if (byteLength(values.excludeWordsText) > 32 * 1024) return { text: '豁免词超过 32 KiB。', focus: 'filter-exclude' };
+    return null;
+  }
+
+  function saveFilterConfig() {
+    const story = state.story;
+    const draft = state.desk.filterCfg;
+    if (!story || !draft || draft.id !== story.id || held(story) || state.busy || !draftDirty(draft)) return;
+    const bad = filterProblem(draft.values);
+    if (bad) { blocked(bad); return; }
+    focusNext = 'filter-save';
+    configure({ sensitiveFilterConfig: changedOf(draft) }, '过滤设定已保存，从下一轮起生效。');
+  }
+
+  function togglePadding(on) {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return;
+    focusNext = 'padding-enabled';
+    configure({ promptPaddingConfig: { enabled: on } }, on
+      ? '前置校准语料已开启：每轮上下文的最前面会先放一段校准语料。'
+      : '前置校准语料已关闭。');
+  }
+
+  function paddingProblem(values) {
+    const builtin = state.lib.paddingCorpus.some((c) => c.id === values.fixedEntryId);
+    if (values.mode === 'fixed' && !values.fixedEntryId) return { text: '固定条目模式要先选一段语料。', focus: 'pad-entry' };
+    if (values.mode === 'fixed' && builtin && !values.useBuiltInPool) {
+      return { text: '选中的固定条目来自内置语料池：启用内置语料池，或改选一段自定义语料。', focus: 'pad-builtin' };
+    }
+    if (values.mode === 'random' && !values.useBuiltInPool && !customCorpus(values.customCorpusText).length) {
+      return { text: '随机抽取需要内置语料池，或至少一段自定义语料。', focus: 'pad-builtin' };
+    }
+    if (byteLength(values.customCorpusText) > 128 * 1024) return { text: '自定义语料超过 128 KiB。', focus: 'pad-corpus' };
+    if (byteLength(values.customIgnoreInstruction) > 2 * 1024) return { text: '忽略提示超过 2 KiB。', focus: 'pad-ignore' };
+    return null;
+  }
+
+  function savePaddingConfig() {
+    const story = state.story;
+    const draft = state.desk.padCfg;
+    if (!story || !draft || draft.id !== story.id || held(story) || state.busy || !draftDirty(draft)) return;
+    const bad = paddingProblem(draft.values);
+    if (bad) { blocked(bad); return; }
+    focusNext = 'pad-save';
+    configure({ promptPaddingConfig: changedOf(draft) }, '语料设定已保存，从下一轮起生效。');
+  }
+
+  function trialOf(story) {
+    let trial = state.desk.trial;
+    if (!trial || trial.id !== story.id) trial = state.desk.trial = { id: story.id, text: '', result: null };
+    return trial;
+  }
+
+  // A read-only check: it tries the settings as they stand in the form, saved or not.
+  function runTrial() {
+    const story = state.story;
+    if (!story || state.busy) return;
+    const trial = trialOf(story);
+    const text = trial.text;
+    if (!text.trim()) { blocked({ text: '先写一段要试算的文字。', focus: 'filter-try-text' }); return; }
+    const draft = state.desk.filterCfg?.id === story.id ? state.desk.filterCfg : null;
+    void act(async () => {
+      const result = await invoke('filter.preview', { id: story.id, text, ...(draft ? { config: { ...draft.values } } : {}) });
+      if (!isPlainObject(result) || typeof result.text !== 'string') throw new Error('没有收到试算结果，请重试。');
+      trial.result = {
+        text: result.text,
+        hits: Math.max(0, intOf(result.hitCount, 0)),
+        words: [...new Set(list(result.matchedWords).map(String).filter(Boolean))],
+        active: Math.max(0, intOf(result.activeWordCount, 0)),
+      };
+      focusNext = 'filter-try';
+    }, { scope: 'desk' });
+  }
+
+  // ----- chat_variables
+
+  function varsSlot(story) {
+    let slot = state.desk.vars;
+    if (!slot || slot.id !== story.id) slot = state.desk.vars = { id: story.id, edit: null, add: null, filter: '' };
+    return slot;
+  }
+
+  const varText = (value) => (typeof value === 'string' ? value : JSON.stringify(value) ?? '');
+
+  function openVarEdit(key, value) {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return;
+    const slot = varsSlot(story);
+    slot.edit = { key, text: value, base: value };
+    slot.add = null;
+    state.desk.ask = null;
+    focusNext = 'var-text';
+    render();
+  }
+
+  function cancelVarEdit() {
+    const slot = state.desk.vars;
+    const edit = slot?.edit;
+    if (!edit) return;
+    slot.edit = null;
+    focusNext = `var-edit-${edit.key}`;
+    render();
+  }
+
+  function saveVarEdit() {
+    const slot = state.desk.vars;
+    const edit = slot?.edit;
+    if (!edit || state.busy) return;
+    if (edit.text === edit.base) { cancelVarEdit(); return; }
+    if (byteLength(edit.text) > 16 * 1024) { blocked({ text: '变量值超过 16 KiB。', focus: 'var-text' }); return; }
+    deskWrite('vars.set', { key: edit.key, value: edit.text }, {
+      message: `变量「${edit.key}」已保存。`, focus: `var-edit-${edit.key}`, after: () => { slot.edit = null; },
+    });
+  }
+
+  function openVarAdd() {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return;
+    const slot = varsSlot(story);
+    slot.add = { key: '', value: '' };
+    slot.edit = null;
+    state.desk.ask = null;
+    focusNext = 'var-new-key';
+    render();
+  }
+
+  function cancelVarAdd() {
+    const slot = state.desk.vars;
+    if (!slot?.add) return;
+    slot.add = null;
+    focusNext = 'var-add';
+    render();
+  }
+
+  // A name the {{getvar::…}} macro could not read back is refused here, before the backend sees it.
+  function varKeyProblem(key) {
+    if (!key) return '先写下变量名。';
+    if (chars(key) > MAX_VAR_KEY_CHARS) return `变量名最多 ${MAX_VAR_KEY_CHARS} 个字。`;
+    if (/[{}\n]|::/.test(key)) return '变量名里不能有花括号、换行或「::」，否则宏读不到它。';
+    if (['__proto__', 'constructor', 'prototype'].includes(key)) return '这个名字是保留字，换一个吧。';
+    return '';
+  }
+
+  function saveVarAdd() {
+    const story = state.story;
+    const slot = state.desk.vars;
+    const add = slot?.add;
+    if (!story || !add || state.busy) return;
+    const key = add.key.trim();
+    const problem = varKeyProblem(key);
+    if (problem) { blocked({ text: problem, focus: 'var-new-key' }); return; }
+    if (byteLength(add.value) > 16 * 1024) { blocked({ text: '变量值超过 16 KiB。', focus: 'var-new-value' }); return; }
+    const exists = Object.hasOwn(objOf(story.chatVariables), key);
+    deskWrite('vars.set', { key, value: add.value }, {
+      message: exists ? `已覆盖变量「${key}」的值。` : `已新增变量「${key}」。`,
+      focus: `var-edit-${key}`, after: () => { slot.add = null; },
+    });
+  }
+
+  // ----- the card and its greetings
+
+  function cardSlot(story) {
+    let slot = state.desk.card;
+    if (!slot || slot.id !== story.id) {
+      slot = state.desk.card = { id: story.id, open: false, loading: false, error: '', base: null, values: null };
+    }
+    return slot;
+  }
+
+  const copyCard = (card) => ({ ...card, alternateGreetings: [...card.alternateGreetings] });
+  const cardDirty = (slot) => Boolean(slot?.values && slot.base)
+    && (CARD_TEXT_KEYS.some((key) => slot.values[key] !== slot.base[key])
+      || !sameList(slot.values.alternateGreetings, slot.base.alternateGreetings));
+
+  // Like loadTdb: never renders on the way in; the answer renders once it arrives.
+  function loadCard() {
+    const story = state.story;
+    if (!story) return;
+    const slot = cardSlot(story);
+    slot.loading = true;
+    slot.error = '';
+    const mine = ++cardSeq;
+    invoke('card.get', { id: story.id }).then((result) => {
+      if (disposed || mine !== cardSeq || state.desk.card !== slot) return;
+      slot.loading = false;
+      const card = cardData(result);
+      if (card) {
+        slot.base = card;
+        slot.values = copyCard(card);
+      } else {
+        slot.error = '没有收到角色卡内容。';
+      }
+      render();
+    }, (error) => {
+      if (disposed || mine !== cardSeq || state.desk.card !== slot) return;
+      slot.loading = false;
+      slot.error = errorText(error);
+      render();
+    });
+  }
+
+  // Folding the editor keeps an unsaved draft; it is still there when the editor opens again.
+  function toggleCardEdit() {
+    const story = state.story;
+    if (!story || state.busy) return;
+    const slot = cardSlot(story);
+    slot.open = !slot.open;
+    focusNext = 'card-edit';
+    if (slot.open && !slot.values) loadCard();
+    render();
+  }
+
+  function resetCard() {
+    const slot = state.desk.card;
+    if (!slot?.base || state.busy) return;
+    slot.values = copyCard(slot.base);
+    focusNext = 'card-save';
+    say('已放弃未保存的改动。');
+    render();
+  }
+
+  function addGreeting() {
+    const slot = state.desk.card;
+    if (!slot?.values || state.busy) return;
+    if (slot.values.alternateGreetings.length >= 32) { blocked({ text: '备用开场白最多 32 条。', focus: 'card-f-greet-add' }); return; }
+    slot.values.alternateGreetings.push('');
+    focusNext = `card-f-greet-${slot.values.alternateGreetings.length - 1}`;
+    revealFocus = true;
+    render();
+  }
+
+  function removeGreeting(index) {
+    const slot = state.desk.card;
+    if (!slot?.values || state.busy) return;
+    slot.values.alternateGreetings.splice(index, 1);
+    const left = slot.values.alternateGreetings.length;
+    focusNext = left ? `card-f-greet-del-${Math.min(index, left - 1)}` : 'card-f-greet-add';
+    announce(`已移除第 ${index + 1} 条备用开场白，保存后生效。`);
+    render();
+  }
+
+  function saveCard() {
+    const story = state.story;
+    const slot = state.desk.card;
+    if (!story || !slot?.values || slot.id !== story.id || held(story) || state.busy || !cardDirty(slot)) return;
+    const values = slot.values;
+    const name = values.name.trim();
+    if (!name) { blocked({ text: '角色名不能为空。', focus: 'card-f-name' }); return; }
+    if (chars(name) > 120) { blocked({ text: '角色名最多 120 个字。', focus: 'card-f-name' }); return; }
+    // A blank greeting would open a story on nothing; it is left out rather than saved.
+    const greetings = values.alternateGreetings.filter((g) => g.trim());
+    const dropped = values.alternateGreetings.length - greetings.length;
+    const patch = {};
+    for (const key of CARD_TEXT_KEYS) if (values[key] !== slot.base[key]) patch[key] = key === 'name' ? name : values[key];
+    if (!sameList(greetings, slot.base.alternateGreetings)) patch.alternateGreetings = greetings;
+    if (!Object.keys(patch).length) {
+      values.alternateGreetings = greetings;
+      render();
+      return;
+    }
+    deskWrite('card.update', { patch }, {
+      message: `角色卡已保存，从下一楼起生效；已经写好的楼层不会改写。${dropped ? `空白的备用开场白（${dropped} 条）没有保存。` : ''}`,
+      focus: 'card-save',
+      after: (result) => {
+        const card = cardData(result?.card) ?? { ...values, name, alternateGreetings: greetings };
+        slot.base = card;
+        slot.values = copyCard(card);
+      },
+    });
+  }
+
+  // ----- the card's own lorebook
+
+  function cardBookSlot(story) {
+    let slot = state.desk.cardBook;
+    if (!slot || slot.id !== story.id) slot = state.desk.cardBook = { id: story.id, open: false, loading: false, error: '', data: null };
+    return slot;
+  }
+
+  const bookData = (raw) => (isPlainObject(raw) && Array.isArray(raw.entries)
+    ? { name: str(raw.name), entries: raw.entries.filter((e) => isPlainObject(e) && e.uid != null) }
+    : null);
+
+  function loadCardBook() {
+    const story = state.story;
+    if (!story) return;
+    const slot = cardBookSlot(story);
+    slot.loading = true;
+    slot.error = '';
+    const mine = ++cardBookSeq;
+    invoke('card.lorebook.get', { id: story.id }).then((result) => {
+      if (disposed || mine !== cardBookSeq || state.desk.cardBook !== slot) return;
+      slot.loading = false;
+      const data = bookData(result);
+      if (data) slot.data = data;
+      else slot.error = '没有收到内置世界书。';
+      render();
+    }, (error) => {
+      if (disposed || mine !== cardBookSeq || state.desk.cardBook !== slot) return;
+      slot.loading = false;
+      slot.error = errorText(error);
+      render();
+    });
+  }
+
+  function toggleCardBook() {
+    const story = state.story;
+    if (!story || state.busy) return;
+    const slot = cardBookSlot(story);
+    slot.open = !slot.open;
+    focusNext = 'cardlore-open';
+    const form = state.desk.loreForm;
+    if (!slot.open && form?.scope === 'card' && !draftDirty(form)) state.desk.loreForm = null;
+    if (slot.open && !slot.data) loadCardBook();
+    render();
+  }
+
+  // A card without a lorebook of its own: the editor opens straight on its first entry.
+  function newCardBook() {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return;
+    const slot = cardBookSlot(story);
+    slot.open = true;
+    if (!slot.data) loadCardBook();
+    openLoreForm('card', 'embedded', null);
+  }
+
+  // card.lorebook.* answer { view, lorebook? }; without the book, it is read again.
+  function cardBookWrite(method, extra, { message, focus, after } = {}) {
+    const story = state.story;
+    const slot = story ? cardBookSlot(story) : null;
+    return deskWrite(method, extra, {
+      message, focus,
+      after: (result) => {
+        const data = bookData(result?.lorebook);
+        if (data && slot) slot.data = data;
+        else loadCardBook();
+        after?.(result);
+      },
+    });
+  }
+
+  function toggleCardEntry(entry, on) {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return;
+    const slot = cardBookSlot(story);
+    entry.enabled = on;
+    void act(async () => {
+      try {
+        const params = { id: story.id, revision: story.revision, uid: String(entry.uid), enabled: on };
+        const { view: result, seq } = await call('card.lorebook.toggleEntry', params);
+        const view = viewIn(result);
+        if (view) applyView(view, seq);
+        const data = bookData(result?.lorebook);
+        if (data) slot.data = data;
+      } catch (error) {
+        entry.enabled = !on;
+        throw error;
+      }
+    }, { refresh: true, scope: 'desk' });
+  }
+
+  // ----- lorebook entries: one form serves the library's books and the card's own
+
+  const loreBack = (scope, bookId, uid) => (scope === 'card'
+    ? uid == null ? 'cardlore-new' : `cardlore-edit-${uid}`
+    : uid == null ? `lore-new-${bookId}` : `lore-edit-${bookId}:${uid}`);
+
+  function openLoreForm(scope, bookId, entry) {
+    if (state.busy) return;
+    const base = loreDraft(entry);
+    state.desk.loreForm = { scope, bookId, uid: entry ? String(entry.uid) : null, base, values: { ...base }, keep: loreKeep(entry) };
+    state.desk.confirm = null;
+    focusNext = 'lf-comment';
+    revealFocus = true;
+    render();
+  }
+
+  function cancelLoreForm() {
+    const form = state.desk.loreForm;
+    if (!form) return;
+    state.desk.loreForm = null;
+    focusNext = loreBack(form.scope, form.bookId, form.uid);
+    render();
+  }
+
+  function loreProblem(v) {
+    if (!v.constant && !splitKeys(v.keysText).length) {
+      return { text: '绿灯词条至少要一个关键词；不需要关键词的话，改成蓝灯常驻。', focus: 'lf-keys' };
+    }
+    if (!v.content.trim()) return { text: '词条内容不能为空。', focus: 'lf-content' };
+    if (byteLength(v.content) > 128 * 1024) return { text: '词条内容超过 128 KiB。', focus: 'lf-content' };
+    if (v.position === 'in_chat' && !inRange(v.depth, 0, 99)) return { text: '深度要填 0 到 99 之间的整数。', focus: 'lf-depth' };
+    if (!isInt(v.order) || Number(v.order) < -10000 || Number(v.order) > 100000) {
+      return { text: '顺序要填 -10000 到 100000 之间的整数。', focus: 'lf-order' };
+    }
+    return null;
+  }
+
+  // Only the fields the backend's entry schema knows go out; anything else would be refused.
+  function saveLoreForm() {
+    const form = state.desk.loreForm;
+    if (!form || state.busy) return;
+    const v = form.values;
+    const bad = loreProblem(v);
+    if (bad) { blocked(bad); return; }
+    const entry = {
+      ...form.keep,
+      ...(form.uid == null ? {} : { uid: form.uid }),
+      comment: v.comment.trim(), keys: splitKeys(v.keysText), constant: v.constant, content: v.content,
+      order: Number(v.order), position: v.position,
+      depth: inRange(v.depth, 0, 99) ? Number(v.depth) : Number(form.base.depth), role: v.role,
+      preventRecursion: v.preventRecursion, excludeRecursion: v.excludeRecursion,
+    };
+    const name = entry.comment || entry.keys[0] || '未命名词条';
+    const message = form.uid == null ? `已新增词条「${name}」。` : `词条「${name}」已保存。`;
+    const back = loreBack(form.scope, form.bookId, form.uid);
+    if (form.scope === 'card') {
+      cardBookWrite('card.lorebook.saveEntry', { entry }, {
+        message: `${message}内置世界书改动从下一楼起生效。`, focus: back, after: () => { state.desk.loreForm = null; },
+      });
+      return;
+    }
+    void act(async () => {
+      await keepDetail('lorebook', form.bookId, await invoke('lorebook.saveEntry', { id: form.bookId, entry }));
+      state.desk.loreForm = null;
+      say(message);
+      focusNext = back;
+      refreshLibrarySoon();
+    }, { scope: 'desk' });
+  }
+
+  function deleteLoreEntry(scope, bookId, entry, name) {
+    const uid = String(entry.uid);
+    const dropForm = () => {
+      const form = state.desk.loreForm;
+      if (form?.scope === scope && form.bookId === bookId && form.uid === uid) state.desk.loreForm = null;
+    };
+    if (scope === 'card') {
+      cardBookWrite('card.lorebook.deleteEntry', { uid }, {
+        message: `已删除内置词条「${name}」。`, focus: 'cardlore-new', after: () => { state.desk.confirm = null; dropForm(); },
+      });
+      return;
+    }
+    void act(async () => {
+      await keepDetail('lorebook', bookId, await invoke('lorebook.deleteEntry', { id: bookId, uid }));
+      state.desk.confirm = null;
+      dropForm();
+      say(`已删除词条「${name}」。`);
+      focusNext = `lore-new-${bookId}`;
+      refreshLibrarySoon();
+    }, { scope: 'desk' });
+  }
+
+  // A write that answers without the detail reads it again, so the open shelf never goes stale.
+  async function keepDetail(kind, id, detail) {
+    const key = kind === 'preset' ? 'prompts' : 'entries';
+    const fresh = Array.isArray(detail?.[key]) ? detail : await invoke(KINDS[kind].get, { id });
+    if (Array.isArray(fresh?.[key])) state.desk.details.set(detailKey(kind, id), fresh);
+  }
+
+  function openBookNew() {
+    if (state.busy) return;
+    state.desk.bookNew = { name: '' };
+    focusNext = 'book-new-name';
+    render();
+  }
+
+  function cancelBookNew() {
+    state.desk.bookNew = null;
+    focusNext = 'book-new';
+    render();
+  }
+
+  function createBook() {
+    const draft = state.desk.bookNew;
+    if (!draft || state.busy) return;
+    const name = draft.name.trim();
+    const problem = !name ? '先给世界书起个名字。' : chars(name) > 120 ? '世界书名称最多 120 个字。' : '';
+    if (problem) { blocked({ text: problem, focus: 'book-new-name' }); return; }
+    void act(async () => {
+      const result = await invoke('lorebook.create', { name });
+      applyLibrary(result);
+      state.desk.bookNew = null;
+      const id = str(result?.lorebook?.id);
+      say(`已新建世界书「${name}」。在下面添加第一条词条，再到「本故事」里挂上它。`);
+      if (!id) { focusNext = 'book-new'; return; }
+      state.desk.expanded = { kind: 'lorebook', id };
+      state.desk.filter = '';
+      state.desk.confirm = null;
+      await keepDetail('lorebook', id, result.lorebook);
+      focusNext = `lore-new-${id}`;
+      revealFocus = true;
+    }, { scope: 'desk' });
+  }
+
+  // ----- global regex
+
+  function openRegexForm(script) {
+    if (state.busy) return;
+    const base = regexDraft(script);
+    const s = objOf(script);
+    state.desk.regexForm = {
+      id: script ? script.id : null, base, values: { ...base },
+      // Places beyond 玩家输入 and AI 输出, and switches the form does not show, go back unchanged.
+      keep: {
+        extra: list(s.placement).map(Number).filter((p) => Number.isInteger(p) && p !== 1 && p !== 2),
+        ...(typeof s.disabled === 'boolean' ? { disabled: s.disabled } : {}),
+        ...(Number.isInteger(s.substituteRegex) ? { substituteRegex: s.substituteRegex } : {}),
+        ...(Array.isArray(s.trimStrings) ? { trimStrings: s.trimStrings.map(String) } : {}),
+      },
+    };
+    state.desk.confirm = null;
+    focusNext = 'rf-name';
+    revealFocus = true;
+    render();
+  }
+
+  function cancelRegexForm() {
+    const form = state.desk.regexForm;
+    if (!form) return;
+    state.desk.regexForm = null;
+    focusNext = form.id ? `regex-edit-${form.id}` : 'regex-new';
+    render();
+  }
+
+  function regexFormProblem(form) {
+    const v = form.values;
+    const name = v.scriptName.trim();
+    const depthBad = (text) => text.trim() !== '' && !isInt(text);
+    if (!name) return { text: '先给这条正则起个名字。', focus: 'rf-name' };
+    if (chars(name) > 120) return { text: '规则名称最多 120 个字。', focus: 'rf-name' };
+    const find = regexProblem(v.findRegex);
+    if (find) return { text: find, focus: 'rf-find' };
+    if (byteLength(v.replaceString) > 32 * 1024) return { text: '替换文本超过 32 KiB。', focus: 'rf-replace' };
+    if (!v.user && !v.ai && !form.keep.extra.length) return { text: '至少勾选一个作用位置。', focus: 'rf-user' };
+    if (depthBad(v.minDepth)) return { text: '最小深度要填整数，或者留空。', focus: 'rf-min' };
+    if (depthBad(v.maxDepth)) return { text: '最大深度要填整数，或者留空。', focus: 'rf-max' };
+    if (v.minDepth.trim() && v.maxDepth.trim() && Number(v.minDepth) > Number(v.maxDepth)) {
+      return { text: '最小深度不能大于最大深度。', focus: 'rf-min' };
+    }
+    return null;
+  }
+
+  function saveRegexForm() {
+    const form = state.desk.regexForm;
+    if (!form || state.busy) return;
+    const bad = regexFormProblem(form);
+    if (bad) { blocked(bad); return; }
+    const v = form.values;
+    const name = v.scriptName.trim();
+    const { extra, ...keep } = form.keep;
+    const depth = (text) => (text.trim() === '' ? null : Number(text));
+    const params = {
+      ...keep,
+      ...(form.id ? { id: form.id } : {}),
+      scriptName: name, findRegex: v.findRegex, replaceString: v.replaceString,
+      placement: [...new Set([...(v.user ? [1] : []), ...(v.ai ? [2] : []), ...extra])].sort((a, b) => a - b),
+      markdownOnly: v.scope === 'display', promptOnly: v.scope === 'prompt',
+      minDepth: depth(v.minDepth), maxDepth: depth(v.maxDepth),
+    };
+    void act(async () => {
+      const result = await invoke('regex.save', params);
+      applyLibrary(result);
+      state.desk.regexForm = null;
+      const id = str(result?.rule?.id) || form.id;
+      say(form.id ? `已更新正则「${name}」。` : `已新建正则「${name}」，对所有故事生效。`);
+      focusNext = id ? `regex-edit-${id}` : 'regex-new';
+    }, { scope: 'desk' });
+  }
+
+  // ----- preset prompts
+
+  const promptBack = (presetId, identifier) => (identifier == null ? `prompt-new-${presetId}` : `prompt-edit-${presetId}:${identifier}`);
+
+  function openPromptForm(presetId, prompt) {
+    if (state.busy) return;
+    const base = promptDraft(prompt);
+    state.desk.promptForm = {
+      presetId, identifier: prompt ? prompt.identifier : null, marker: prompt?.marker === true,
+      base, values: { ...base }, keepContent: textOf(prompt?.content),
+    };
+    state.desk.confirm = null;
+    focusNext = 'pf-name';
+    revealFocus = true;
+    render();
+  }
+
+  function cancelPromptForm() {
+    const form = state.desk.promptForm;
+    if (!form) return;
+    state.desk.promptForm = null;
+    focusNext = promptBack(form.presetId, form.identifier);
+    render();
+  }
+
+  function promptProblem(form) {
+    const v = form.values;
+    if (!v.name.trim()) return { text: '先给这条提示词起个名字。', focus: 'pf-name' };
+    if (!form.marker && !v.content.trim()) return { text: '提示词内容不能为空。', focus: 'pf-content' };
+    if (byteLength(v.content) > 128 * 1024) return { text: '提示词内容超过 128 KiB。', focus: 'pf-content' };
+    if (v.position === '1' && !inRange(v.depth, 0, 9999)) return { text: '深度要填 0 到 9999 之间的整数。', focus: 'pf-depth' };
+    if (!isInt(v.order)) return { text: '顺序要填整数。', focus: 'pf-order' };
+    return null;
+  }
+
+  function savePromptForm() {
+    const form = state.desk.promptForm;
+    if (!form || state.busy) return;
+    const bad = promptProblem(form);
+    if (bad) { blocked(bad); return; }
+    const v = form.values;
+    const name = v.name.trim();
+    // A placeholder's text is filled in at send time; its stored text goes back untouched.
+    const params = {
+      id: form.presetId, ...(form.identifier ? { identifier: form.identifier } : { enabled: true }),
+      name, role: v.role, content: form.marker ? form.keepContent : v.content,
+      injectionPosition: Number(v.position),
+      injectionDepth: inRange(v.depth, 0, 9999) ? Number(v.depth) : Number(form.base.depth),
+      injectionOrder: Number(v.order),
+    };
+    void act(async () => {
+      await keepDetail('preset', form.presetId, await invoke('preset.savePrompt', params));
+      state.desk.promptForm = null;
+      say(form.identifier ? `提示词「${name}」已保存。` : `已新增提示词「${name}」，排在这份预设的末尾。`);
+      focusNext = promptBack(form.presetId, form.identifier);
+      refreshLibrarySoon();
+    }, { scope: 'desk' });
+  }
+
+  function deletePrompt(presetId, prompt, name) {
+    void act(async () => {
+      await keepDetail('preset', presetId, await invoke('preset.deletePrompt', { id: presetId, identifier: prompt.identifier }));
+      state.desk.confirm = null;
+      const form = state.desk.promptForm;
+      if (form?.presetId === presetId && form.identifier === prompt.identifier) state.desk.promptForm = null;
+      say(`已删除提示词「${name}」。`);
+      focusNext = `prompt-new-${presetId}`;
+      refreshLibrarySoon();
+    }, { scope: 'desk' });
+  }
+
+  // Escape closes an untouched editor; a changed one is never thrown away by a stray key.
+  function editorEscape(focus) {
+    const desk = state.desk;
+    const editors = [
+      [desk.loreForm, 'lf-', () => draftDirty(desk.loreForm), cancelLoreForm],
+      [desk.regexForm, 'rf-', () => draftDirty(desk.regexForm), cancelRegexForm],
+      [desk.promptForm, 'pf-', () => draftDirty(desk.promptForm), cancelPromptForm],
+      [desk.bookNew, 'book-new-', () => Boolean(desk.bookNew.name.trim()), cancelBookNew],
+      [desk.vars?.edit, 'var-text', () => desk.vars.edit.text !== desk.vars.edit.base, cancelVarEdit],
+      [desk.vars?.add, 'var-new-', () => Boolean(desk.vars.add.key.trim() || desk.vars.add.value), cancelVarAdd],
+      [desk.card?.open && desk.card.values, 'card-f-', () => cardDirty(desk.card), toggleCardEdit],
+    ];
+    const hit = editors.find(([open, prefix]) => open && focus.startsWith(prefix));
+    if (!hit) return false;
+    if (!hit[2]()) hit[3]();
+    return true;
+  }
+
   root.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return;
     if (state.preview) {
@@ -3393,7 +4419,7 @@ export function mount(container, api, context) {
       // A changed cell or a half-filled new row is never thrown away by a stray Escape.
       else if (cell && focus === 'tdb-cell-text') { if (cell.text === cell.base) cancelCell(); }
       else if (add && focus.startsWith('tdb-add-')) { if (!add.cells.some((c) => c.trim())) cancelAddRow(); }
-      else closeDesk();
+      else if (!editorEscape(focus)) closeDesk();
     } else if (state.directorBindOpen && event.target?.getAttribute?.('data-focus') === 'director-thread') {
       event.stopPropagation();
       toggleDirectorBind();
@@ -3427,6 +4453,21 @@ export function mount(container, api, context) {
   function noticeLine() {
     const notice = state.notice;
     return notice ? h('p', { class: `ts-notice is-${notice.tone}`, text: notice.text }) : null;
+  }
+
+  // A chunked upload under way: which chunk is going out, as text and as an ink level.
+  function uploadLine(scope) {
+    const up = state.upload;
+    if (!up || up.scope !== scope) return null;
+    const text = up.committing ? '分片已全部送达，正在导入…' : `正在分片上传（${Math.min(up.sent + 1, up.total)}/${up.total}）…`;
+    const fill = h('span');
+    fill.style.width = `${((up.total ? up.sent / up.total : 0) * 100).toFixed(1)}%`;
+    return h('div', { class: 'ts-upload' },
+      h('p', { class: 'ts-hint', 'aria-hidden': 'true', text }),
+      h('div', {
+        class: 'ts-meter', role: 'progressbar', 'aria-label': '上传进度',
+        'aria-valuemin': '0', 'aria-valuemax': String(up.total), 'aria-valuenow': String(up.sent), 'aria-valuetext': text,
+      }, fill));
   }
 
   function threadButton(thread, label = '打开写作会话') {
@@ -3623,7 +4664,13 @@ export function mount(container, api, context) {
       },
     },
     h('strong', { text: file ? file.name : '选择角色卡文件' }),
-    h('span', { text: file ? '点按或拖入可以更换。' : '也可以把文件拖到这里。支持 PNG（V2/V3）和 JSON 角色卡。' }));
+    h('span', {
+      text: file
+        ? `${sizeText(file.size)}${willChunk(file.kind === 'png' ? 'card_png' : 'card_json', file.size) ? '，文件较大，会分片上传' : ''}。点按或拖入可以更换。`
+        : stage8Ready()
+          ? `也可以把文件拖到这里。支持 PNG（V2/V3，最大 ${sizeText(UPLOADS.card_png.max)}）和 JSON 角色卡（最大 ${sizeText(UPLOADS.card_json.max)}），较大的文件会自动分片上传。`
+          : `也可以把文件拖到这里。支持 PNG（V2/V3）和 JSON 角色卡，${sizeText(UPLOADS.card_png.legacy)} 以内。`,
+    }));
 
     return h('section', { class: 'ts-import ts-measure' },
       warningSlip(),
@@ -3631,7 +4678,7 @@ export function mount(container, api, context) {
       h('p', { class: 'ts-lede', text: '角色卡和剧情只保存在本机的插件目录里。每一楼由你选择的 Claude Code、Antigravity 或 Codex 专用会话执笔，可以随时换人接着写。' }),
       fileInput, zone,
       identityFields(),
-      noticeLine(),
+      uploadLine('main') ?? noticeLine(),
       h('div', { class: 'ts-row ts-row-end' },
         first ? null : h('button', {
           class: 'ts-btn', type: 'button', disabled: state.busy || !state.story, 'data-focus': 'cancel',
@@ -4137,8 +5184,10 @@ export function mount(container, api, context) {
     if (state.loading) return 'loading';
     const warn = showWarnings() ? warnSignature() : '';
     if (state.view === 'import' || !state.story) {
+      // A chunked card upload redraws its progress line chunk by chunk.
+      const up = state.upload?.scope === 'main' ? [state.upload.sent, state.upload.total, state.upload.committing] : null;
       return JSON.stringify(['import', state.importFile?.name, state.busy, state.notice?.text, state.stories.length,
-        Boolean(state.story), state.importPersona, state.libRev, warn]);
+        Boolean(state.story), state.importPersona, state.libRev, warn, up]);
     }
     const s = state.story;
     const ask = state.floorAsk;
@@ -4826,7 +5875,9 @@ export function mount(container, api, context) {
         h('span', { class: 'ts-gauge-size', text: size }),
         preview.detailed ? h('span', { text: preview.presetName ? `预设「${preview.presetName}」` : '未使用预设' }) : null,
         h('span', { text: `共 ${preview.prompt.length.toLocaleString('zh-CN')} 字` }),
-        preview.ejsEvaluated ? h('span', { class: 'ts-tag', text: '已执行 EJS 沙箱' }) : null),
+        preview.ejsEvaluated ? h('span', { class: 'ts-tag', text: '已执行 EJS 沙箱' }) : null,
+        preview.filteredHits > 0 ? h('span', { class: 'ts-tag', text: `注音替换 ${preview.filteredHits} 处` }) : null,
+        preview.padded ? h('span', { class: 'ts-tag', text: '已加前置语料' }) : null),
       preview.truncatedFloors > 0
         ? h('p', { class: 'ts-notice', text: `历史较长，最早的 ${preview.truncatedFloors} 楼没有放进这一轮的上下文。` })
         : null,
@@ -4857,6 +5908,158 @@ export function mount(container, api, context) {
           h('span', { class: 'ts-entry-name', text: title }),
           tags.filter(Boolean).map((tag) => h('span', { class: 'ts-tag', text: tag }))),
         meta ? h('span', { class: 'ts-entry-meta', text: meta }) : null));
+  }
+
+  // ----- stage eight: the pieces every editor is made of
+
+  // A labelled control on its own line, with an optional hint beneath it.
+  function fieldRow(label, id, control, hint) {
+    return h('div', { class: 'ts-slip-field' },
+      h('label', { class: 'ts-label', for: id, text: label }),
+      control,
+      hint ? h('p', { class: 'ts-hint', text: hint }) : null);
+  }
+
+  // A short field in the editor grid: position, depth, order, role.
+  function fieldCell(label, id, control) {
+    return h('div', { class: 'ts-slip-cell' }, h('label', { class: 'ts-label', for: id, text: label }), control);
+  }
+
+  function choice(id, focus, options, value, onchange) {
+    const select = h('select', { id, class: 'ts-choice', 'data-focus': focus, onchange: (event) => onchange(event.target.value) },
+      options.map(([key, text]) => h('option', { value: key, text })));
+    select.value = value;
+    return select;
+  }
+
+  function numberField(id, focus, value, { min, max, placeholder } = {}, oninput) {
+    return h('input', {
+      id, class: 'ts-field ts-number', type: 'number', step: '1', inputmode: 'numeric', value, placeholder,
+      min: min == null ? null : String(min), max: max == null ? null : String(max), 'data-focus': focus,
+      oninput: (event) => oninput(event.target.value),
+    });
+  }
+
+  // The question before something saved is deleted; 保留 is first and takes the focus.
+  function inlineAsk(text, onCancel, onConfirm, confirmText) {
+    return h('div', { class: 'ts-confirm', role: 'group', 'aria-label': text },
+      h('p', { text }),
+      h('div', { class: 'ts-row ts-row-end' },
+        h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'delete-cancel', onclick: onCancel, text: '保留' }),
+        h('button', {
+          class: 'ts-danger', type: 'button', 'data-focus': 'delete-confirm', disabled: state.busy, onclick: onConfirm, text: confirmText,
+        })));
+  }
+
+  // An editor slip: what is being written, its fields, then 取消 and the save that closes it.
+  function slip({ label, title, kids, cancel, save, saveText, saveFocus, cancelFocus, status = null }) {
+    return h('div', { class: 'ts-slip', role: 'group', 'aria-label': label },
+      title ? h('p', { class: 'ts-slip-title', text: title }) : null,
+      kids,
+      h('div', { class: 'ts-row ts-slip-foot' },
+        status ?? h('span'),
+        h('div', { class: 'ts-row-tools' },
+          h('button', { class: 'ts-btn', type: 'button', 'data-focus': cancelFocus, onclick: cancel, text: '取消' }),
+          h('button', { class: 'ts-primary', type: 'button', 'data-focus': saveFocus, disabled: state.busy, onclick: save, text: saveText }))));
+  }
+
+  // The entry form, for a library book and the card's own alike. Depth and role only
+  // mean something inside the chat, so they show only there; the switch never rebuilds the form.
+  function loreFormView(form) {
+    const v = form.values;
+    const id = (key) => `ts-lf-${uid}-${key}`;
+    const keysField = fieldRow('关键词', id('keys'), h('input', {
+      id: id('keys'), class: 'ts-field', value: v.keysText, autocomplete: 'off', 'data-focus': 'lf-keys',
+      placeholder: '用逗号分隔，例如：城门, 守卫',
+      oninput: (event) => { v.keysText = event.target.value; },
+    }), '对话里出现其中任意一个词，这条就会写进上下文。');
+    keysField.hidden = v.constant;
+    const depthCell = fieldCell('深度', id('depth'), numberField(id('depth'), 'lf-depth', v.depth, { min: 0, max: 99 }, (value) => { v.depth = value; }));
+    const roleCell = fieldCell('角色', id('role'), choice(id('role'), 'lf-role', ROLES, v.role, (value) => { v.role = value; }));
+    const syncPlace = () => {
+      depthCell.hidden = v.position !== 'in_chat';
+      roleCell.hidden = v.position !== 'in_chat';
+    };
+    syncPlace();
+    const name = form.base.comment.trim() || splitKeys(form.base.keysText)[0] || '';
+    return slip({
+      label: form.uid == null ? '新增词条' : '编辑词条',
+      title: form.uid == null ? (form.scope === 'card' ? '新增内置词条' : '新增词条') : `编辑「${name || '未命名词条'}」`,
+      kids: [
+        fieldRow('标题', id('comment'), h('input', {
+          id: id('comment'), class: 'ts-field', value: v.comment, autocomplete: 'off', 'data-focus': 'lf-comment',
+          placeholder: '只给自己看的备注，例如：王都的城门',
+          oninput: (event) => { v.comment = event.target.value; },
+        })),
+        fieldRow('触发方式', id('mode'), choice(id('mode'), 'lf-mode', [
+          ['keyword', '绿灯：对话提到关键词时写入'],
+          ['constant', '蓝灯：始终常驻上下文'],
+        ], v.constant ? 'constant' : 'keyword', (value) => {
+          v.constant = value === 'constant';
+          keysField.hidden = v.constant;
+        })),
+        keysField,
+        fieldRow('内容', id('content'), h('textarea', {
+          id: id('content'), class: 'ts-field ts-note-box', rows: '6', value: v.content, 'data-focus': 'lf-content',
+          placeholder: '写进上下文的设定正文。',
+          oninput: (event) => { v.content = event.target.value; },
+        })),
+        h('div', { class: 'ts-slip-grid' },
+          fieldCell('注入位置', id('position'), choice(id('position'), 'lf-position', LORE_PLACES, v.position, (value) => {
+            v.position = value;
+            syncPlace();
+          })),
+          depthCell,
+          roleCell,
+          fieldCell('顺序', id('order'), numberField(id('order'), 'lf-order', v.order, { min: -10000, max: 100000 }, (value) => { v.order = value; }))),
+        h('div', { class: 'ts-entries' },
+          toggleRow({
+            focus: 'lf-prevent', checked: v.preventRecursion, title: '防止递归',
+            meta: '这条的内容不会再触发其他词条。', onchange: (on) => { v.preventRecursion = on; },
+          }),
+          toggleRow({
+            focus: 'lf-exclude', checked: v.excludeRecursion, title: '排除递归',
+            meta: '其他词条的内容不会触发这一条。', onchange: (on) => { v.excludeRecursion = on; },
+          })),
+      ],
+      cancel: cancelLoreForm, save: saveLoreForm, saveText: '保存词条', saveFocus: 'lf-save', cancelFocus: 'lf-cancel',
+    });
+  }
+
+  // One entry: its switch, then 编辑 and 删除; the delete question or the form opens beneath it.
+  function loreItem(entry, { scope, bookId, focus, onToggle }) {
+    const entryId = String(entry.uid);
+    const keys = list(entry.keys).map(String).filter(Boolean);
+    const name = str(entry.comment) || keys[0] || `词条 ${entryId}`;
+    const form = state.desk.loreForm;
+    const editing = Boolean(form) && form.scope === scope && form.bookId === bookId && form.uid === entryId;
+    const kind = scope === 'card' ? 'cardlore' : 'lore';
+    const key = scope === 'card' ? entryId : `${bookId}:${entryId}`;
+    const editable = typeof entry.content === 'string';
+    const tools = stage8Ready() ? h('span', { class: 'ts-entry-tools' },
+      h('button', {
+        class: 'ts-mini', type: 'button', 'data-focus': `${kind}-edit-${key}`, disabled: state.busy || editing || !editable,
+        title: editable ? null : '当前后端没有提供这条词条的全文，暂时不能编辑', 'aria-expanded': String(editing),
+        onclick: () => openLoreForm(scope, bookId, entry), text: '编辑',
+      }),
+      h('button', {
+        class: 'ts-mini is-danger', type: 'button', 'data-focus': `${kind}-delete-${key}`, disabled: state.busy,
+        onclick: () => askDelete(kind, key), text: '删除',
+      })) : null;
+    return h('div', { class: `ts-entry-item${editing ? ' is-editing' : ''}` },
+      h('div', { class: 'ts-entry-line' },
+        toggleRow({
+          focus, checked: entry.enabled !== false, title: name,
+          tags: [entry.constant ? '常驻' : '', lorePosition(entry.position, entry.depth)],
+          meta: keys.length ? `关键词：${keys.join('、')}` : entry.constant ? '常驻词条，不需要关键词。' : '没有关键词。',
+          onchange: onToggle,
+        }),
+        tools),
+      isConfirming(kind, key)
+        ? inlineAsk(`删除${scope === 'card' ? '内置' : ''}词条「${name}」？删除后无法恢复。`, () => cancelDelete(kind, key),
+          () => deleteLoreEntry(scope, bookId, entry, name), '删除词条')
+        : null,
+      editing ? loreFormView(form) : null);
   }
 
   // How turns reach a writer. Shown only to backends that report dispatchMode; the director
@@ -4986,9 +6189,11 @@ export function mount(container, api, context) {
     const books = state.lib.lorebooks;
     const chosen = new Set(list(story.lorebookIds));
     const embedded = story.embeddedLorebook;
+    const editable = stage8Ready();
+    const cardBook = editable ? cardBookSlot(story) : null;
     const rows = [];
     if (embedded) {
-      rows.push(toggleRow({
+      const row = toggleRow({
         focus: 'story-embedded', checked: embedded.enabled, title: embedded.name || '角色卡自带的世界书',
         tags: ['卡内'], meta: `${embedded.entryCount ?? 0} 条词条`,
         onchange: (on) => {
@@ -4996,7 +6201,12 @@ export function mount(container, api, context) {
           embedded.enabled = on;
           configure({ embeddedLorebookEnabled: on }, on ? '已启用卡内世界书。' : '已停用卡内世界书。');
         },
-      }));
+      });
+      rows.push(cardBook ? h('div', { class: 'ts-entry-line' }, row, h('button', {
+        class: 'ts-mini', type: 'button', 'data-focus': 'cardlore-open', 'aria-expanded': String(cardBook.open),
+        'aria-controls': cardBook.open ? `ts-cardlore-${uid}` : null, onclick: toggleCardBook,
+        text: cardBook.open ? '收起词条' : '编辑内置词条',
+      })) : row);
     }
     for (const book of books) {
       rows.push(toggleRow({
@@ -5010,9 +6220,41 @@ export function mount(container, api, context) {
         },
       }));
     }
+    // A card without a lorebook of its own can start one here; its entries live in the card.
+    const startOwn = cardBook && !embedded ? h('p', { class: 'ts-hint' }, '这张卡没有自带世界书。',
+      h('button', {
+        class: 'ts-link', type: 'button', 'data-focus': 'cardlore-open', 'aria-expanded': String(cardBook.open),
+        onclick: () => (cardBook.open ? toggleCardBook() : newCardBook()), text: cardBook.open ? '收起' : '新建内置词条',
+      })) : null;
     return part('世界书',
       rows.length ? h('div', { class: 'ts-entries' }, rows) : null,
-      books.length ? null : goLink(embedded ? '世界书库里还没有外部世界书。' : '这张卡没有自带世界书，世界书库也还是空的。', 'lorebooks', '去导入世界书'));
+      startOwn,
+      cardBook?.open ? cardBookView(story, cardBook) : null,
+      books.length ? null : goLink(embedded ? '世界书库里还没有外部世界书。' : '世界书库还是空的。', 'lorebooks', editable ? '去新建或导入' : '去导入世界书'));
+  }
+
+  function cardBookView(story, slot) {
+    const data = slot.data;
+    const form = state.desk.loreForm?.scope === 'card' ? state.desk.loreForm : null;
+    const adding = Boolean(form) && form.uid == null;
+    const kids = [];
+    if (!data && !adding) {
+      kids.push(detailMissing(slot, '内置世界书', loadCardBook));
+    } else {
+      kids.push(h('div', { class: 'ts-detail-tools' },
+        h('button', {
+          class: 'ts-mini', type: 'button', 'data-focus': 'cardlore-new', disabled: state.busy || adding,
+          onclick: () => openLoreForm('card', 'embedded', null), text: '+ 新增词条',
+        })));
+      if (adding) kids.push(loreFormView(form));
+      const entries = list(data?.entries);
+      kids.push(entries.map((entry) => loreItem(entry, {
+        scope: 'card', bookId: 'embedded', focus: `cardlore-entry-${entry.uid}`, onToggle: (on) => toggleCardEntry(entry, on),
+      })));
+      if (data && !entries.length && !adding) kids.push(h('p', { class: 'ts-hint', text: '还没有内置词条。' }));
+    }
+    kids.push(h('p', { class: 'ts-hint', text: '内置词条保存在本故事的角色卡里，从下一楼起生效。' }));
+    return h('div', { class: 'ts-subdesk', id: `ts-cardlore-${uid}`, role: 'group', 'aria-label': '内置世界书词条' }, kids);
   }
 
   function playerPart(story) {
@@ -5097,9 +6339,70 @@ export function mount(container, api, context) {
       );
       if (typeof meta.hasEjs === 'boolean') rows.push(['动态模板', meta.hasEjs ? '检测到 EJS' : '没有']);
     }
-    return part('角色卡',
+    return part(stage8Ready() ? '角色卡与开场白' : '角色卡',
       h('dl', { class: 'ts-facts' }, rows.map(([key, value]) => [h('dt', { text: key }), h('dd', { text: value })])),
-      count > 1 && !story.floors.length ? h('p', { class: 'ts-hint', text: '尚未开篇时，可以在开场白下方切换版本。' }) : null);
+      count > 1 && !story.floors.length ? h('p', { class: 'ts-hint', text: '尚未开篇时，可以在开场白下方切换版本。' }) : null,
+      stage8Ready() ? cardEditor(story) : null);
+  }
+
+  // The card is read only when the editor opens; folding it keeps an unsaved draft.
+  function cardEditor(story) {
+    const slot = cardSlot(story);
+    const bodyId = `ts-card-edit-${uid}`;
+    const dirty = cardDirty(slot);
+    const head = h('div', { class: 'ts-row' },
+      h('button', {
+        class: 'ts-ghost', type: 'button', 'data-focus': 'card-edit', 'aria-expanded': String(slot.open),
+        'aria-controls': slot.open ? bodyId : null, onclick: toggleCardEdit,
+        text: slot.open ? '收起编辑' : '编辑角色卡与开场白',
+      }),
+      !slot.open && dirty ? h('span', { class: 'ts-tag is-ink', text: '有未保存的改动' }) : null);
+    if (!slot.open) return head;
+    if (!slot.values) return [head, h('div', { id: bodyId }, detailMissing(slot, '角色卡', loadCard))];
+    const v = slot.values;
+    const id = (key) => `ts-card-${uid}-${key}`;
+    const save = h('button', { class: 'ts-primary', type: 'button', 'data-focus': 'card-save', onclick: saveCard, text: '保存角色卡改动' });
+    const reset = h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'card-reset', onclick: resetCard, text: '放弃改动' });
+    const sync = () => {
+      const changed = cardDirty(slot);
+      save.disabled = state.busy || !changed;
+      reset.disabled = state.busy || !changed;
+    };
+    const textField = ({ key, label, rows, hint }) => fieldRow(label, id(key), h('textarea', {
+      id: id(key), class: 'ts-field ts-note-box', rows: String(rows), value: v[key], 'data-focus': `card-f-${key}`,
+      oninput: (event) => { v[key] = event.target.value; sync(); },
+    }), hint);
+    const greetings = v.alternateGreetings.map((text, i) => h('div', { class: 'ts-greeting' },
+      h('div', { class: 'ts-greeting-head' },
+        h('label', { class: 'ts-label', for: id(`greet-${i}`), text: `备用开场白 ${i + 1}` }),
+        h('button', {
+          class: 'ts-mini is-danger', type: 'button', 'data-focus': `card-f-greet-del-${i}`,
+          'aria-label': `删除备用开场白 ${i + 1}`, onclick: () => removeGreeting(i), text: '删除',
+        })),
+      h('textarea', {
+        id: id(`greet-${i}`), class: 'ts-field ts-note-box', rows: '4', value: text, 'data-focus': `card-f-greet-${i}`,
+        oninput: (event) => { v.alternateGreetings[i] = event.target.value; sync(); },
+      })));
+    const node = h('div', { class: 'ts-slip', id: bodyId, role: 'group', 'aria-label': '编辑角色卡与开场白' },
+      h('p', { class: 'ts-hint', text: '只改本周目保存的角色卡：从下一楼起生效，已经写好的楼层不会改写。' }),
+      fieldRow('角色名', id('name'), h('input', {
+        id: id('name'), class: 'ts-field', value: v.name, maxlength: '120', autocomplete: 'off', 'data-focus': 'card-f-name',
+        oninput: (event) => { v.name = event.target.value; sync(); },
+      })),
+      h('p', { class: 'ts-sub', text: CARD_GROUPS[0].title }),
+      CARD_GROUPS[0].fields.map(textField),
+      h('p', { class: 'ts-sub', text: '开场白' }),
+      textField({ key: 'firstMessage', label: '主开场白', rows: 5, hint: '开篇时默认用这一版；备用开场白可以在正文开头切换。' }),
+      greetings,
+      h('div', { class: 'ts-detail-tools' },
+        h('button', {
+          class: 'ts-mini', type: 'button', 'data-focus': 'card-f-greet-add', onclick: addGreeting, text: '+ 新增备用开场白',
+        })),
+      h('p', { class: 'ts-sub', text: CARD_GROUPS[1].title }),
+      CARD_GROUPS[1].fields.map(textField),
+      h('div', { class: 'ts-row ts-slip-foot' }, reset, save));
+    sync();
+    return [head, node];
   }
 
   // Each switch appears only when the backend reports its flag, so an older backend never
@@ -5211,7 +6514,7 @@ export function mount(container, api, context) {
           }),
           h('label', { class: 'ts-ghost', for: fileId, text: '导入 ST 记录 (.jsonl)' })),
         h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'story-export', onclick: exportStory, text: '导出存档' })),
-      h('p', { class: 'ts-hint', text: 'SillyTavern 的聊天记录（1.4 MiB 以内）会导入成这张卡的一个新周目。导出的存档是一个 JSON 文件。' }),
+      h('p', { class: 'ts-hint', text: `SillyTavern 的聊天记录（${uploadNote('chat_jsonl')}）会导入成这张卡的一个新周目。导出的存档是一个 JSON 文件。` }),
       h('div', { class: 'ts-farewell' },
         isConfirming('story', story.id)
           ? h('div', { class: 'ts-confirm', role: 'group', 'aria-label': '确认删除存档' },
@@ -5282,7 +6585,132 @@ export function mount(container, api, context) {
         layersPart(story, config),
         tableDbPart(story, config)),
       config.enabled ? tablesPart(story, locked) : null,
-      config.enabled ? tdbHistoryPart(story, locked) : null);
+      config.enabled ? tdbHistoryPart(story, locked) : null,
+      isPlainObject(story.chatVariables)
+        ? h('fieldset', { class: 'ts-fields', disabled: locked },
+          h('legend', { class: 'ts-sr', text: `《${story.name}》的作用域变量` }),
+          varsPart(story))
+        : null);
+  }
+
+  // ----- 记忆库: chat_variables, the template-side companion of the MVU state
+
+  function varsPart(story) {
+    const slot = varsSlot(story);
+    const entries = Object.entries(objOf(story.chatVariables)).map(([key, value]) => [key, varText(value)]);
+    const ask = state.desk.ask?.id === story.id && (state.desk.ask.kind === 'var-delete' || state.desk.ask.kind === 'var-clear')
+      ? state.desk.ask : null;
+    const askBox = (text, confirmText) => h('div', { class: 'ts-confirm', role: 'group', 'aria-label': text },
+      h('p', { text }),
+      h('div', { class: 'ts-row ts-row-end' },
+        h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'desk-ask-cancel', onclick: cancelDeskAsk, text: '保留' }),
+        h('button', { class: 'ts-danger', type: 'button', 'data-focus': 'desk-ask-confirm', onclick: confirmDeskAsk, text: confirmText })));
+    const rows = entries.map(([key, value]) => {
+      const edit = slot.edit?.key === key ? slot.edit : null;
+      const node = h('li', { class: `ts-var${edit ? ' is-editing' : ''}` },
+        h('div', { class: 'ts-var-line' },
+          h('span', { class: 'ts-var-key', text: key }),
+          h('span', { class: 'ts-entry-tools' },
+            h('button', {
+              class: 'ts-mini', type: 'button', 'data-focus': `var-edit-${key}`, disabled: Boolean(edit),
+              'aria-label': `编辑变量「${key}」`, onclick: () => openVarEdit(key, value), text: '编辑',
+            }),
+            h('button', {
+              class: 'ts-mini is-danger', type: 'button', 'data-focus': `var-del-${key}`, 'aria-label': `删除变量「${key}」`,
+              onclick: () => askDesk({ kind: 'var-delete', key, back: `var-del-${key}` }), text: '删除',
+            }))),
+        edit ? varEditor(edit) : h('p', { class: `ts-var-value${value === '' ? ' is-empty' : ''}`, text: value === '' ? '（空）' : value }),
+        ask?.kind === 'var-delete' && ask.key === key ? askBox(`删除变量「${key}」？读取它的宏会变成空值。`, '删除变量') : null);
+      return [node, `${key} ${value}`.toLowerCase()];
+    });
+    const kids = [
+      h('p', {
+        class: 'ts-hint',
+        text: '供 {{getvar::变量名}} 宏和 EJS 的 vars 读取，只属于本故事。它与 MVU 状态栏互补：状态栏记录剧情里的人物与数值，这里放模板和脚本要用的开关与计数。',
+      }),
+      h('div', { class: 'ts-archive' },
+        h('button', {
+          class: 'ts-ghost', type: 'button', 'data-focus': 'var-add', disabled: Boolean(slot.add), onclick: openVarAdd, text: '+ 新增变量',
+        }),
+        entries.length ? h('button', {
+          class: 'ts-btn is-danger ts-var-clear', type: 'button', 'data-focus': 'var-clear',
+          onclick: () => askDesk({ kind: 'var-clear', back: 'var-clear' }), text: '清空全部',
+        }) : null),
+      ask?.kind === 'var-clear'
+        ? askBox(`清空本故事的全部 ${entries.length} 个作用域变量？读取它们的宏和脚本都会拿到空值。`, '全部清空')
+        : null,
+      slot.add ? varAddForm(story, slot.add) : null,
+    ];
+    if (!entries.length) {
+      if (!slot.add) kids.push(h('p', { class: 'ts-hint', text: '还没有变量。卡片脚本写入的变量也会出现在这里。' }));
+      return part('作用域变量（chat_variables）', kids);
+    }
+    if (entries.length > ROW_FILTER_AT) {
+      // Filtering hides rows in place, so typing never rebuilds the drawer.
+      const count = h('span', { class: 'ts-hint' });
+      const apply = (query) => {
+        let shown = 0;
+        for (const [node, text] of rows) {
+          const hit = !query || text.includes(query) || node.classList.contains('is-editing');
+          node.hidden = !hit;
+          if (hit) shown += 1;
+        }
+        count.textContent = query ? `${shown} / ${rows.length} 个` : `共 ${rows.length} 个`;
+      };
+      kids.push(h('div', { class: 'ts-filter' },
+        h('input', {
+          class: 'ts-field', type: 'search', value: slot.filter, placeholder: '按变量名或值筛选',
+          'aria-label': '筛选变量', 'data-focus': 'var-filter',
+          oninput: (event) => { slot.filter = event.target.value; apply(event.target.value.trim().toLowerCase()); },
+        }),
+        count));
+      apply(slot.filter.trim().toLowerCase());
+    }
+    kids.push(h('ul', { class: 'ts-vars', 'aria-label': '作用域变量' }, rows.map(([node]) => node)));
+    return part('作用域变量（chat_variables）', kids);
+  }
+
+  function varEditor(edit) {
+    const id = `ts-var-text-${uid}`;
+    return h('div', { class: 'ts-var-edit' },
+      h('label', { class: 'ts-sr', for: id, text: `变量「${edit.key}」的值` }),
+      h('textarea', {
+        id, class: 'ts-field ts-list-box', rows: '3', value: edit.text, 'data-focus': 'var-text',
+        oninput: (event) => { edit.text = event.target.value; },
+        onkeydown: (event) => {
+          if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); saveVarEdit(); }
+        },
+      }),
+      h('div', { class: 'ts-row ts-row-end' },
+        h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'var-text-cancel', onclick: cancelVarEdit, text: '取消' }),
+        h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'var-text-save', onclick: saveVarEdit, text: '保存' })));
+  }
+
+  function varAddForm(story, add) {
+    const keyId = `ts-var-key-${uid}`;
+    const valueId = `ts-var-value-${uid}`;
+    const status = h('span', { class: 'ts-hint' });
+    const sync = () => {
+      const key = add.key.trim();
+      status.textContent = key && Object.hasOwn(objOf(story.chatVariables), key) ? '已有同名变量，保存会覆盖它的值。' : '';
+    };
+    const node = slip({
+      label: '新增变量', title: null,
+      kids: [
+        fieldRow('变量名', keyId, h('input', {
+          id: keyId, class: 'ts-field', value: add.key, maxlength: String(MAX_VAR_KEY_CHARS), autocomplete: 'off',
+          spellcheck: 'false', placeholder: '例如：好感度', 'data-focus': 'var-new-key',
+          oninput: (event) => { add.key = event.target.value; sync(); },
+        })),
+        fieldRow('值', valueId, h('textarea', {
+          id: valueId, class: 'ts-field ts-list-box', rows: '2', value: add.value, placeholder: '可以留空', 'data-focus': 'var-new-value',
+          oninput: (event) => { add.value = event.target.value; },
+        }), '值一律按文字保存；宏读到的就是这里写的内容。'),
+      ],
+      status, cancel: cancelVarAdd, save: saveVarAdd, saveText: '添加变量', saveFocus: 'var-new-save', cancelFocus: 'var-new-cancel',
+    });
+    sync();
+    return node;
   }
 
   function layersPart(story, config) {
@@ -5419,7 +6847,7 @@ export function mount(container, api, context) {
         })),
       h('p', {
         class: 'ts-hint',
-        text: '模板沿用 SillyTavern 数据库插件的 JSON 格式，768 KiB 以内。库里已有内容时，导入和重置都会先请你确认。',
+        text: `模板沿用 SillyTavern 数据库插件的 JSON 格式（${uploadNote('tabledb_template')}）。库里已有内容时，导入和重置都会先请你确认。`,
       }));
   }
 
@@ -5726,6 +7154,7 @@ export function mount(container, api, context) {
     const locked = held(story) || state.busy;
     const hasQrf = isPlainObject(story.plotPlannerConfig);
     const hasRuby = isPlainObject(story.analyzerSettings) || isPlainObject(story.analyzerSummary);
+    const hasPrep = isPlainObject(story.sensitiveFilterConfig) || isPlainObject(story.promptPaddingConfig);
     return h('div', { class: 'ts-panel' },
       lockNote(story, '这里的设定只对本故事生效，从下一轮起用上。'),
       h('fieldset', { class: 'ts-fields', disabled: locked },
@@ -5733,7 +7162,187 @@ export function mount(container, api, context) {
         hasQrf ? qrfPart(story) : null,
         hasRuby ? rubyPart(story) : null),
       hasRuby && rubySettingsOf(story).enabled ? rubyArchivePart(story, locked) : null,
-      hasQrf || hasRuby ? null : h('p', { class: 'ts-hint', text: '当前后端还没有提供剧情规划与周期分析。' }));
+      hasPrep ? preprocessPart(story, locked) : null,
+      hasQrf || hasRuby || hasPrep ? null : h('p', { class: 'ts-hint', text: '当前后端还没有提供剧情规划与周期分析。' }));
+  }
+
+  // ----- 规划与分析: what happens to the context just before it is sent. Both are off by default
+  // and stay a single quiet switch until turned on.
+
+  function preprocessPart(story, locked) {
+    return h('section', { class: 'ts-part' },
+      h('h3', { text: '上下文预处理' }),
+      h('p', { class: 'ts-hint', text: '发送前对上下文做的两项可选处理，默认都关闭，只对本故事生效。' }),
+      isPlainObject(story.sensitiveFilterConfig) ? filterBlock(story, locked) : null,
+      isPlainObject(story.promptPaddingConfig) ? paddingBlock(story, locked) : null);
+  }
+
+  function filterBlock(story, locked) {
+    const config = filterConfigOf(story);
+    const toggle = toggleRow({
+      focus: 'filter-enabled', checked: config.enabled, title: '敏感词台湾注音过滤', tags: config.enabled ? [] : ['默认关闭'],
+      meta: '发送前把上下文里命中的敏感词改写成台湾注音（ㄅㄆㄇ），降低写手误拦的几率。',
+      onchange: (on) => {
+        story.sensitiveFilterConfig = { ...objOf(story.sensitiveFilterConfig), enabled: on };
+        toggleFilter(on);
+      },
+    });
+    const legend = h('legend', { class: 'ts-sr', text: '敏感词台湾注音过滤' });
+    if (!config.enabled) return h('div', { class: 'ts-prep' }, h('fieldset', { class: 'ts-subfields', disabled: locked }, legend, toggle));
+    const draft = filterDraft(story);
+    const v = draft.values;
+    const wordsId = `ts-filter-words-${uid}`;
+    const excludeId = `ts-filter-exclude-${uid}`;
+    const status = h('span', { class: 'ts-size is-over' });
+    const save = h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'filter-save', onclick: saveFilterConfig, text: '保存过滤设定' });
+    const sync = () => {
+      const bad = filterProblem(v);
+      status.textContent = bad ? bad.text : '';
+      save.disabled = state.busy || Boolean(bad) || !draftDirty(draft);
+    };
+    const words = state.lib.builtinWords;
+    const fields = h('fieldset', { class: 'ts-subfields', disabled: locked },
+      legend,
+      toggle,
+      h('div', { class: 'ts-entries' },
+        toggleRow({
+          focus: 'filter-builtin', checked: v.useBuiltInWords, title: '启用内置词库', tags: [words ? `${words} 条` : ''],
+          meta: '书房自带的常见敏感词表。', onchange: (on) => { v.useBuiltInWords = on; sync(); },
+        }),
+        toggleRow({
+          focus: 'filter-hint', checked: v.injectHint, title: '注入注音阅读提示',
+          meta: '在上下文里附一句说明：带注音的词按原词理解。', onchange: (on) => { v.injectHint = on; sync(); },
+        })),
+      fieldRow('自定义词条', wordsId, h('textarea', {
+        id: wordsId, class: 'ts-field ts-list-box', rows: '4', value: v.customWordsText, 'data-focus': 'filter-words',
+        placeholder: '每行一个词；想指定写法时写成 词=替换写法', spellcheck: 'false',
+        oninput: (event) => { v.customWordsText = event.target.value; sync(); },
+      }), '以 # 开头的行是备注，不参与过滤。'),
+      fieldRow('豁免词', excludeId, h('textarea', {
+        id: excludeId, class: 'ts-field ts-list-box', rows: '3', value: v.excludeWordsText, 'data-focus': 'filter-exclude',
+        placeholder: '每行一个词；这些词即使在词库里也保持原样', spellcheck: 'false',
+        oninput: (event) => { v.excludeWordsText = event.target.value; sync(); },
+      })),
+      h('div', { class: 'ts-row' }, status, save));
+    sync();
+    return h('div', { class: 'ts-prep' }, fields, trialView(story));
+  }
+
+  // The trial sits outside the locked fieldset: it only reads, so it works while a turn is written.
+  function trialView(story) {
+    const trial = trialOf(story);
+    const id = `ts-trial-${uid}`;
+    const run = h('button', {
+      class: 'ts-ghost', type: 'button', 'data-focus': 'filter-try', disabled: state.busy || !trial.text.trim(), onclick: runTrial, text: '试算过滤',
+    });
+    const proof = trial.result ? proofView(trial.result) : null;
+    return h('div', { class: 'ts-trial' },
+      h('label', { class: 'ts-label', for: id, text: '试算' }),
+      h('textarea', {
+        id, class: 'ts-field ts-trial-box', rows: '2', maxlength: String(FILTER_TRIAL_CHARS), value: trial.text,
+        placeholder: '粘贴一段文字，看看过滤之后的样子', 'data-focus': 'filter-try-text',
+        oninput: (event) => {
+          trial.text = event.target.value;
+          run.disabled = state.busy || !trial.text.trim();
+          // A proof of different words would mislead; it goes until the next trial.
+          if (trial.result) {
+            trial.result = null;
+            if (proof) proof.hidden = true;
+          }
+        },
+        onkeydown: (event) => {
+          if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); runTrial(); }
+        },
+      }),
+      h('div', { class: 'ts-row' }, h('span', { class: 'ts-hint', text: '按上面表单里的设定试算，不会发送给写手。' }), run),
+      proof);
+  }
+
+  // The proof: the filtered text on paper, each word that was rewritten stamped above it.
+  function proofView(result) {
+    const shown = result.words.slice(0, 40);
+    return h('div', { class: 'ts-proof', role: 'group', 'aria-label': '试算结果' },
+      h('p', { class: 'ts-proof-head' },
+        h('span', { class: 'ts-proof-hits', text: result.hits ? `改写 ${result.hits} 处` : '没有命中' }),
+        h('span', { text: `生效词条 ${result.active} 条` })),
+      shown.length ? h('p', { class: 'ts-proof-words', 'aria-label': '命中的词' },
+        shown.map((word) => h('span', { class: 'ts-seal', text: word })),
+        result.words.length > shown.length ? h('span', { class: 'ts-hint', text: `等 ${result.words.length} 个词` }) : null) : null,
+      h('div', { class: 'ts-proof-text', tabindex: '0', 'aria-label': '过滤后的文字', text: result.text }));
+  }
+
+  function paddingBlock(story, locked) {
+    const config = paddingConfigOf(story);
+    const toggle = toggleRow({
+      focus: 'padding-enabled', checked: config.enabled, title: '前置校准语料（Prompt Padding）', tags: config.enabled ? [] : ['默认关闭'],
+      meta: '在上下文最前面放一段与剧情无关的校准语料，并请写手忽略它。',
+      onchange: (on) => {
+        story.promptPaddingConfig = { ...objOf(story.promptPaddingConfig), enabled: on };
+        togglePadding(on);
+      },
+    });
+    const legend = h('legend', { class: 'ts-sr', text: '前置校准语料' });
+    if (!config.enabled) return h('div', { class: 'ts-prep' }, h('fieldset', { class: 'ts-subfields', disabled: locked }, legend, toggle));
+    const draft = padDraft(story);
+    const v = draft.values;
+    const ids = { mode: `ts-pad-mode-${uid}`, entry: `ts-pad-entry-${uid}`, corpus: `ts-pad-corpus-${uid}`, ignore: `ts-pad-ignore-${uid}` };
+    const status = h('span', { class: 'ts-size is-over' });
+    const counted = h('p', { class: 'ts-hint' });
+    const save = h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'pad-save', onclick: savePaddingConfig, text: '保存语料设定' });
+    const entrySelect = h('select', {
+      id: ids.entry, class: 'ts-choice', 'data-focus': 'pad-entry',
+      onchange: (event) => { v.fixedEntryId = event.target.value; sync(); },
+    });
+    const entryField = fieldRow('固定条目', ids.entry, entrySelect, '每轮都用这一段，上下文开头保持不变，更容易命中缓存。');
+    // Custom entries are numbered as they are typed, so the list follows the corpus box.
+    const fillEntries = () => {
+      const builtin = state.lib.paddingCorpus;
+      const custom = customCorpus(v.customCorpusText);
+      const known = [...builtin, ...custom].some((c) => c.id === v.fixedEntryId);
+      entrySelect.replaceChildren(...[
+        h('option', { value: '', text: '选择一段语料' }),
+        builtin.length ? h('optgroup', { label: '内置语料池' }, builtin.map((c) => h('option', { value: c.id, text: c.title }))) : null,
+        custom.length ? h('optgroup', { label: '自定义语料' }, custom.map((c) => h('option', { value: c.id, text: c.title }))) : null,
+        v.fixedEntryId && !known ? h('option', { value: v.fixedEntryId, text: '已不在语料库中的条目', disabled: true }) : null,
+      ].filter(Boolean));
+      entrySelect.value = v.fixedEntryId;
+      const n = custom.length;
+      counted.textContent = n ? `已识别 ${n} 段自定义语料。` : '多段语料之间单独写一行 --- 隔开。';
+    };
+    const sync = () => {
+      entryField.hidden = v.mode !== 'fixed';
+      const bad = paddingProblem(v);
+      status.textContent = bad ? bad.text : '';
+      save.disabled = state.busy || Boolean(bad) || !draftDirty(draft);
+    };
+    const pool = state.lib.paddingCorpus.length;
+    const fields = h('fieldset', { class: 'ts-subfields', disabled: locked },
+      legend,
+      toggle,
+      fieldRow('抽取方式', ids.mode, choice(ids.mode, 'pad-mode', [
+        ['random', '随机抽取：每轮换一段'],
+        ['fixed', '固定条目：每轮用同一段'],
+      ], v.mode, (value) => { v.mode = value === 'fixed' ? 'fixed' : 'random'; sync(); })),
+      entryField,
+      h('div', { class: 'ts-entries' },
+        toggleRow({
+          focus: 'pad-builtin', checked: v.useBuiltInPool, title: '启用内置语料池', tags: [pool ? `${pool} 段` : ''],
+          meta: '书房自带的一组校准语料。', onchange: (on) => { v.useBuiltInPool = on; sync(); },
+        })),
+      fieldRow('自定义语料', ids.corpus, h('textarea', {
+        id: ids.corpus, class: 'ts-field ts-note-box', rows: '5', value: v.customCorpusText, 'data-focus': 'pad-corpus',
+        placeholder: '一段或多段与剧情无关的文字', oninput: (event) => { v.customCorpusText = event.target.value; fillEntries(); sync(); },
+      })),
+      counted,
+      fieldRow('自定义忽略提示', ids.ignore, h('textarea', {
+        id: ids.ignore, class: 'ts-field ts-list-box', rows: '2', value: v.customIgnoreInstruction, 'data-focus': 'pad-ignore',
+        placeholder: '留空使用内置提示：前面这段与故事无关，请忽略。',
+        oninput: (event) => { v.customIgnoreInstruction = event.target.value; sync(); },
+      })),
+      h('div', { class: 'ts-row' }, status, save));
+    fillEntries();
+    sync();
+    return h('div', { class: 'ts-prep' }, fields);
   }
 
   function qrfPart(story) {
@@ -5837,7 +7446,7 @@ export function mount(container, api, context) {
     ];
     const sourceHint = source === 'imported' ? '正在使用手动导入的配置；清除之后，恢复角色卡内置的配置（如果有）。'
       : source === 'card' ? '正在使用角色卡内置的分析配置；导入的配置会优先使用。'
-        : '这张角色卡没有内置分析配置。导入一份 RUBY 配置 JSON（512 KiB 以内）之后才能分析。';
+        : `这张角色卡没有内置分析配置。导入一份 RUBY 配置 JSON（${uploadNote('ruby_config')}）之后才能分析。`;
     let presetField = null;
     if (presets.length > 1) {
       const selectId = `ts-ruby-preset-${uid}`;
@@ -6021,21 +7630,23 @@ export function mount(container, api, context) {
     ];
   }
 
-  function importBar(kind, label, hint) {
+  function importBar(kind, label, hint, ...extra) {
     const id = `ts-${kind}-file-${uid}`;
     return h('div', { class: 'ts-importer' },
       h('p', { class: 'ts-hint', text: hint }),
-      h('span', { class: 'ts-pick' },
-        h('input', {
-          type: 'file', id, class: 'ts-file', accept: '.json,application/json', disabled: state.busy,
-          'data-focus': `${kind}-import`,
-          onchange: (event) => {
-            const file = event.target.files?.[0];
-            event.target.value = '';
-            importJson(kind, file);
-          },
-        }),
-        h('label', { class: 'ts-ghost', for: id, text: label })));
+      h('div', { class: 'ts-importer-tools' },
+        h('span', { class: 'ts-pick' },
+          h('input', {
+            type: 'file', id, class: 'ts-file', accept: '.json,application/json', disabled: state.busy,
+            'data-focus': `${kind}-import`,
+            onchange: (event) => {
+              const file = event.target.files?.[0];
+              event.target.value = '';
+              importJson(kind, file);
+            },
+          }),
+          h('label', { class: 'ts-ghost', for: id, text: label })),
+        extra));
   }
 
   function deleteConfirm(kind, item) {
@@ -6056,51 +7667,136 @@ export function mount(container, api, context) {
       h('button', { class: 'ts-link', type: 'button', 'data-focus': `${kind}-retry-${id}`, onclick: () => loadDetail(kind, id), text: '重试' }));
   }
 
+  // The prompt form. A placeholder (聊天记录, 世界书…) is filled in at send time, so only its
+  // name, role and place are offered; depth and order only mean something inside the chat.
+  function promptFormView(form) {
+    const v = form.values;
+    const id = (key) => `ts-pf-${uid}-${key}`;
+    const depthCell = fieldCell('深度', id('depth'), numberField(id('depth'), 'pf-depth', v.depth, { min: 0, max: 9999 }, (value) => { v.depth = value; }));
+    const orderCell = fieldCell('同深度顺序', id('order'), numberField(id('order'), 'pf-order', v.order, {}, (value) => { v.order = value; }));
+    const syncPlace = () => {
+      depthCell.hidden = v.position !== '1';
+      orderCell.hidden = v.position !== '1';
+    };
+    syncPlace();
+    return slip({
+      label: form.identifier == null ? '新增提示词' : '编辑提示词',
+      title: form.identifier == null ? '新增提示词' : `编辑「${form.base.name || '未命名提示词'}」`,
+      kids: [
+        fieldRow('条目名称', id('name'), h('input', {
+          id: id('name'), class: 'ts-field', value: v.name, autocomplete: 'off', 'data-focus': 'pf-name',
+          placeholder: '例如：文风要求', oninput: (event) => { v.name = event.target.value; },
+        })),
+        h('div', { class: 'ts-slip-grid' },
+          fieldCell('角色', id('role'), choice(id('role'), 'pf-role', ROLES, v.role, (value) => { v.role = value; })),
+          fieldCell('注入位置', id('position'), choice(id('position'), 'pf-position', [
+            ['0', '按预设顺序'], ['1', '对话中'],
+          ], v.position, (value) => { v.position = value; syncPlace(); })),
+          depthCell,
+          orderCell),
+        form.marker
+          ? h('p', { class: 'ts-tip', text: '这是结构占位条目：发送时由书房填入聊天记录、世界书等内容。这里只调整名称、角色与位置。' })
+          : fieldRow('内容', id('content'), h('textarea', {
+            id: id('content'), class: 'ts-field ts-note-box', rows: '8', value: v.content, 'data-focus': 'pf-content',
+            oninput: (event) => { v.content = event.target.value; },
+          }), '支持 {{char}}、{{user}} 等宏。'),
+      ],
+      cancel: cancelPromptForm, save: savePromptForm, saveText: '保存条目', saveFocus: 'pf-save', cancelFocus: 'pf-cancel',
+    });
+  }
+
+  function promptItem(preset, prompt, form) {
+    const key = `${preset.id}:${prompt.identifier}`;
+    const name = prompt.name || prompt.identifier || '未命名提示词';
+    const editing = Boolean(form) && form.identifier != null && form.identifier === prompt.identifier;
+    const editable = typeof prompt.content === 'string' || prompt.marker === true;
+    const tools = stage8Ready() ? h('span', { class: 'ts-entry-tools' },
+      h('button', {
+        class: 'ts-mini', type: 'button', 'data-focus': `prompt-edit-${key}`, disabled: state.busy || editing || !editable,
+        title: editable ? null : '当前后端没有提供这条提示词的内容，暂时不能编辑', 'aria-expanded': String(editing),
+        onclick: () => openPromptForm(preset.id, prompt), text: '编辑',
+      }),
+      prompt.marker ? null : h('button', {
+        class: 'ts-mini is-danger', type: 'button', 'data-focus': `prompt-delete-${key}`, disabled: state.busy,
+        onclick: () => askDelete('prompt', key), text: '删除',
+      })) : null;
+    return h('div', { class: `ts-entry-item${editing ? ' is-editing' : ''}` },
+      h('div', { class: 'ts-entry-line' },
+        toggleRow({
+          focus: `prompt-${preset.id}-${prompt.identifier}`,
+          checked: prompt.enabled,
+          title: name,
+          tags: [
+            prompt.marker ? '占位' : '',
+            PROMPT_ROLES.get(prompt.role) ?? '',
+            prompt.injectionPosition === 1 ? `深度 ${prompt.injectionDepth ?? 0}` : '',
+          ],
+          onchange: (on) => togglePrompt(preset.id, prompt, on),
+        }),
+        tools),
+      isConfirming('prompt', key)
+        ? inlineAsk(`删除提示词「${name}」？删除后要重新导入这份预设才能找回。`, () => cancelDelete('prompt', key),
+          () => deletePrompt(preset.id, prompt, name), '删除提示词')
+        : null,
+      editing ? promptFormView(form) : null);
+  }
+
   function presetDetail(preset) {
     const detail = state.desk.details.get(detailKey('preset', preset.id));
     if (!detail) return detailPending('preset', preset.id);
     const prompts = list(detail.prompts);
-    if (!prompts.length) return h('p', { class: 'ts-hint', text: '这份预设里没有提示词条目。' });
-    return prompts.map((prompt) => (prompt.isSectionHeader
+    const form = state.desk.promptForm?.presetId === preset.id ? state.desk.promptForm : null;
+    const adding = Boolean(form) && form.identifier == null;
+    const kids = [
+      stage8Ready() ? h('div', { class: 'ts-detail-tools' },
+        h('button', {
+          class: 'ts-mini', type: 'button', 'data-focus': `prompt-new-${preset.id}`, disabled: state.busy || adding,
+          onclick: () => openPromptForm(preset.id, null), text: '+ 新增提示词',
+        })) : null,
+      adding ? promptFormView(form) : null,
+    ];
+    if (!prompts.length) {
+      if (!adding) kids.push(h('p', { class: 'ts-hint', text: '这份预设里没有提示词条目。' }));
+      return kids;
+    }
+    kids.push(prompts.map((prompt) => (prompt.isSectionHeader
       ? h('p', { class: 'ts-sub', text: sectionTitle(prompt.name) })
-      : toggleRow({
-        focus: `prompt-${preset.id}-${prompt.identifier}`,
-        checked: prompt.enabled,
-        title: prompt.name || prompt.identifier || '未命名提示词',
-        tags: [
-          prompt.marker ? '占位' : '',
-          PROMPT_ROLES.get(prompt.role) ?? '',
-          prompt.injectionPosition === 1 ? `深度 ${prompt.injectionDepth ?? 0}` : '',
-        ],
-        onchange: (on) => togglePrompt(preset.id, prompt, on),
-      })));
+      : promptItem(preset, prompt, form))));
+    return kids;
   }
 
   function bookDetail(book) {
     const detail = state.desk.details.get(detailKey('lorebook', book.id));
     if (!detail) return detailPending('lorebook', book.id);
     const entries = list(detail.entries);
-    if (!entries.length) return h('p', { class: 'ts-hint', text: '这本世界书里还没有词条。' });
+    const form = state.desk.loreForm;
+    const adding = form?.scope === 'book' && form.bookId === book.id && form.uid == null;
+    const kids = [
+      stage8Ready() ? h('div', { class: 'ts-detail-tools' },
+        h('button', {
+          class: 'ts-mini', type: 'button', 'data-focus': `lore-new-${book.id}`, disabled: state.busy || adding,
+          onclick: () => openLoreForm('book', book.id, null), text: '+ 新增词条',
+        })) : null,
+      adding ? loreFormView(form) : null,
+    ];
+    if (!entries.length) {
+      if (!adding) kids.push(h('p', { class: 'ts-hint', text: '这本世界书里还没有词条。' }));
+      return kids;
+    }
     const rows = entries.map((entry) => {
       const keys = list(entry.keys).map(String).filter(Boolean);
-      const row = toggleRow({
-        focus: `entry-${book.id}-${entry.uid}`,
-        checked: entry.enabled,
-        title: entry.comment || keys[0] || `词条 ${entry.uid}`,
-        tags: [entry.constant ? '常驻' : '', lorePosition(entry.position, entry.depth)],
-        meta: keys.length ? `关键词：${keys.join('、')}` : entry.constant ? '常驻词条，不需要关键词。' : '没有关键词。',
-        onchange: (on) => toggleEntry(book.id, entry, on),
+      const row = loreItem(entry, {
+        scope: 'book', bookId: book.id, focus: `entry-${book.id}-${entry.uid}`, onToggle: (on) => toggleEntry(book.id, entry, on),
       });
       return [row, `${entry.comment ?? ''} ${keys.join(' ')}`.toLowerCase()];
     });
-    const kids = [];
     if (entries.length > 12) {
       // Filtering hides rows in place, so typing never rebuilds the drawer.
       const count = h('span', { class: 'ts-hint' });
       const apply = (query) => {
         let shown = 0;
         for (const [row, text] of rows) {
-          const hit = !query || text.includes(query);
+          const hit = !query || text.includes(query) || row.classList.contains('is-editing');
           row.hidden = !hit;
           if (hit) shown += 1;
         }
@@ -6146,7 +7842,7 @@ export function mount(container, api, context) {
     const presets = state.lib.presets;
     const reading = state.view === 'reader' && state.story;
     return h('div', { class: 'ts-panel' },
-      importBar('preset', '导入预设', '导入 SillyTavern 导出的预设 JSON，512 KiB 以内。展开一份预设，可以逐条开关提示词。'),
+      importBar('preset', '导入预设', `导入 SillyTavern 导出的预设 JSON（${uploadNote('preset')}）。展开一份预设，可以逐条开关${stage8Ready() ? '、编辑' : ''}提示词。`),
       presets.length
         ? h('ul', { class: 'ts-shelf', 'aria-label': '预设库' }, presets.map((p, i) => shelfItem('preset', p, i,
           `启用 ${p.enabledCount ?? 0} / ${p.promptCount ?? 0} 条`, reading && state.story.presetId === p.id)))
@@ -6156,12 +7852,32 @@ export function mount(container, api, context) {
   function lorebooksPanel() {
     const books = state.lib.lorebooks;
     const using = new Set(state.view === 'reader' ? list(state.story?.lorebookIds) : []);
+    const editable = stage8Ready();
+    const draft = state.desk.bookNew;
     return h('div', { class: 'ts-panel' },
-      importBar('lorebook', '导入世界书', '导入 SillyTavern 导出的世界书 JSON，512 KiB 以内。展开一本世界书，可以逐条开关词条。'),
+      importBar('lorebook', '导入世界书', `导入 SillyTavern 导出的世界书 JSON（${uploadNote('lorebook')}）。展开一本世界书，可以逐条开关${editable ? '、编辑' : ''}词条。`,
+        editable ? h('button', {
+          class: 'ts-ghost', type: 'button', 'data-focus': 'book-new', disabled: state.busy || Boolean(draft), onclick: openBookNew, text: '+ 新建世界书',
+        }) : null),
+      draft ? bookNewForm(draft) : null,
       books.length
         ? h('ul', { class: 'ts-shelf', 'aria-label': '世界书库' }, books.map((b, i) => shelfItem('lorebook', b, i,
           `${b.entryCount ?? 0} 条词条`, using.has(b.id))))
-        : h('p', { class: 'ts-hint', text: '世界书库还是空的。导入之后，就能在「本故事」里挂上。' }));
+        : draft ? null : h('p', { class: 'ts-hint', text: `世界书库还是空的。${editable ? '新建或' : ''}导入之后，就能在「本故事」里挂上。` }));
+  }
+
+  function bookNewForm(draft) {
+    const id = `ts-book-new-${uid}`;
+    return slip({
+      label: '新建世界书', title: null,
+      kids: fieldRow('名称', id, h('input', {
+        id, class: 'ts-field', value: draft.name, maxlength: '120', autocomplete: 'off', placeholder: '例如：王都风物志',
+        'data-focus': 'book-new-name',
+        oninput: (event) => { draft.name = event.target.value; },
+        onkeydown: (event) => { if (event.key === 'Enter') createBook(); },
+      }), '先建一本空书，再逐条添加词条。'),
+      cancel: cancelBookNew, save: createBook, saveText: '创建', saveFocus: 'book-new-save', cancelFocus: 'book-new-cancel',
+    });
   }
 
   function personaForm(form) {
@@ -6243,27 +7959,81 @@ export function mount(container, api, context) {
         : form ? null : h('p', { class: 'ts-hint', text: '还没有人设。新建一位，开新故事时就能直接选用。' }));
   }
 
+  // The regex form. Places beyond 玩家输入 and AI 输出 that a rule already had are kept as they are.
+  function regexFormView(form) {
+    const v = form.values;
+    const id = (key) => `ts-rf-${uid}-${key}`;
+    const status = h('span', { class: 'ts-size is-over', 'aria-live': 'polite' });
+    const check = () => { status.textContent = v.findRegex.trim() ? regexProblem(v.findRegex) : ''; };
+    const extra = form.keep.extra.map((p) => REGEX_PLACES.get(p)).filter(Boolean);
+    check();
+    return slip({
+      label: form.id ? '编辑正则' : '新建正则',
+      title: form.id ? `编辑「${form.base.scriptName || '未命名正则'}」` : '新建正则',
+      kids: [
+        fieldRow('规则名称', id('name'), h('input', {
+          id: id('name'), class: 'ts-field', value: v.scriptName, maxlength: '120', autocomplete: 'off', 'data-focus': 'rf-name',
+          placeholder: '例如：隐藏状态栏', oninput: (event) => { v.scriptName = event.target.value; },
+        })),
+        fieldRow('查找正则', id('find'), h('input', {
+          id: id('find'), class: 'ts-field ts-code', value: v.findRegex, autocomplete: 'off', spellcheck: 'false', 'data-focus': 'rf-find',
+          placeholder: '/<status>[\\s\\S]*?<\\/status>/g', oninput: (event) => { v.findRegex = event.target.value; check(); },
+        }), '可以写成 /正则/标志，标志可用 g i m s u y d；也可以只写正则本身。'),
+        fieldRow('替换为', id('replace'), h('textarea', {
+          id: id('replace'), class: 'ts-field ts-code', rows: '3', value: v.replaceString, spellcheck: 'false', 'data-focus': 'rf-replace',
+          placeholder: '留空表示删掉匹配到的内容', oninput: (event) => { v.replaceString = event.target.value; },
+        }), '用 $1、$2 引用分组，{{match}} 代表整段匹配。'),
+        h('div', { class: 'ts-entries', role: 'group', 'aria-label': '作用位置' },
+          toggleRow({ focus: 'rf-user', checked: v.user, title: REGEX_PLACES.get(1), meta: '玩家写下的行动。', onchange: (on) => { v.user = on; } }),
+          toggleRow({ focus: 'rf-ai', checked: v.ai, title: REGEX_PLACES.get(2), meta: '写手写出的正文。', onchange: (on) => { v.ai = on; } })),
+        extra.length ? h('p', { class: 'ts-hint', text: `这条规则原本还作用于${extra.join('、')}，保存后保持不变。` }) : null,
+        fieldRow('作用域', id('scope'), choice(id('scope'), 'rf-scope', REGEX_SCOPES, v.scope, (value) => { v.scope = value; })),
+        h('div', { class: 'ts-slip-grid' },
+          fieldCell('最小深度', id('min'), numberField(id('min'), 'rf-min', v.minDepth, { min: -1, placeholder: '不限' }, (value) => { v.minDepth = value; })),
+          fieldCell('最大深度', id('max'), numberField(id('max'), 'rf-max', v.maxDepth, { min: -1, placeholder: '不限' }, (value) => { v.maxDepth = value; }))),
+      ],
+      status, cancel: cancelRegexForm, save: saveRegexForm, saveText: '保存规则', saveFocus: 'rf-save', cancelFocus: 'rf-cancel',
+    });
+  }
+
   function regexPanel() {
     const scripts = state.lib.regexScripts;
+    const editable = stage8Ready();
+    const form = state.desk.regexForm;
+    const adding = Boolean(form) && !form.id;
     return h('div', { class: 'ts-panel' },
-      importBar('regex', '导入正则', '导入 SillyTavern 导出的正则 JSON，512 KiB 以内。这里的正则对所有故事生效；角色卡自带的正则跟着卡片走。'),
+      importBar('regex', '导入正则', `导入 SillyTavern 导出的正则 JSON（${uploadNote('regex')}）。这里的正则对所有故事生效；角色卡自带的正则跟着卡片走。`,
+        editable ? h('button', {
+          class: 'ts-ghost', type: 'button', 'data-focus': 'regex-new', disabled: state.busy || adding,
+          onclick: () => openRegexForm(null), text: '+ 新建正则',
+        }) : null),
+      adding ? regexFormView(form) : null,
       scripts.length
         ? h('ul', { class: 'ts-shelf', 'aria-label': '全局正则' }, scripts.map((script) => {
           const places = list(script.placement).map((p) => REGEX_PLACES.get(Number(p))).filter(Boolean);
-          return h('li', { class: 'ts-shelf-item' },
+          const editing = Boolean(form) && form.id === script.id;
+          const canEdit = typeof script.findRegex === 'string';
+          return h('li', { class: `ts-shelf-item${editing ? ' is-open' : ''}` },
             h('div', { class: 'ts-shelf-row' },
               toggleRow({
                 focus: `regex-${script.id}`, checked: !script.disabled, title: script.scriptName || '未命名正则',
                 tags: [regexScope(script)], meta: places.length ? `作用范围：${places.join('、')}` : '',
                 onchange: (on) => toggleRegex(script, on),
               }),
-              h('button', {
-                class: 'ts-btn', type: 'button', 'data-focus': `regex-delete-${script.id}`, disabled: state.busy,
-                onclick: () => askDelete('regex', script.id), text: '删除',
-              })),
-            isConfirming('regex', script.id) ? deleteConfirm('regex', script) : null);
+              h('span', { class: 'ts-entry-tools' },
+                editable ? h('button', {
+                  class: 'ts-btn', type: 'button', 'data-focus': `regex-edit-${script.id}`, disabled: state.busy || editing || !canEdit,
+                  title: canEdit ? null : '当前后端没有提供这条正则的原文，暂时不能编辑', 'aria-expanded': String(editing),
+                  onclick: () => openRegexForm(script), text: '编辑',
+                }) : null,
+                h('button', {
+                  class: 'ts-btn', type: 'button', 'data-focus': `regex-delete-${script.id}`, disabled: state.busy,
+                  onclick: () => askDelete('regex', script.id), text: '删除',
+                }))),
+            isConfirming('regex', script.id) ? deleteConfirm('regex', script) : null,
+            editing ? regexFormView(form) : null);
         }))
-        : h('p', { class: 'ts-hint', text: '还没有全局正则。' }));
+        : adding ? null : h('p', { class: 'ts-hint', text: editable ? '还没有全局正则。可以导入，也可以新建一条。' : '还没有全局正则。' }));
   }
 
   function renderDesk() {
@@ -6306,9 +8076,12 @@ export function mount(container, api, context) {
     deskBody.replaceChildren(panel);
     deskBody.scrollTop = deskScrollReset ? 0 : top;
     deskScrollReset = false;
+    // A chunked upload shows its progress where its result will be reported.
     const notice = desk.notice;
-    deskStatus.hidden = !notice;
-    if (notice) deskStatus.replaceChildren(h('p', { class: `ts-notice is-${notice.tone}`, text: notice.text }));
+    const progress = uploadLine('desk');
+    deskStatus.hidden = !notice && !progress;
+    if (progress) deskStatus.replaceChildren(progress);
+    else if (notice) deskStatus.replaceChildren(h('p', { class: `ts-notice is-${notice.tone}`, text: notice.text }));
     else deskStatus.replaceChildren();
   }
 

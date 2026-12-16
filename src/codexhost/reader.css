@@ -3251,6 +3251,432 @@
   scrollbar-color: var(--ts-rule-strong) transparent;
 }
 
+/* ---------- stage eight: the asset editors, chat variables, context preprocessing, chunked uploads
+   Every editor is a proof slip pulled from the shelf: the paper inset with the drawer's double
+   binding rule. Nothing new in colour; vermilion stays with deletion and errors. */
+
+/* A chunked upload: the same ink level as the context gauge, filling chunk by chunk. */
+.ts-upload {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ts-upload .ts-meter {
+  margin-top: 0;
+}
+
+.ts-upload .ts-hint {
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-importer-tools {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* The slip. */
+.ts-slip {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  margin: 4px 0 10px;
+  padding: 10px 12px 12px 18px;
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+}
+
+.ts-slip::before {
+  content: "";
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  left: 6px;
+  width: 4px;
+  border-left: 1.5px solid var(--ts-ink-muted);
+  border-right: 1px solid color-mix(in srgb, var(--ts-ink-muted) 40%, transparent);
+  pointer-events: none;
+}
+
+.ts-slip-title {
+  margin: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  overflow-wrap: anywhere;
+}
+
+.ts-slip-field,
+.ts-slip-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ts-slip-field > .ts-label,
+.ts-slip-cell > .ts-label {
+  margin-top: 0;
+}
+
+.ts-slip-field > .ts-hint {
+  font-size: 12px;
+}
+
+/* Short fields share a row when there is room: two columns in the sidebar, more on a wide page. */
+.ts-slip-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(7.5rem, 1fr));
+  gap: 8px 10px;
+}
+
+.ts-desk .ts-slip-cell .ts-number {
+  width: 100%;
+}
+
+.ts-slip .ts-sub {
+  margin-top: 8px;
+}
+
+.ts-slip-foot {
+  margin-top: 2px;
+}
+
+.ts-slip .ts-tip {
+  margin-top: 0;
+}
+
+/* Regex text is code: a monospace face, so brackets and escapes line up. */
+.ts-code {
+  font-family: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+textarea.ts-code {
+  min-height: 4em;
+  max-height: 30vh;
+  resize: vertical;
+}
+
+/* Word lists, variable values, the trial: plain lines, not prose, so no serif. */
+.ts-list-box,
+.ts-trial-box {
+  min-height: 3.6em;
+  max-height: 30vh;
+  font-family: var(--ts-sans);
+  font-size: 13px;
+  line-height: 1.6;
+  resize: vertical;
+}
+
+/* Library entries with their own tools: the switch keeps the line, 编辑 and 删除 sit at its end. */
+.ts-entry-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ts-entry-line > .ts-entry {
+  min-width: 0;
+  margin-right: 0;
+}
+
+.ts-entry-tools {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding-top: 6px;
+}
+
+.ts-entry-line > .ts-entry-tools {
+  margin-right: -6px;
+}
+
+.ts-shelf-row > .ts-entry-tools {
+  padding-top: 0;
+  margin-right: -8px;
+}
+
+.ts-shelf-row > .ts-entry-tools > .ts-btn {
+  padding-inline: 6px;
+}
+
+.ts-entry-item.is-editing > .ts-entry-line .ts-entry-name {
+  color: var(--ts-ink-bright);
+  text-decoration: underline;
+  text-decoration-color: var(--ts-rule-strong);
+  text-underline-offset: 4px;
+}
+
+.ts-entry-item > .ts-confirm {
+  margin: 4px 0 8px;
+}
+
+/* "+ 新增…" opens a list: a quiet line aligned with the entries' text. */
+.ts-detail-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0 0 2px -6px;
+}
+
+/* The card's own lorebook, opened under its switch in 本故事. */
+.ts-subdesk {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
+  padding: 4px 0 4px 12px;
+  border-left: 1px solid var(--ts-rule);
+}
+
+.ts-subdesk > .ts-hint:last-child {
+  margin-top: 4px;
+}
+
+/* The card editor's greetings. */
+.ts-greeting {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ts-greeting-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ts-greeting-head > .ts-label {
+  margin-top: 0;
+}
+
+.ts-greeting-head > .ts-mini {
+  margin-right: -6px;
+}
+
+/* 记忆库: chat variables, a ledger of name and value. */
+.ts-vars {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--ts-rule);
+}
+
+.ts-var {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 7px 0 8px;
+  border-bottom: 1px solid var(--ts-rule);
+}
+
+.ts-var-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ts-var-key {
+  min-width: 0;
+  color: var(--ts-ink-bright);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.ts-var-line > .ts-entry-tools {
+  padding-top: 0;
+  margin-right: -6px;
+}
+
+.ts-var-value {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  color: var(--ts-ink);
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.ts-var-value.is-empty {
+  color: var(--ts-ink-muted);
+}
+
+.ts-var-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.ts-archive > .ts-var-clear {
+  margin-left: auto;
+  margin-right: -8px;
+}
+
+/* 规划与分析: context preprocessing. Off, each is a single switch; on, its settings hang
+   beneath the switch, indented so they read as belonging to it. */
+.ts-prep {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ts-prep + .ts-prep {
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ts-rule);
+}
+
+.ts-subfields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.ts-subfields:disabled {
+  opacity: 0.6;
+}
+
+.ts-subfields > :not(legend, .ts-entry),
+.ts-prep > .ts-trial {
+  margin-left: 25px;
+}
+
+.ts-trial {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding-top: 4px;
+}
+
+.ts-trial > .ts-label {
+  margin-top: 0;
+}
+
+/* The proof: the filtered text set on ruled manuscript paper, the rewritten words stamped above. */
+.ts-proof {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px 12px;
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+}
+
+.ts-proof-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 12px;
+  margin: 0;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-proof-hits {
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.ts-proof-words {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin: 0;
+}
+
+.ts-proof-text {
+  max-height: 16em;
+  margin: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  color: var(--ts-ink);
+  /* One rule per line of text: the lines are drawn from the content edge and scroll with it. */
+  background-image: repeating-linear-gradient(to bottom, transparent 0 calc(1.8em - 1px), var(--ts-rule) calc(1.8em - 1px) 1.8em);
+  background-origin: content-box;
+  background-attachment: local;
+  font-family: var(--ts-serif);
+  font-size: 13.5px;
+  line-height: 1.8;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ts-rule-strong) transparent;
+}
+
+.ts-root .ts-proof-text:focus-visible {
+  outline: 2px solid var(--hand);
+  outline-offset: 2px;
+}
+
+/* In the sidebar the settings hang less deep, so the text fields keep their width. */
+@container ts (max-width: 420px) {
+  .ts-subfields > :not(legend, .ts-entry),
+  .ts-prep > .ts-trial {
+    margin-left: 12px;
+  }
+
+  .ts-slip {
+    padding-right: 10px;
+    padding-left: 16px;
+  }
+
+  .ts-slip::before {
+    left: 5px;
+  }
+}
+
+@container ts (max-width: 340px) {
+  .ts-subfields > :not(legend, .ts-entry),
+  .ts-prep > .ts-trial {
+    margin-left: 0;
+  }
+
+  .ts-subdesk {
+    padding-left: 8px;
+  }
+
+  .ts-slip-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* ---------- wide page and narrow sidebar */
 
 @container ts (min-width: 720px) {
