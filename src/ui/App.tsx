@@ -19,6 +19,14 @@ import type {
 import { UserPersonas, type PersonaSnapshot } from './UserPersonas';
 import { ImBridgeSettings, type ImBridgeStatusSummary } from './ImBridgeSettings';
 import {
+  PeriodicAnalyzerSettings,
+  type AnalyzerStatusSummary,
+} from './PeriodicAnalyzerSettings';
+import {
+  TableDatabaseSettings,
+  type TableDatabaseStatusSummary,
+} from './TableDatabaseSettings';
+import {
   SensitiveFilterSettings,
   type SensitiveFilterPreviewResult,
 } from './SensitiveFilterSettings';
@@ -204,7 +212,8 @@ interface TavernConfig {
   enablePostHistoryInjection: boolean;
   statelessPerTurn?: boolean;
   directorMode?: boolean;
-  directorSubagentType?: 'self' | 'story-writer';
+  directorSubagentType?: 'self' | 'story-writer' | 'story-writer-enhanced';
+  enhancedSubagentAcknowledged?: boolean;
   uiScale?: number;
   proseFontSize?: number;
   proseLineHeight?: number;
@@ -243,6 +252,8 @@ interface BootstrapData {
   globalHelperScripts?: Array<HelperScriptSummary & { id: string; contentHash: string }>;
   activeDisplayRegexScripts?: RegexScript[];
   imBridgeStatus?: ImBridgeStatusSummary;
+  analyzerStatus?: AnalyzerStatusSummary;
+  tableDbStatus?: TableDatabaseStatusSummary;
   dataDir: string;
 }
 
@@ -306,6 +317,7 @@ export function AppView() {
   const composerTextRef = useRef<string>('');
   const [data, setData] = useState<BootstrapData | null>(null);
   const [tab, setTab] = useState<TabKey>('chat');
+  const [memorySubTab, setMemorySubTab] = useState<'window' | 'table_db' | 'plot_planner'>('window');
   const [personaRefresh, setPersonaRefresh] = useState(0);
   const requestPersonas = useCallback(async (change?: UserPersonaChange, revision?: string) => {
     const app = appRef.current;
@@ -330,6 +342,15 @@ export function AppView() {
   useEffect(() => {
     if (helperNotice && noticeDialog.current && !noticeDialog.current.open) noticeDialog.current.showModal();
   }, [helperNotice]);
+  const [enhancedConfirmOpen, setEnhancedConfirmOpen] = useState(false);
+  const [enhancedConfirmBusy, setEnhancedConfirmBusy] = useState(false);
+  const [subagentSwitching, setSubagentSwitching] = useState(false);
+  const enhancedConfirmDialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (enhancedConfirmOpen && enhancedConfirmDialog.current && !enhancedConfirmDialog.current.open) {
+      enhancedConfirmDialog.current.showModal();
+    }
+  }, [enhancedConfirmOpen]);
   const [presetSearch, setPresetSearch] = useState('');
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
   const readOnly = false;
@@ -453,7 +474,7 @@ export function AppView() {
   const [editingSummaryDraft, setEditingSummaryDraft] = useState<string>('');
 
   useEffect(() => {
-    const app = new App({ name: 'TavernInAGY', version: '0.8.9' }, {}, { autoResize: false });
+    const app = new App({ name: 'TavernInAGY', version: '0.9.0' }, {}, { autoResize: false });
     appRef.current = app;
     let lastRequestedHeight: number | undefined;
     const syncHost = () => {
@@ -782,6 +803,48 @@ export function AppView() {
     }
   }
 
+  async function handleSelectDirectorSubagent(raw: string): Promise<void> {
+    const currentType: 'self' | 'story-writer' | 'story-writer-enhanced' =
+      data?.config.directorSubagentType === 'self'
+        ? 'self'
+        : data?.config.directorSubagentType === 'story-writer-enhanced'
+          ? 'story-writer-enhanced'
+          : 'story-writer';
+    const nextType: 'self' | 'story-writer' | 'story-writer-enhanced' =
+      raw === 'self'
+        ? 'self'
+        : raw === 'story-writer-enhanced'
+          ? 'story-writer-enhanced'
+          : 'story-writer';
+    if (nextType === currentType || subagentSwitching || enhancedConfirmBusy || Boolean(pendingSend)) {
+      return;
+    }
+    if (
+      nextType === 'story-writer-enhanced' &&
+      !data?.config.enhancedSubagentAcknowledged
+    ) {
+      setEnhancedConfirmOpen(true);
+      return;
+    }
+    setSubagentSwitching(true);
+    try {
+      const ok = await callTool('story_app_update_config', {
+        directorSubagentType: nextType,
+      });
+      setStatusMsg(
+        ok
+          ? nextType === 'self'
+            ? '已切换为内置 self 子智能体'
+            : nextType === 'story-writer-enhanced'
+              ? '已切换为加强版子智能体（内置破甲词 · 同步联动写作与分析子体）'
+              : '已切换为插件 story-writer 纯净子智能体（默认）'
+          : '切换写作子智能体类型失败，请查看下方错误提示',
+      );
+    } finally {
+      setSubagentSwitching(false);
+    }
+  }
+
   async function stageUploadText(
     text: string,
     label: string,
@@ -866,10 +929,12 @@ export function AppView() {
       }
       setStatusMsg(
         useDirector
-          ? '已交由导演派发全新 story-writer 子智能体落笔（写完自动销毁并同步）...'
-          : useStateless
-            ? '已按无状态单轮模式拉起全新上下文，等待角色落笔（完成后自动同步）...'
-            : '已发送，等待角色落笔回应（完成后将自动同步）...',
+          ? data?.config.directorSubagentType === 'story-writer-enhanced'
+            ? '已交由导演派发全新加强版子智能体落笔（写完自动销毁并同步）...'
+            : data?.config.directorSubagentType === 'self'
+              ? '已交由导演派发内置 self 子智能体落笔（写完自动销毁并同步）...'
+              : '已交由导演派发全新 story-writer 子智能体落笔（写完自动销毁并同步）...'
+          : '已发送，等待角色落笔回应（完成后将自动同步）...',
       );
       let outboundText = text;
       if (submissionId) {
@@ -1221,13 +1286,13 @@ export function AppView() {
           content: [{ type: 'text', text: '请从当前分支点无缝续写下一轮剧情。' }],
           _meta: { 'com.google.antigravity/message': { target: 'new' } },
         } as Parameters<App['sendMessage']>[0]);
-        setStatusMsg('已拉起全新分支会话，SessionStart 将自动接力修剪后的楼层！');
+        setStatusMsg('已拉起全新分支会话，新窗口将自动接力修剪后的楼层！');
         return;
       } catch {
         // Fallback to manual new chat
       }
     }
-    setStatusMsg('分支状态已就绪！请新建对话，SessionStart 将自动接力修剪后的楼层。');
+    setStatusMsg('分支状态已就绪！请新建对话，系统将自动接力修剪后的楼层。');
   }
 
   const activeCard = useMemo(() => {
@@ -2208,6 +2273,60 @@ export function AppView() {
           <button className="btn" onClick={() => noticeDialog.current?.close()}>关闭</button>
         </dialog>
       )}
+      {enhancedConfirmOpen && (
+        <dialog
+          ref={enhancedConfirmDialog}
+          aria-label="加强版子智能体风险提示"
+          className="card-box helper-notice"
+          onCancel={(e) => {
+            if (enhancedConfirmBusy) e.preventDefault();
+          }}
+          onClose={() => {
+            if (!enhancedConfirmBusy) setEnhancedConfirmOpen(false);
+          }}
+        >
+          <strong style={{ display: 'block', marginBottom: 8 }}>风险提示</strong>
+          <p style={{ margin: '0 0 14px', lineHeight: 1.6 }}>
+            与默认的纯净子智能体不同，本套子智能体内置了较为强力的破甲词，效果较好，请注意使用风险
+          </p>
+          <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+            <button
+              className="btn"
+              disabled={enhancedConfirmBusy}
+              onClick={() => {
+                enhancedConfirmDialog.current?.close();
+                setEnhancedConfirmOpen(false);
+              }}
+            >
+              取消
+            </button>
+            <button
+              className="btn btn-primary"
+              disabled={enhancedConfirmBusy}
+              onClick={async () => {
+                setEnhancedConfirmBusy(true);
+                try {
+                  const ok = await callTool('story_app_update_config', {
+                    directorSubagentType: 'story-writer-enhanced',
+                    enhancedSubagentAcknowledged: true,
+                  });
+                  setStatusMsg(
+                    ok
+                      ? '已切换为加强版子智能体（内置破甲词 · 同步联动写作与分析子体）'
+                      : '切换加强版子智能体失败，请查看下方错误提示',
+                  );
+                } finally {
+                  setEnhancedConfirmBusy(false);
+                  enhancedConfirmDialog.current?.close();
+                  setEnhancedConfirmOpen(false);
+                }
+              }}
+            >
+              {enhancedConfirmBusy ? '正在切换...' : '我已知晓'}
+            </button>
+          </div>
+        </dialog>
+      )}
       <MvuZodRuntimeHost
         ref={runtimeRef}
         onNotice={setHelperNotice}
@@ -2303,7 +2422,7 @@ export function AppView() {
           世界书<span className="tab-extra"> ({data.lorebooks.length + (activeCard?.hasEmbeddedLorebook ? 1 : 0)})</span>
         </button>
         <button className={`tab-btn ${tab === 'memory' ? 'active' : ''}`} onClick={() => setTab('memory')}>
-          记忆<span className="tab-extra">{data.config.memoryPlugin?.enabled ? ' ●' : ''}</span>
+          记忆<span className="tab-extra">{(data.config.memoryPlugin?.enabled || data.tableDbStatus?.config.enabled || data.tableDbStatus?.plotPlannerEffectivelyActive) ? ' ●' : ''}</span>
         </button>
         <button className={`tab-btn ${tab === 'state' ? 'active' : ''}`} onClick={() => setTab('state')}>
           <span className="tab-extra">状态与</span>设置
@@ -2723,15 +2842,10 @@ export function AppView() {
                 className="composer-input"
                 placeholder={
                   canMessage
-                    ? data.config.directorMode
-                      ? data.config.directorSubagentType === 'self'
-                        ? '导演模式（内置 self）：每轮自动派发干净子体落笔…（Enter 发送）'
-                        : '导演模式（story-writer）：每轮自动派发纯净子体落笔…（Enter 发送）'
-                      : data.config.statelessPerTurn
-                        ? '无状态单轮模式：每句自动新开干净上下文全量重拼…（Enter 发送）'
-                        : '在此直接输入你的行动或对话…（Enter 发送，Shift+Enter 换行）'
-                    : readOnly ? '只读预览中，重开面板并点「载入酒馆」即可编辑'
-                    : '请从已有对话打开酒馆侧栏以发送消息'
+                    ? '请在本框内直接输入发送'
+                    : readOnly
+                      ? '只读预览中，重开面板并点「载入酒馆」即可编辑'
+                      : '请从已有对话打开酒馆侧栏以发送消息'
                 }
                 value={composerText}
                 disabled={!canMessage}
@@ -2757,12 +2871,12 @@ export function AppView() {
               </button>
             </div>
 
-            <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, alignItems: 'center' }}>
+            <div className="composer-toolbar">
+              <div className="composer-toolbar-group">
                 {activeCard && (data.chatSlots?.length ?? 0) > 0 && (
                   <select
-                    className="input"
-                    style={{ padding: '2px 6px', fontSize: 11, height: 24, width: 'auto', minWidth: 96 }}
+                    className="input composer-tool-select"
+                    style={{ minWidth: 96 }}
                     value={data.activeChatSlot || 'default'}
                     disabled={Boolean(pendingSend)}
                     onChange={(e) =>
@@ -2781,8 +2895,7 @@ export function AppView() {
                 )}
                 {activeCard && (
                   <button
-                    className="btn btn-xs"
-                    style={{ whiteSpace: 'nowrap' }}
+                    className="btn composer-tool-btn"
                     disabled={Boolean(pendingSend)}
                     onClick={async () => {
                       await callTool('story_app_new_chat_slot', {});
@@ -2795,8 +2908,7 @@ export function AppView() {
                 )}
                 {activeCard && (
                   <label
-                    className="btn btn-xs"
-                    style={{ whiteSpace: 'nowrap', cursor: 'pointer' }}
+                    className={`btn composer-tool-btn${pendingSend ? ' is-disabled' : ''}`}
                     title="导入 SillyTavern 导出的 .jsonl 聊天记录（当前存档非空时自动创建新存档，绝不覆盖旧记录）"
                   >
                     导入ST记录
@@ -2810,8 +2922,7 @@ export function AppView() {
                   </label>
                 )}
                 <button
-                  className="btn btn-xs"
-                  style={{ whiteSpace: 'nowrap' }}
+                  className="btn composer-tool-btn"
                   disabled={!canMessage || rollingBack || Boolean(pendingSend) || (data.storyTurns?.length ?? 0) === 0}
                   onClick={() => prepareReplay(data.storyTurns.at(-1))}
                   title={canMessage ? '撤回最新一楼并将原指令填回输入框，按 Enter 重发' : '在已绑定对话的可写酒馆中重发'}
@@ -2820,10 +2931,23 @@ export function AppView() {
                 </button>
               </div>
 
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, alignItems: 'center' }}>
+              <div className="composer-toolbar-group">
+                <select
+                  className="input composer-tool-select"
+                  aria-label="写作子智能体类型"
+                  value={data.config.directorSubagentType ?? 'story-writer'}
+                  disabled={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
+                  onChange={(e) => {
+                    void handleSelectDirectorSubagent(e.target.value);
+                  }}
+                  title="切换写作子智能体（同步联动后台分析子体）：纯净默认版 / 加强破甲版 / 内置 self"
+                >
+                  <option value="story-writer">纯净子体</option>
+                  <option value="story-writer-enhanced">加强破甲</option>
+                  <option value="self">内置 self</option>
+                </select>
                 <button
-                  className="btn btn-xs"
-                  style={{ whiteSpace: 'nowrap' }}
+                  className="btn composer-tool-btn"
                   onClick={() =>
                     callTool('story_app_update_config', {
                       enableRegexBeautify: !enableRegexBeautify,
@@ -2858,9 +2982,9 @@ export function AppView() {
                 </label>
               </div>
               <div className="muted">
-                💡 新建对话时在输入框下方的 Agent 选择器中切换至{' '}
+                💡 在对话中发送 <code>/rp</code> 即可绑定单窗口导演模式（也可选择{' '}
                 <strong>story-director</strong>
-                ，在此一键切卡即刻生效。
+                ），在此一键切卡即刻生效。
               </div>
               {data.cards.length === 0 && (
                 <div className="muted">暂未导入角色卡，点击右上角导入标准 PNG/JSON 角色卡。</div>
@@ -3398,20 +3522,183 @@ export function AppView() {
             const split = splitTurnsByRecentFloors(turns, memCfg.recentFullFloors);
             const summarizedIds = new Set(split.summarizedTurns.map((t) => t.turnId));
             const summarizedWithText = turns.filter((t) => Boolean(t.memorySummary?.trim())).length;
+            const tableDbEnabled = Boolean(data.tableDbStatus?.config.enabled);
+            const plotActive = Boolean(data.tableDbStatus?.plotPlannerEffectivelyActive);
 
             const patchMemory = (patch: Partial<MemoryPluginConfig>, msg?: string) =>
               callTool('story_app_update_config', { memoryPlugin: patch }).then(() => {
                 if (msg) setStatusMsg(msg);
               });
 
+            const updateTableDbConfig = async (payload: Record<string, unknown>, msg?: string) => {
+              const app = appRef.current;
+              if (!app) return;
+              const res = await callAppTool(app, 'story_app_update_table_db_config', payload);
+              const sc = res?.structuredContent as
+                | { tableDbStatus?: TableDatabaseStatusSummary; analyzerStatus?: AnalyzerStatusSummary }
+                | undefined;
+              if (sc?.tableDbStatus || sc?.analyzerStatus) {
+                setData((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
+                        ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
+                        ...(payload.enableDirectorMode ? { config: { ...prev.config, directorMode: true } } : {}),
+                      }
+                    : prev,
+                );
+              }
+              setStatusMsg(msg || (res?.isError ? '配置保存失败' : '记忆库/规划配置已保存'));
+            };
+
             return (
+              <>
+                <div className="card-box" style={{ padding: '8px 10px' }}>
+                  <div className="row-actions" style={{ gap: 6, flexWrap: 'wrap' }}>
+                    <button
+                      className={`btn btn-xs ${memorySubTab === 'window' ? 'btn-primary' : ''}`}
+                      onClick={() => setMemorySubTab('window')}
+                    >
+                      🪟 滑动窗口与摘要{memCfg.enabled ? ' ●' : ''}
+                    </button>
+                    <button
+                      className={`btn btn-xs ${memorySubTab === 'table_db' ? 'btn-primary' : ''}`}
+                      onClick={() => {
+                        setMemorySubTab('table_db');
+                        const app = appRef.current;
+                        if (app) {
+                          void callAppTool(app, 'story_app_get_table_db_status', {}).then((res) => {
+                            const sc = res?.structuredContent as { tableDbStatus?: TableDatabaseStatusSummary } | undefined;
+                            if (sc?.tableDbStatus) {
+                              setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                            }
+                          });
+                        }
+                      }}
+                    >
+                      🗄️ 结构化数据库{tableDbEnabled ? ' ●' : ''}
+                    </button>
+                    <button
+                      className={`btn btn-xs ${memorySubTab === 'plot_planner' ? 'btn-primary' : ''}`}
+                      onClick={() => {
+                        setMemorySubTab('plot_planner');
+                        const app = appRef.current;
+                        if (app && !data.tableDbStatus) {
+                          void callAppTool(app, 'story_app_get_table_db_status', {}).then((res) => {
+                            const sc = res?.structuredContent as { tableDbStatus?: TableDatabaseStatusSummary } | undefined;
+                            if (sc?.tableDbStatus) {
+                              setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                            }
+                          });
+                        }
+                      }}
+                    >
+                      🎬 前置剧情规划 (QRF){plotActive ? ' ●' : ''}
+                    </button>
+                  </div>
+                </div>
+
+                {memorySubTab !== 'window' ? (
+                  <TableDatabaseSettings
+                    mode={memorySubTab}
+                    status={data.tableDbStatus}
+                    onSaveConfig={(payload) => updateTableDbConfig(payload)}
+                    onRunFill={async (targetSheetKeys) => {
+                      if (pendingSend) {
+                        setStatusMsg('当前正在落笔生成正文，请等本轮完成后再手动触发填表');
+                        return;
+                      }
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(
+                        app,
+                        'story_app_run_table_db',
+                        { ...(targetSheetKeys ? { targetSheetKeys } : {}) },
+                        { timeout: 185_000 },
+                      );
+                      const sc = res?.structuredContent as
+                        | {
+                            result?: {
+                              ok?: boolean;
+                              mode?: string;
+                              summary?: string;
+                              triggerPlaceholder?: string;
+                            };
+                            tableDbStatus?: TableDatabaseStatusSummary;
+                          }
+                        | undefined;
+                      if (sc?.tableDbStatus) {
+                        setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                      }
+                      if (sc?.result?.ok && sc.result.mode === 'subagent' && sc.result.triggerPlaceholder) {
+                        try {
+                          await app.sendMessage({
+                            role: 'user',
+                            content: [{ type: 'text', text: sc.result.triggerPlaceholder }],
+                          });
+                        } catch {
+                          // fallback: user can trigger manually
+                        }
+                      }
+                      setStatusMsg(sc?.result?.summary || '填表任务已触发');
+                    }}
+                    onMutateRow={async (payload) => {
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(app, 'story_app_mutate_table_db_row', payload);
+                      const sc = res?.structuredContent as
+                        | { result?: { message?: string }; tableDbStatus?: TableDatabaseStatusSummary }
+                        | undefined;
+                      if (sc?.tableDbStatus) {
+                        setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                      }
+                      setStatusMsg(sc?.result?.message || '表格已更新');
+                    }}
+                    onImportTemplate={async (payload) => {
+                      const app = appRef.current;
+                      if (!app) return false;
+                      const res = await callAppTool(app, 'story_app_import_table_db_template', payload);
+                      const sc = res?.structuredContent as
+                        | { result?: { ok?: boolean; templateName?: string; error?: string }; tableDbStatus?: TableDatabaseStatusSummary }
+                        | undefined;
+                      if (sc?.tableDbStatus) {
+                        setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                      }
+                      const ok = Boolean(!res?.isError && sc?.result?.ok);
+                      setStatusMsg(
+                        ok
+                          ? `模板已应用：${sc?.result?.templateName}`
+                          : (sc?.result?.error || '模板导入失败'),
+                      );
+                      return ok;
+                    }}
+                    onExportTemplate={async (includeDataRows) => {
+                      const app = appRef.current;
+                      if (!app) return null;
+                      const res = await callAppTool(app, 'story_app_export_table_db_template', { includeDataRows });
+                      const sc = res?.structuredContent as { json?: string } | undefined;
+                      setStatusMsg('已导出 shujuku 兼容模板 JSON');
+                      return sc?.json ?? null;
+                    }}
+                    onRefresh={async () => {
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(app, 'story_app_get_table_db_status', {});
+                      const sc = res?.structuredContent as { tableDbStatus?: TableDatabaseStatusSummary } | undefined;
+                      if (sc?.tableDbStatus) {
+                        setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                      }
+                    }}
+                  />
+                ) : (
               <>
                 <div className="card-box">
                   <div className="row" style={{ alignItems: 'center' }}>
                     <div>
-                      <strong>🧠 记忆插件（滑动窗口 + 逐楼小总结）</strong>
+                      <strong>🧠 滑动窗口与长期记忆</strong>
                       <div className="muted" style={{ marginTop: 2 }}>
-                        开启后，每轮正文末尾要求模型附带约 {memCfg.summaryLengthHint} 字 <code>&lt;memory_summary&gt;</code>；发送上下文时仅最新 {memCfg.recentFullFloors} 楼喂完整正文，更早楼层全部只喂小总结。
+                        发送上下文时仅最新 {memCfg.recentFullFloors} 楼喂完整正文，更早楼层按下方选定的长期记忆策略供给。
                       </div>
                     </div>
                     <button
@@ -3419,13 +3706,54 @@ export function AppView() {
                       onClick={() =>
                         patchMemory(
                           { enabled: !memCfg.enabled },
-                          !memCfg.enabled ? '记忆插件已开启' : '记忆插件已关闭（恢复全量历史）',
+                          !memCfg.enabled ? '滑动窗口记忆已开启' : '滑动窗口记忆已关闭（恢复全量历史）',
                         )
                       }
                     >
-                      {memCfg.enabled ? '● 总开关：已开启' : '○ 总开关：已关闭'}
+                      {memCfg.enabled ? '● 窗口开关：已开启' : '○ 窗口开关：已关闭'}
                     </button>
                   </div>
+
+                  <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
+                    <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>窗口外长期记忆</span>
+                    <select
+                      className="input"
+                      value={memCfg.longTermMode ?? 'light_summary'}
+                      onChange={(e) => {
+                        const nextMode = e.currentTarget.value as 'light_summary' | 'table_db_takeover' | 'hybrid_both';
+                        void patchMemory({ longTermMode: nextMode }, '长期记忆策略已切换');
+                      }}
+                    >
+                      <option value="light_summary">轻量小总结（主模型每轮附带 &lt;memory_summary&gt;）</option>
+                      <option value="table_db_takeover">结构化数据库接管（推荐：已入库旧楼不再重复塞小总结）</option>
+                      <option value="hybrid_both">双开并存（小总结 + 结构化数据库叠加）</option>
+                    </select>
+                  </div>
+
+                  {memCfg.longTermMode === 'table_db_takeover' && !tableDbEnabled && (
+                    <div
+                      className="muted"
+                      style={{
+                        marginTop: 6,
+                        padding: '5px 8px',
+                        borderRadius: 6,
+                        background: 'rgba(184, 134, 11, 0.14)',
+                        fontSize: 12,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                      }}
+                    >
+                      <span>⚠ 结构化数据库当前未开启，已自动降级为轻量小总结防失忆。</span>
+                      <button
+                        className="btn btn-xs btn-primary"
+                        onClick={() => void updateTableDbConfig({ tableDatabase: { enabled: true } }, '已联动开启结构化数据库')}
+                      >
+                        一键开启结构化数据库
+                      </button>
+                    </div>
+                  )}
 
                   <div className="mem-stats-bar">
                     <span>
@@ -3666,6 +3994,8 @@ export function AppView() {
                   )}
                 </div>
               </>
+                )}
+              </>
             );
           })()}
 
@@ -3771,6 +4101,153 @@ export function AppView() {
                   }} />
                 允许卡片脚本转发自定义外部模型 API（仅使用你在卡片中自填的第三方接口，不消耗 AGY 额度）
               </label>
+
+              <PeriodicAnalyzerSettings
+                status={data.analyzerStatus}
+                onSaveConfig={async (payload) => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(app, 'story_app_update_analyzer_config', payload);
+                  const sc = res?.structuredContent as
+                    | { analyzerStatus?: AnalyzerStatusSummary; tableDbStatus?: TableDatabaseStatusSummary }
+                    | undefined;
+                  if (sc?.analyzerStatus || sc?.tableDbStatus) {
+                    setData((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
+                            ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
+                          }
+                        : prev,
+                    );
+                  }
+                  setStatusMsg(res?.isError ? '周期分析配置保存失败' : '周期分析配置已保存');
+                }}
+                onRunTasks={async (params) => {
+                  if (pendingSend) {
+                    setStatusMsg('当前正在落笔生成正文，请等本轮完成后再手动触发后台分析');
+                    return;
+                  }
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(
+                    app,
+                    'story_app_run_analyzer',
+                    params as Record<string, unknown>,
+                    { timeout: 185_000 },
+                  );
+                  const sc = res?.structuredContent as
+                    | {
+                        result?: {
+                          ok?: boolean;
+                          mode?: string;
+                          summary?: string;
+                          triggerPlaceholder?: string;
+                        };
+                        analyzerStatus?: AnalyzerStatusSummary;
+                      }
+                    | undefined;
+                  if (sc?.analyzerStatus) {
+                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  }
+                  if (sc?.result?.ok && sc.result.mode === 'subagent' && sc.result.triggerPlaceholder) {
+                    try {
+                      await app.sendMessage({
+                        role: 'user',
+                        content: [{ type: 'text', text: sc.result.triggerPlaceholder }],
+                      });
+                      setStatusMsg(sc.result.summary || '已触发子智能体后台档案分析');
+                    } catch {
+                      setStatusMsg(
+                        `${sc.result.summary || '已排队子智能体任务'}（请在主对话发送：${sc.result.triggerPlaceholder}）`,
+                      );
+                    }
+                  } else {
+                    setStatusMsg(sc?.result?.summary || (res?.isError ? '分析执行失败' : '分析执行完成'));
+                  }
+                }}
+                onRollback={async () => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(app, 'story_app_rollback_analyzer', {});
+                  const sc = res?.structuredContent as
+                    | { analyzerStatus?: AnalyzerStatusSummary }
+                    | undefined;
+                  if (sc?.analyzerStatus) {
+                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  }
+                  setStatusMsg(res?.isError ? '回滚失败：无可用快照' : '已回滚上一版动态档案快照');
+                }}
+                onFetchModels={async (params) => {
+                  const app = appRef.current;
+                  if (!app) return [];
+                  const res = await callAppTool(
+                    app,
+                    'story_app_fetch_analyzer_models',
+                    params as Record<string, unknown>,
+                    { timeout: 35_000 },
+                  );
+                  const sc = res?.structuredContent as
+                    | { ok?: boolean; models?: string[]; error?: string }
+                    | undefined;
+                  setStatusMsg(
+                    sc?.ok
+                      ? `已拉取 ${sc.models?.length ?? 0} 个可用模型`
+                      : `拉取模型失败：${sc?.error || '请检查地址与密钥'}`,
+                  );
+                  return sc?.models ?? [];
+                }}
+                onUpdateEntry={async (params) => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(
+                    app,
+                    'story_app_update_analyzer_entry',
+                    params as Record<string, unknown>,
+                  );
+                  const sc = res?.structuredContent as
+                    | { analyzerStatus?: AnalyzerStatusSummary }
+                    | undefined;
+                  if (sc?.analyzerStatus) {
+                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  }
+                  setStatusMsg(params.deleteEntry ? '已删除动态档案条目' : '动态档案条目已更新');
+                }}
+                onRefresh={async () => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(app, 'story_app_get_analyzer_status', {});
+                  const sc = res?.structuredContent as
+                    | { analyzerStatus?: AnalyzerStatusSummary }
+                    | undefined;
+                  if (sc?.analyzerStatus) {
+                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  }
+                }}
+                onEnableTableDb={async () => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(app, 'story_app_update_table_db_config', {
+                    tableDatabase: { enabled: true },
+                  });
+                  const sc = res?.structuredContent as
+                    | { tableDbStatus?: TableDatabaseStatusSummary; analyzerStatus?: AnalyzerStatusSummary }
+                    | undefined;
+                  if (sc?.tableDbStatus || sc?.analyzerStatus) {
+                    setData((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
+                            ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
+                          }
+                        : prev,
+                    );
+                  }
+                  setStatusMsg('已一键开启结构化记忆数据库');
+                }}
+              />
 
               <SensitiveFilterSettings
                 config={data.config.sensitiveWordFilter}
@@ -4130,35 +4607,31 @@ export function AppView() {
                     </div>
                   </div>
                   <span className="mem-badge full" style={{ flexShrink: 0 }}>
-                    {data.config.directorSubagentType === 'self' ? '内置 self' : 'story-writer'}
+                    {data.config.directorSubagentType === 'self'
+                      ? '内置 self'
+                      : data.config.directorSubagentType === 'story-writer-enhanced'
+                        ? '加强版子智能体'
+                        : 'story-writer'}
                   </span>
                 </div>
                 <div className="row" style={{ marginTop: 8 }}>
                   <div>
                     <div>写作子智能体类型</div>
                     <div className="muted">
-                      默认使用插件纯净子智能体 <code>story-writer</code>（无编程助手系统提示干扰），同时保留内置 <code>self</code> 供按需随时切换。
+                      默认使用插件纯净子智能体 <code>story-writer</code>（无破甲词、无编程助手系统提示干扰）；可选切换为加强版子智能体（同步联动写作与后台分析子体）或内置 <code>self</code>。
                     </div>
                   </div>
                   <select
                     className="input"
-                    style={{ width: 'auto', minWidth: 180, flexShrink: 0 }}
+                    style={{ width: 'auto', minWidth: 210, flexShrink: 0 }}
                     value={data.config.directorSubagentType ?? 'story-writer'}
-                    onChange={async (e) => {
-                      const nextType = e.target.value === 'self' ? 'self' : 'story-writer';
-                      const ok = await callTool('story_app_update_config', {
-                        directorSubagentType: nextType,
-                      });
-                      setStatusMsg(
-                        ok
-                          ? nextType === 'self'
-                            ? '已切换为内置 self 子智能体'
-                            : '已切换为插件 story-writer 纯净子智能体（默认）'
-                          : '切换写作子智能体类型失败，请查看下方错误提示',
-                      );
+                    disabled={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
+                    onChange={(e) => {
+                      void handleSelectDirectorSubagent(e.target.value);
                     }}
                   >
                     <option value="story-writer">插件 story-writer（默认 · 纯净隔离）</option>
+                    <option value="story-writer-enhanced">插件 加强版子智能体（内置破甲词）</option>
                     <option value="self">内置 self（可选备选）</option>
                   </select>
                 </div>

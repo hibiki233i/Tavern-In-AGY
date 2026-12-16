@@ -54,6 +54,14 @@ export interface TavernHelperScript {
   button?: { enabled: boolean; buttons: TavernHelperScriptButton[] };
 }
 
+import type {
+  MemoryLongTermMode,
+  PendingPlotPlan,
+  PlotPlannerConfig,
+  TableDatabaseConfig,
+} from './table-db-types.js';
+export * from './table-db-types.js';
+
 export interface CharacterCard {
   id: string;
   name: string;
@@ -186,6 +194,8 @@ export interface MemoryPluginConfig {
   customPrompt?: string;
   /** How <memory_summary> is displayed in the side-pane reader: 'fold' (collapsible chip) or 'hide' */
   summaryDisplayMode?: 'fold' | 'hide';
+  /** Long-term memory strategy for floors outside recentFullFloors */
+  longTermMode?: MemoryLongTermMode;
 }
 
 export interface SensitiveWordFilterConfig {
@@ -330,11 +340,97 @@ export interface SessionRuntime {
   lastTurnSource?: 'im' | 'ui' | 'chat';
   /** IM target that triggered the current/pending turn (for reply-to-origin routing & onlyReplyToImTurns) */
   lastTurnImTarget?: ImTargetRef;
+  /** Marks a subagent session unlocked by SessionStart as story-analyzer so PreInvocation never injects director prompts into it */
+  isAnalyzerSubagent?: boolean;
+  /** Queued background periodic-analyzer jobs staged for story-analyzer subagent execution (5-min TTL) */
+  pendingAnalyzerQueue?: PendingAnalyzerTaskJob[];
+  /** Currently popped job being executed by an active story-analyzer subagent */
+  activeAnalyzerJob?: PendingAnalyzerTaskJob;
+  /** Pre-generation QRF plot plan staged for the upcoming story-writer SessionStart */
+  pendingPlotPlan?: PendingPlotPlan;
+}
+
+export type PeriodicAnalyzerExecutor = 'subagent' | 'external_api';
+export type PeriodicAnalyzerSubagentModel = 'flash' | 'flash_lite' | 'pro' | 'inherit';
+
+export interface PeriodicAnalyzerExternalApiConfig {
+  /** OpenAI-compatible base URL (e.g. https://api.deepseek.com or http://127.0.0.1:11434/v1) */
+  url: string;
+  /** Exact model ID for external auxiliary API */
+  model: string;
+  /** Optional DeepSeek / provider thinking toggle */
+  thinkingEnabled?: boolean;
+  /** Optional sampling overrides (only sent when explicitly configured) */
+  temperature?: number;
+  topP?: number;
+  maxTokens?: number;
+  reasoningEffort?: 'low' | 'medium' | 'high' | '';
+}
+
+export type PeriodicAnalyzerSummarySource = 'auto' | 'off' | 'memory_summary' | 'table_db';
+
+export interface PeriodicAnalyzerConfig {
+  /** Master enable switch for card-embedded periodic analyzer configs (e.g. RUBY v3) */
+  enabled: boolean;
+  /** Execution backend: AGY disposable subagent (zero extra API key) or external OpenAI-compatible API */
+  executor: PeriodicAnalyzerExecutor;
+  /** Model tier passed to invoke_subagent when executor === 'subagent' (default 'flash') */
+  subagentModel: PeriodicAnalyzerSubagentModel;
+  /** External OpenAI-compatible auxiliary model endpoint settings (API key stored separately in analyzer-secrets.json) */
+  externalApi: PeriodicAnalyzerExternalApiConfig;
+  /** Apply clean-room mechanical anti-cliche filter to analyzer outputs only (default true) */
+  enableSanitizer: boolean;
+  /** Honor card-embedded framing/format instructions (`jailbreak.items`) when enabled on task (default true) */
+  respectCardFraming: boolean;
+  /** Replace older story turns with TavernInAGY memorySummary when available (default false) */
+  useMemorySummary: boolean;
+  /** Unified summary data source ('auto' | 'off' | 'memory_summary' | 'table_db') */
+  summarySource?: PeriodicAnalyzerSummarySource;
+  /** Disable the 200,000-character incremental body cap (default false) */
+  unlimitedInputChars: boolean;
+  /** Per-card selected analyzer preset override (`cardId -> presetId`) */
+  activePresetByCard?: Record<string, string>;
+}
+
+export interface PeriodicAnalyzerSecrets {
+  externalApiKey?: string;
+}
+
+export type BackgroundAnalyzerJobKind = 'ruby_archive' | 'table_db' | 'plot_plan';
+
+export interface PendingAnalyzerTaskJob {
+  jobId: string;
+  /** Unified background job kind (defaults to 'ruby_archive' for backward compatibility) */
+  kind?: BackgroundAnalyzerJobKind;
+  storyKey: string;
+  cardId: string;
+  presetId: string;
+  taskKey: string;
+  displayName: string;
+  source: 'auto' | 'manual';
+  endOrdinal: number;
+  createdAt: number;
+  /** TableDB batch payload when kind === 'table_db' */
+  tableGroup?: {
+    groupId: number;
+    sheetKeys: string[];
+    sheetNames: string[];
+    startOrdinal: number;
+    endOrdinal: number;
+    batchSize: number;
+    contextDepth: number;
+  };
+  /** QRF plot-planner payload when kind === 'plot_plan' */
+  plotRequest?: {
+    userInput: string;
+    inputHash: string;
+  };
 }
 
 export type ImProvider = 'telegram' | 'feishu' | 'discord' | 'matrix';
 export type ImInboundMode = 'auto' | 'sidecar' | 'relay' | 'outbound_only';
 export type ImOutputContentMode = 'clean' | 'raw' | 'summary';
+export type ImStatsDetailLevel = 'mvu' | 'basic';
 
 export interface ImOutputFormatConfig {
   /** 'clean' = stripped prose, 'raw' = full original output with all tags/thinking, 'summary' = memorySummary only */
@@ -343,8 +439,10 @@ export interface ImOutputFormatConfig {
   includeThinking: boolean;
   /** Prepend header line (e.g. "✦ 角色名 · 第 #N 楼") */
   includeHeader: boolean;
-  /** Append live state snapshot (location / time / mood / affection / outfit) */
+  /** Append live state snapshot / MVU status bar */
   includeStats: boolean;
+  /** 'mvu' = render structured MVU statData status bar when present (default); 'basic' = 5-field live state summary only */
+  statsDetail?: ImStatsDetailLevel;
   /** Append structured turn options if present */
   includeOptions: boolean;
   /** Append memorySummary footer when available (outside summary-only mode) */
@@ -543,8 +641,10 @@ export interface TavernConfig {
   statelessPerTurn?: boolean;
   /** When true, main window PreInvocation skips heavy injection and relays user input to a disposable writer subagent */
   directorMode?: boolean;
-  /** Which subagent type Director Mode dispatches per turn: plugin `story-writer` (default) or built-in `self` */
-  directorSubagentType?: 'self' | 'story-writer';
+  /** Which subagent type Director Mode dispatches per turn: pure `story-writer` (default), enhanced `story-writer-enhanced`, or built-in `self` */
+  directorSubagentType?: DirectorSubagentType;
+  /** Whether the user has acknowledged the one-time risk notice for the enhanced subagent suite */
+  enhancedSubagentAcknowledged?: boolean;
   /** UI visual scale percentage (80 - 130, default 100) */
   uiScale?: number;
   /** Narrative prose font size in px (12 - 22, default 14) */
@@ -574,6 +674,12 @@ export interface TavernConfig {
   promptPadding?: PromptPaddingConfig;
   /** External IM two-way bridge configuration (non-secret settings; secrets live in im-secrets.json) */
   imBridge?: ImBridgeConfig;
+  /** Periodic character/worldbook background analyzer configuration (compatible with card-embedded RUBY configs) */
+  periodicAnalyzer?: PeriodicAnalyzerConfig;
+  /** Structured multi-sheet memory database (clean-room shujuku compatible) */
+  tableDatabase?: TableDatabaseConfig;
+  /** Pre-generation QRF plot planner configuration (requires directorMode) */
+  plotPlanner?: PlotPlannerConfig;
 }
 
 export function createDefaultImOutputFormat(): ImOutputFormatConfig {
@@ -582,6 +688,7 @@ export function createDefaultImOutputFormat(): ImOutputFormatConfig {
     includeThinking: false,
     includeHeader: true,
     includeStats: false,
+    statsDetail: 'mvu',
     includeOptions: true,
     includeSummary: false,
     stripHtmlWidgets: true,
@@ -682,6 +789,7 @@ export function resolveImBridgeConfig(partial?: Partial<ImBridgeConfig>): ImBrid
       includeThinking: Boolean(partial.outputFormat?.includeThinking),
       includeHeader: partial.outputFormat?.includeHeader ?? def.outputFormat.includeHeader,
       includeStats: Boolean(partial.outputFormat?.includeStats),
+      statsDetail: partial.outputFormat?.statsDetail === 'basic' ? 'basic' : 'mvu',
       includeOptions: partial.outputFormat?.includeOptions ?? def.outputFormat.includeOptions,
       includeSummary: Boolean(partial.outputFormat?.includeSummary),
       stripHtmlWidgets: partial.outputFormat?.stripHtmlWidgets ?? def.outputFormat.stripHtmlWidgets,
@@ -753,6 +861,86 @@ export function resolveImBridgeConfig(partial?: Partial<ImBridgeConfig>): ImBrid
   };
 }
 
+export function createDefaultPeriodicAnalyzerConfig(): PeriodicAnalyzerConfig {
+  return {
+    enabled: false,
+    executor: 'subagent',
+    subagentModel: 'flash',
+    externalApi: {
+      url: '',
+      model: '',
+      thinkingEnabled: false,
+      reasoningEffort: '',
+    },
+    enableSanitizer: true,
+    respectCardFraming: true,
+    useMemorySummary: false,
+    summarySource: 'auto',
+    unlimitedInputChars: false,
+    activePresetByCard: {},
+  };
+}
+
+export function resolvePeriodicAnalyzerConfig(
+  partial?: Partial<PeriodicAnalyzerConfig> | null,
+): PeriodicAnalyzerConfig {
+  const def = createDefaultPeriodicAnalyzerConfig();
+  if (!partial) return def;
+  const executor: PeriodicAnalyzerExecutor =
+    partial.executor === 'external_api' ? 'external_api' : 'subagent';
+  const subagentModel: PeriodicAnalyzerSubagentModel =
+    partial.subagentModel === 'flash_lite' ||
+    partial.subagentModel === 'pro' ||
+    partial.subagentModel === 'inherit'
+      ? partial.subagentModel
+      : 'flash';
+  const ext = partial.externalApi;
+  const temp = typeof ext?.temperature === 'number' && Number.isFinite(ext.temperature)
+    ? Math.max(0, Math.min(2, ext.temperature))
+    : undefined;
+  const topP = typeof ext?.topP === 'number' && Number.isFinite(ext.topP) && ext.topP > 0 && ext.topP <= 1
+    ? ext.topP
+    : undefined;
+  const maxTokens = typeof ext?.maxTokens === 'number' && Number.isFinite(ext.maxTokens) && ext.maxTokens >= 1
+    ? Math.round(ext.maxTokens)
+    : undefined;
+  const reasoningEffort =
+    ext?.reasoningEffort === 'low' || ext?.reasoningEffort === 'medium' || ext?.reasoningEffort === 'high'
+      ? ext.reasoningEffort
+      : '';
+  return {
+    enabled: partial.enabled ?? def.enabled,
+    executor,
+    subagentModel,
+    externalApi: {
+      url: String(ext?.url ?? '').trim().replace(/\/+$/, ''),
+      model: String(ext?.model ?? '').trim(),
+      thinkingEnabled: ext?.thinkingEnabled === true,
+      ...(temp !== undefined ? { temperature: temp } : {}),
+      ...(topP !== undefined ? { topP } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+      reasoningEffort,
+    },
+    enableSanitizer: partial.enableSanitizer ?? def.enableSanitizer,
+    respectCardFraming: partial.respectCardFraming ?? def.respectCardFraming,
+    useMemorySummary: Boolean(partial.useMemorySummary),
+    summarySource:
+      partial.summarySource === 'off' ||
+      partial.summarySource === 'memory_summary' ||
+      partial.summarySource === 'table_db' ||
+      partial.summarySource === 'auto'
+        ? partial.summarySource
+        : partial.useMemorySummary
+          ? 'memory_summary'
+          : 'auto',
+    unlimitedInputChars: Boolean(partial.unlimitedInputChars),
+    activePresetByCard:
+      partial.activePresetByCard && typeof partial.activePresetByCard === 'object'
+        ? { ...partial.activePresetByCard }
+        : {},
+  };
+}
+
 export function createDefaultState(): LiveCharacterState {
   return {
     location: '',
@@ -766,6 +954,23 @@ export function createDefaultState(): LiveCharacterState {
     summary: '',
     updatedAt: new Date().toISOString(),
   };
+}
+
+export type DirectorSubagentType = 'story-writer' | 'story-writer-enhanced' | 'self';
+
+export function resolveDirectorSubagentTypes(
+  type?: DirectorSubagentType | string,
+): {
+  writerType: DirectorSubagentType;
+  analyzerType: 'story-analyzer' | 'story-analyzer-enhanced';
+} {
+  if (type === 'self') {
+    return { writerType: 'self', analyzerType: 'story-analyzer' };
+  }
+  if (type === 'story-writer-enhanced') {
+    return { writerType: 'story-writer-enhanced', analyzerType: 'story-analyzer-enhanced' };
+  }
+  return { writerType: 'story-writer', analyzerType: 'story-analyzer' };
 }
 
 export function createDefaultConfig(): TavernConfig {
@@ -785,6 +990,7 @@ export function createDefaultConfig(): TavernConfig {
     statelessPerTurn: false,
     directorMode: true,
     directorSubagentType: 'story-writer',
+    enhancedSubagentAcknowledged: false,
     uiScale: 100,
     proseFontSize: 14,
     proseLineHeight: 1.7,

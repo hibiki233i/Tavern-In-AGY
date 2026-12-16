@@ -968,7 +968,7 @@ describe('Discord & Matrix channel adapters', () => {
     expect(msg.content).not.toContain('心跳略微加快');
     expect(msg.content).not.toContain('更新天气变量');
 
-    // Verify MVU Embed uses Markdown unordered bullet list (not raw JSON code block)
+    // Verify MVU Embed uses structured fields with compact badges (not raw JSON code block)
     const mvuEmbed = buildDiscordMvuEmbed({
       charName: '苏澄',
       turnIndex: 1,
@@ -986,11 +986,10 @@ describe('Discord & Matrix channel adapters', () => {
       },
       statData: { 角色状态: { 好感度: 66, 心情: '温柔' }, 物品: ['玫瑰花', '雨伞'] },
     });
-    expect(mvuEmbed.description).toContain('- **地点**：粤菜馆');
-    expect(mvuEmbed.description).toContain('- **角色状态**');
-    expect(mvuEmbed.description).toContain('  - **好感度**：66');
-    expect(mvuEmbed.description).toContain('- **物品**：玫瑰花、雨伞');
-    expect(mvuEmbed.description).not.toContain('```json');
+    expect(mvuEmbed.fields?.some((f) => f.name === '▸ 角色状态' && f.value.includes('`好感度 66`'))).toBe(true);
+    expect(mvuEmbed.fields?.some((f) => f.name === '▸ 基础变量' && f.value.includes('- **物品**：玫瑰花、雨伞'))).toBe(true);
+    expect(mvuEmbed.description).toContain('- **背包**：玫瑰花');
+    expect(JSON.stringify(mvuEmbed)).not.toContain('```json');
 
     // Compact clickable option buttons + utility buttons (including 💭 思考过程 from <wave_plan>)
     expect(msg.components).toHaveLength(2);
@@ -1047,5 +1046,162 @@ describe('Discord & Matrix channel adapters', () => {
     });
     runner.syncConfigAndHeartbeat();
     expect(storage.getImRuntime().sidecarHeartbeatAt).toBeUndefined();
+  });
+
+  it('renders large nested MVU status bars as compact sectioned Status Embeds and Prose blocks with {{user}} dedupe and paired metric folding', async () => {
+    const largeStatData = {
+      $meta: { extensible: true },
+      剧情: {
+        当前时间: '2026年5月1日 20:30',
+        情景描述: '海滨观测站二层露台，海风吹拂，星图仪缓缓转动。',
+      },
+      苏澄: {
+        信赖值: 85,
+        位置: '海滨观测站二层露台',
+        活动: '扶着栏杆仰望猎户座星云，手里端着温热的红茶。',
+        想法: '今晚的能见度真好，希望能把这组数据顺利记录完。',
+        装束: {
+          发型: '低马尾，几缕碎发被海风吹到耳侧',
+          外套: '深蓝色长款防风外套，袖口微微挽起',
+          内搭: '米白色高领针织衫',
+          下装: '深灰百褶长裙',
+          鞋子: '棕色低跟短靴',
+        },
+        观测统计: {
+          光学镜: { 次数: 3, 曝光_本次: 12, 曝光_累计: 48, 描述: '焦距清晰，无云层遮挡' },
+          射电阵: { 次数: 1, 信号_本次: 0, 信号_累计: 5, 描述: '背景噪声偏低，接收稳定' },
+          汇总: { 发现_本次: 1, 发现_累计: 9, 连续观测_当前: 4, 连续观测_最大: 10 },
+        },
+      },
+      '{{user}}': {
+        位置: '旧玄关位置（应被去重）',
+        活动: '旧活动',
+      },
+      旅人: {
+        位置: '海滨观测站二层露台',
+        活动: '站在她身旁调试双筒望远镜',
+      },
+    };
+
+    const largeTurn = {
+      turnId: 'turn-mvu-large-1',
+      index: 8,
+      narrative: '<content>夜风掠过露台栏杆。\n「你看，猎户座的星云已经升起来了。」</content>',
+      statsSnapshot: {
+        timeOfDay: '2026年5月1日 20:30',
+        location: '海滨观测站二层露台',
+        mood: '专注',
+        affection: 85,
+      },
+      statData: largeStatData,
+      options: [
+        { label: '协助校准', category: '行动', text: '上前帮她微调赤道仪角度' },
+        { label: '递上披肩', category: '关怀', text: '把备用的羊毛披肩搭在她肩上' },
+      ],
+      createdAt: '2026-12-14T02:00:00.000Z',
+    };
+
+    // 1. Embed mode with statsDetail='mvu' -> dedicated Status Embed after story Embed
+    const embedPayloads = buildDiscordTurnPayloads({
+      turn: largeTurn,
+      charName: '苏澄',
+      userName: '旅人',
+      format: {
+        mode: 'clean',
+        includeHeader: true,
+        includeStats: true,
+        statsDetail: 'mvu',
+        includeOptions: true,
+      },
+      discord: {
+        displayStyle: 'embed',
+        enableButtons: true,
+      },
+    });
+
+    expect(embedPayloads.length).toBeGreaterThanOrEqual(2);
+    // First payload: clean story prose without status clutter
+    expect(embedPayloads[0].embeds?.[0]?.title).toBe('✦ 苏澄 · 第 #8 楼');
+    expect(embedPayloads[0].embeds?.[0]?.description).toContain('> 「你看，猎户座的星云已经升起来了。」');
+    expect(embedPayloads[0].embeds?.[0]?.fields).toBeUndefined();
+
+    // Second payload: dedicated Status Embed with promoted sections, inline badges, and deduped {{user}}
+    const statusEmbed = embedPayloads[1].embeds?.[0];
+    expect(statusEmbed?.title).toBe('📊 苏澄 · 实时状态');
+    const fieldNames = statusEmbed?.fields?.map((f) => f.name) ?? [];
+    expect(fieldNames).toContain('▸ 剧情');
+    expect(fieldNames).toContain('▸ 苏澄');
+    expect(fieldNames).toContain('▸ 苏澄 · 装束');
+    expect(fieldNames).toContain('▸ 苏澄 · 观测统计');
+    expect(fieldNames).toContain('▸ 旅人');
+    expect(fieldNames).not.toContain('▸ {{user}}');
+
+    const statSectionField = statusEmbed?.fields?.find((f) => f.name === '▸ 苏澄 · 观测统计');
+    expect(statSectionField?.value).toContain('`曝光 12/48`');
+    expect(statSectionField?.value).toContain('— 焦距清晰，无云层遮挡');
+    expect(statSectionField?.value).toContain('`发现 1/9`');
+    expect(statSectionField?.value).toContain('`连续观测 4/10`');
+
+    // Final payload carries ordered options and buttons, and every field respects Discord's 1024-char limit
+    const finalPayload = embedPayloads[embedPayloads.length - 1];
+    const optField = finalPayload.embeds?.[0]?.fields?.find((f) => f.name === '🧭 可选行动');
+    expect(optField?.value).toBe('1. **协助校准**：上前帮她微调赤道仪角度\n2. **递上披肩**：把备用的羊毛披肩搭在她肩上');
+    expect(finalPayload.components?.length).toBe(2);
+    for (const p of embedPayloads) {
+      for (const f of p.embeds?.[0]?.fields ?? []) {
+        expect(f.value.length).toBeLessThanOrEqual(1024);
+      }
+    }
+
+    // 2. Prose mode with statsDetail='mvu' -> renders compact sectioned Markdown MVU block
+    const prosePayloads = buildDiscordTurnPayloads({
+      turn: largeTurn,
+      charName: '苏澄',
+      userName: '旅人',
+      format: { mode: 'clean', includeHeader: true, includeStats: true, statsDetail: 'mvu', includeOptions: true },
+      discord: { displayStyle: 'prose', enableButtons: false },
+    });
+    const proseCombined = prosePayloads.map((p) => p.content ?? '').join('\n\n');
+    expect(proseCombined).toContain('### 📊 实时状态');
+    expect(proseCombined).toContain('**▸ 苏澄 · 观测统计**');
+    expect(proseCombined).toContain('`曝光 12/48`');
+    expect(proseCombined).not.toContain('旧玄关位置');
+
+    // 3. statsDetail='basic' -> stays in single Embed with compact 5-field statsSnapshot
+    const basicPayloads = buildDiscordTurnPayloads({
+      turn: largeTurn,
+      charName: '苏澄',
+      userName: '旅人',
+      format: { mode: 'clean', includeHeader: true, includeStats: true, statsDetail: 'basic', includeOptions: true },
+      discord: { displayStyle: 'embed', enableButtons: false },
+    });
+    expect(basicPayloads).toHaveLength(1);
+    expect(basicPayloads[0].embeds?.[0]?.fields?.some((f) => f.name === '📊 当前状态')).toBe(true);
+    expect(basicPayloads[0].embeds?.[0]?.fields?.some((f) => f.name === '▸ 苏澄 · 观测统计')).toBe(false);
+
+    // 4. Mobile /format stats=basic & stats=mvu commands persist statsDetail
+    const storage = createTempStorage();
+    storage.saveConfig({
+      imBridge: resolveImBridgeConfig({
+        enabled: true,
+        provider: 'discord',
+        discord: { apiBaseUrl: 'https://discord.com/api/v10', defaultChannelId: 'c1', allowedChannelIds: ['c1'], allowedUserIds: [] },
+      }),
+    });
+    const mockFetch = vi.fn(async () => new Response(JSON.stringify({ id: 'm1' }), { status: 200 }));
+    await tryHandleImSlashCommand(
+      storage,
+      { id: 'c-basic', provider: 'discord', chatId: 'c1', messageId: 'm1', text: '/format stats=basic', receivedAt: Date.now() },
+      mockFetch as unknown as typeof fetch,
+    );
+    expect(storage.getConfig().imBridge?.outputFormat.includeStats).toBe(true);
+    expect(storage.getConfig().imBridge?.outputFormat.statsDetail).toBe('basic');
+
+    await tryHandleImSlashCommand(
+      storage,
+      { id: 'c-mvu', provider: 'discord', chatId: 'c1', messageId: 'm2', text: '/format stats=mvu', receivedAt: Date.now() },
+      mockFetch as unknown as typeof fetch,
+    );
+    expect(storage.getConfig().imBridge?.outputFormat.statsDetail).toBe('mvu');
   });
 });

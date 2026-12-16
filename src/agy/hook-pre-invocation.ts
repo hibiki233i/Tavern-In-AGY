@@ -12,8 +12,33 @@ import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
+import { mergeChatAnalysisLorebooks, resolveActiveOpeningGreeting } from '../core/analyzer-engine.js';
+import { resolveMemoryPluginConfig } from '../core/memory-engine.js';
+import { getEffectiveDbBoundaryOrdinal } from '../core/table-db-engine.js';
+import {
+  resolveDirectorSubagentTypes,
+  resolvePeriodicAnalyzerConfig,
+  resolveTableDatabaseConfig,
+  type Lorebook,
+} from '../core/types.js';
+import {
+  enqueuePlotPlanSubagentJob,
+  isPlotPlannerEffectivelyEnabled,
+  isTableDbTriggerPlaceholder,
+  loadActiveTableDbLorebook,
+} from './table-db-runner.js';
+import {
+  ANALYZER_PROMPT_MARKER,
+  clearPendingAnalyzerQueue,
+  getFreshAnalyzerQueueInfo,
+  hasActiveAnalyzerJobInFlight,
+  isAnalyzerResumeCommand,
+  isAnalyzerStopCommand,
+  isAnalyzerSubagentPromptText,
+  isAnalyzerTriggerPlaceholder,
+  popAndBuildNextSubagentJob,
+} from './analyzer-runner.js';
 import { extractWaveOptions, readLastUserInputStamp, readRecentTranscriptTexts } from './transcript-reader.js';
-import type { Lorebook } from '../core/types.js';
 import type { HookOutput } from './hook-session-start.js';
 
 export interface PreInvocationInput {
@@ -127,8 +152,39 @@ export function handlePreInvocation(
     }
   }
 
-  // In Director Mode, story-writer subagent sessions are unlocked by SessionStart and marked `isWriterSubagent`.
-  // Never inject [Story Director] prompts into the writer itself or overwrite shared dispatch fields.
+  const analyzerCfg = resolvePeriodicAnalyzerConfig(config.periodicAnalyzer);
+  const analyzerEnabled = analyzerCfg.enabled;
+  const tableDbEnabled = resolveTableDatabaseConfig(config.tableDatabase).enabled;
+  const plotPlannerActive = isPlotPlannerEffectivelyEnabled(config);
+  const anyBackgroundJobEnabled = analyzerEnabled || tableDbEnabled || plotPlannerActive;
+
+  // In Director Mode, story-writer / story-analyzer subagent sessions are unlocked by SessionStart.
+  // Never inject [Story Director] prompts into the subagent itself or overwrite shared dispatch fields.
+  if (session.isAnalyzerSubagent) {
+    return {};
+  }
+  // Self-rescue for story-analyzer subagent: active whenever any background engine is enabled OR a manual job is queued.
+  if (
+    (anyBackgroundJobEnabled || getFreshAnalyzerQueueInfo(storage).count > 0) &&
+    !session.rpModeActive &&
+    isAnalyzerSubagentPromptText(lastUserInput)
+  ) {
+    const rescued = popAndBuildNextSubagentJob(storage);
+    session.isAnalyzerSubagent = true;
+    session.isWriterSubagent = true;
+    storage.saveSession(session);
+    if (rescued) {
+      const chunks = splitIntoInjectChunks(rescued.systemMessage, 20480);
+      if (chunks.length > 0) {
+        return {
+          injectSteps: chunks.map((chunk) => ({
+            systemMessage: { systemMessage: chunk },
+          })),
+        };
+      }
+    }
+    return {};
+  }
   if (config.directorMode && session.isWriterSubagent) {
     return {};
   }
@@ -227,6 +283,70 @@ export function handlePreInvocation(
       }
     }
 
+    // Manual trigger placeholders must NEVER fall through to story-writer as literal story prose
+    // even when auto switches are OFF!
+    const isManualBgPlaceholder =
+      isAnalyzerTriggerPlaceholder(lastUserInput) || isTableDbTriggerPlaceholder(lastUserInput);
+    const freshBgQueue = anyBackgroundJobEnabled || isManualBgPlaceholder
+      ? getFreshAnalyzerQueueInfo(storage)
+      : { count: 0, newestCreatedAt: 0, oldestCreatedAt: 0 };
+
+    if (anyBackgroundJobEnabled || isManualBgPlaceholder) {
+      // OOC stop/cancel analysis command: clear queued jobs without treating it as RP input
+      if (anyBackgroundJobEnabled && isAnalyzerStopCommand(lastUserInput)) {
+        const cleared = clearPendingAnalyzerQueue(storage);
+        session.lastUserInputHash = inputHash;
+        session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
+        storage.saveSession(session);
+        return {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage:
+                  `[Story Director · OOC] The user asked to stop background archive analysis / table tasks. Cleared ${cleared} pending job(s). Do NOT dispatch story-writer or story-analyzer; reply concisely confirming the queue has been cleared.`,
+              },
+            },
+          ],
+        };
+      }
+
+      // Direct manual trigger or OOC resume command for background analyzer / TableDB subagent
+      if (
+        isManualBgPlaceholder ||
+        (freshBgQueue.count > 0 && isAnalyzerResumeCommand(lastUserInput))
+      ) {
+        // Guard: if a story-analyzer subagent is ALREADY actively running this turn (e.g. PreInvocation
+        // fired on invocationNum=1 right after invoke_subagent returned), do NOT inject a second router
+        // prompt that could trick the director into killing the in-flight subagent!
+        if (hasActiveAnalyzerJobInFlight(storage)) {
+          return {};
+        }
+        if (freshBgQueue.count <= 0) {
+          return {};
+        }
+        // Clear any stale writer input so story-analyzer is never hijacked
+        shared.pendingDirectorInput = undefined;
+        shared.pendingDirectorInputAt = undefined;
+        storage.saveSession(shared);
+
+        const analyzerModel = analyzerCfg.subagentModel;
+        const { analyzerType } = resolveDirectorSubagentTypes(config.directorSubagentType);
+        session.lastUserInputHash = inputHash;
+        session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
+        storage.saveSession(session);
+        return {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage:
+                  `[Story Director · Analysis Router] There are ${freshBgQueue.count} queued background archive analysis task(s). Do NOT dispatch story-writer. Dispatch \`${analyzerType}\` via invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="${analyzerModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill the subagent, repeat while [REMAINING:N] > 0 (max 6 tasks), then reply with a concise 1-line summary.`,
+              },
+            },
+          ],
+        };
+      }
+    }
+
     // OOC panel-open request inside an active RP window -> open reader directly without dispatching a writer
     if (
       /^(?:帮我|请)?(?:打开|呼出|显示|重开|开启).*(?:侧边栏|面板|阅读器)|^open\s+(?:the\s+)?(?:side[- ]?pane|panel|reader)\b/i.test(
@@ -294,13 +414,49 @@ export function handlePreInvocation(
     if (convId !== 'default') {
       storage.saveSession(session);
     }
-    const writerType = config.directorSubagentType === 'self' ? 'self' : 'story-writer';
+    const { writerType, analyzerType } = resolveDirectorSubagentTypes(config.directorSubagentType);
+    const postCommitAnalysisNote =
+      (analyzerEnabled || tableDbEnabled) && analyzerCfg.executor === 'subagent'
+        ? ` If the writer reply includes [PENDING_ANALYSIS:<count> model=<tier>...] (optional type=<agent>), dispatch \`${analyzerType}\` (or the specified type) via invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="<tier>", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill it, repeat while [REMAINING:N] > 0 (max 6 tasks), then strip the tag and reply with only the 1-line floor index.`
+        : '';
+    if (plotPlannerActive && shared.pendingDirectorInput) {
+      const activeSlotForPlot = config.activeChatSlots?.[card.id] || 'default';
+      const storyKeyForPlot = resolveStoryKey(card.id, activeSlotForPlot);
+      if (analyzerCfg.executor === 'external_api') {
+        return {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage:
+                  `[Story Director · Two-Stage Plot + Turn Router] Step 1: Run pre-generation plot planning via call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_get_state", Arguments={"runPlotPlan": true}). Step 2: Immediately delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(formatWriterDispatch(turnId))}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
+              },
+            },
+          ],
+        };
+      }
+      enqueuePlotPlanSubagentJob(storage, {
+        storyKey: storyKeyForPlot,
+        cardId: card.id,
+        userInput: shared.pendingDirectorInput,
+        inputHash: hashText(shared.pendingDirectorInput),
+      });
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage:
+                `[Story Director · Two-Stage Plot + Turn Router] Step 1: Dispatch \`${analyzerType}\` via invoke_subagent(TypeName="${analyzerType}", Role="Story Plot Planner", Model="${analyzerCfg.subagentModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), wait for completion, and immediately kill that subagent. Step 2: Immediately delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(formatWriterDispatch(turnId))}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.${postCommitAnalysisNote}`,
+            },
+          },
+        ],
+      };
+    }
     return {
       injectSteps: [
         {
           systemMessage: {
             systemMessage:
-              `[Story Director · Turn Router] Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(formatWriterDispatch(turnId))}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
+              `[Story Director · Turn Router] Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(formatWriterDispatch(turnId))}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.${postCommitAnalysisNote}`,
           },
         },
       ],
@@ -321,6 +477,23 @@ export function handlePreInvocation(
 
   const activeSlot = config.activeChatSlots?.[card.id] || 'default';
   const storyKey = resolveStoryKey(card.id, activeSlot);
+  const chatAnalysisLorebook = analyzerEnabled
+    ? storage.getChatAnalysisLorebook(storyKey)
+    : null;
+  const tableDbLorebook = tableDbEnabled
+    ? loadActiveTableDbLorebook(storage, storyKey)
+    : null;
+  const mergedBooks = chatAnalysisLorebook
+    ? mergeChatAnalysisLorebooks(card.embeddedLorebook, lorebooks, chatAnalysisLorebook)
+    : { embeddedLorebook: card.embeddedLorebook, lorebooks };
+  const effectivePreLorebooks = tableDbLorebook
+    ? [...mergedBooks.lorebooks, tableDbLorebook]
+    : mergedBooks.lorebooks;
+  const effectiveCard =
+    mergedBooks.embeddedLorebook !== card.embeddedLorebook
+      ? { ...card, embeddedLorebook: mergedBooks.embeddedLorebook }
+      : card;
+
   const scopeSwitched = session.sessionStartCardId !== card.id ||
     (session.sessionStartStoryKey !== undefined && session.sessionStartStoryKey !== storyKey) ||
     session.sessionStartContextEpoch !== shared.storyContextEpoch;
@@ -333,6 +506,7 @@ export function handlePreInvocation(
     session.lastStateInjectedHash = '';
     session.lastFallbackMvuSignature = undefined;
   }
+  // Defensively merge transcript texts with local recentMessages cache
   const transcriptTexts = loadedTurns ? [] : readRecentTranscriptTexts(payload.transcriptPath, 30);
   const latestOptions = extractWaveOptions(transcriptTexts);
   if (latestOptions.length > 0) {
@@ -408,6 +582,21 @@ export function handlePreInvocation(
     const pendingForkNow = storage.peekPendingFork();
     const pendingFork =
       pendingForkNow && pendingForkNow.cardId === card.id ? storage.consumePendingFork() : null;
+    const preMemCfg = resolveMemoryPluginConfig(config.memoryPlugin);
+    const preDbState = tableDbEnabled ? storage.getStoryTableDatabase(storyKey) : null;
+    const preTakeoverActive = Boolean(
+      preMemCfg.enabled &&
+        preMemCfg.longTermMode === 'table_db_takeover' &&
+        tableDbEnabled &&
+        tableDbLorebook,
+    );
+    const preDbCoveredOrdinal = preTakeoverActive
+      ? getEffectiveDbBoundaryOrdinal(preDbState)
+      : 0;
+    const preHasOpening = Boolean(
+      resolveActiveOpeningGreeting(card, config.activeGreetingIndices?.[storyKey] ?? 0),
+    );
+
     if (pendingFork) {
       session.state = { ...session.state, ...pendingFork.state };
       if (pendingFork.statData) {
@@ -417,7 +606,13 @@ export function handlePreInvocation(
         pendingFork.turns,
         card.name,
         config.legacyUserName || config.userName || 'User',
-        { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
+        {
+          maxContextTokens: 150_000,
+          memoryPlugin: config.memoryPlugin,
+          tableDbTakeoverActive: preTakeoverActive,
+          tableDbCoveredOrdinal: preDbCoveredOrdinal,
+          hasOpeningGreeting: preHasOpening,
+        },
         activeRegexScripts,
       );
     } else {
@@ -427,7 +622,13 @@ export function handlePreInvocation(
           existingTurns,
           card.name,
           config.legacyUserName || config.userName || 'User',
-          { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
+          {
+            maxContextTokens: 150_000,
+            memoryPlugin: config.memoryPlugin,
+            tableDbTakeoverActive: preTakeoverActive,
+            tableDbCoveredOrdinal: preDbCoveredOrdinal,
+            hasOpeningGreeting: preHasOpening,
+          },
           activeRegexScripts,
         );
       }
@@ -435,14 +636,15 @@ export function handlePreInvocation(
 
     const startBundle = assembleSessionStart({
       config,
-      card,
+      card: effectiveCard,
       preset,
-      lorebooks,
+      lorebooks: effectivePreLorebooks,
       session,
       resumedStoryBlock,
       // Scan with the same buffer PreInvocation is about to use, so this fallback bundle honors
       // keyword-triggered entries and their SillyTavern slots instead of injecting constants only.
       recentTurnTexts: scanMessages,
+      tableDbEnabled: tableDbEnabled && Boolean(tableDbLorebook),
     });
     session.variables = startBundle.variables;
     session.statData = startBundle.statData;
@@ -468,12 +670,13 @@ export function handlePreInvocation(
 
   const bundle = assemblePreInvocation({
     config,
-    card,
+    card: effectiveCard,
     preset,
-    lorebooks,
+    lorebooks: effectivePreLorebooks,
     session,
     recentMessages: scanMessages,
     scriptInjectedPrompts,
+    tableDbEnabled: tableDbEnabled && Boolean(tableDbLorebook),
   });
 
   session.sessionStartStoryKey = storyKey;

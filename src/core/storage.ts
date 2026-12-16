@@ -10,6 +10,7 @@ import {
   type ImBridgeSecrets,
   type Lorebook,
   type PendingForkContext,
+  type PeriodicAnalyzerSecrets,
   type Preset,
   type RegexScript,
   type SessionRuntime,
@@ -17,6 +18,8 @@ import {
   type TavernConfig,
   type TavernHelperScript,
 } from './types.js';
+import type { StoryAnalyzerState } from './analyzer-engine.js';
+import type { StoryTableDatabaseState } from './table-db-types.js';
 
 const RUNTIME_DATA_DIR_POINTER = path.join(
   os.homedir(),
@@ -449,6 +452,112 @@ export class TavernStorage {
     const next = updater(this.getImRuntime());
     writeJsonAtomic(this.subPath('im-runtime.json'), next);
     return next;
+  }
+
+  // --- Periodic Analyzer Secrets (isolated from config.json & UI bootstrap payloads) ---
+  getAnalyzerSecrets(): PeriodicAnalyzerSecrets {
+    const saved = readJsonSafe<PeriodicAnalyzerSecrets>(this.subPath('analyzer-secrets.json'));
+    return saved && typeof saved === 'object' ? saved : {};
+  }
+
+  saveAnalyzerSecrets(patch: Partial<PeriodicAnalyzerSecrets>): PeriodicAnalyzerSecrets {
+    const current = this.getAnalyzerSecrets();
+    const merged: PeriodicAnalyzerSecrets = { ...current };
+    if ('externalApiKey' in patch) {
+      const v = (patch.externalApiKey ?? '').trim();
+      if (v) merged.externalApiKey = v;
+      else delete merged.externalApiKey;
+    }
+    const target = this.subPath('analyzer-secrets.json');
+    writeJsonAtomic(target, merged);
+    try {
+      fs.chmodSync(target, 0o600);
+    } catch {
+      // chmod is best-effort on Windows
+    }
+    return merged;
+  }
+
+  // --- Per-Playthrough Dynamic Analysis Lorebook (`chat-lorebooks/<storyKey>.json`) ---
+  getChatAnalysisLorebook(storyKey: string): Lorebook | null {
+    return this.readJsonCached<Lorebook>(this.subPath('chat-lorebooks', `${safeId(storyKey)}.json`));
+  }
+
+  saveChatAnalysisLorebook(storyKey: string, lorebook: Lorebook): Lorebook {
+    const p = this.subPath('chat-lorebooks', `${safeId(storyKey)}.json`);
+    try {
+      writeJsonAtomic(p, lorebook);
+    } finally {
+      this.invalidateCache(p);
+    }
+    return lorebook;
+  }
+
+  deleteChatAnalysisLorebook(storyKey: string): void {
+    const p = this.subPath('chat-lorebooks', `${safeId(storyKey)}.json`);
+    if (!fs.existsSync(p)) return;
+    try {
+      fs.unlinkSync(p);
+    } finally {
+      this.invalidateCache(p);
+    }
+  }
+
+  // --- Per-Playthrough Analyzer Bookmarks, Snapshots & Logs (`analyzer-state/<storyKey>.json`) ---
+  getStoryAnalyzerState(storyKey: string): StoryAnalyzerState | null {
+    return this.readJsonCached<StoryAnalyzerState>(
+      this.subPath('analyzer-state', `${safeId(storyKey)}.json`),
+    );
+  }
+
+  saveStoryAnalyzerState(storyKey: string, state: StoryAnalyzerState): StoryAnalyzerState {
+    const p = this.subPath('analyzer-state', `${safeId(storyKey)}.json`);
+    try {
+      writeJsonAtomic(p, state);
+    } finally {
+      this.invalidateCache(p);
+    }
+    return state;
+  }
+
+  deleteStoryAnalyzerState(storyKey: string): void {
+    const p = this.subPath('analyzer-state', `${safeId(storyKey)}.json`);
+    if (!fs.existsSync(p)) return;
+    try {
+      fs.unlinkSync(p);
+    } finally {
+      this.invalidateCache(p);
+    }
+  }
+
+  // --- Per-Playthrough Structured Memory Database (`table-db/<storyKey>.json`) ---
+  getStoryTableDatabase(storyKey: string): StoryTableDatabaseState | null {
+    return this.readJsonCached<StoryTableDatabaseState>(
+      this.subPath('table-db', `${safeId(storyKey)}.json`),
+    );
+  }
+
+  saveStoryTableDatabase(
+    storyKey: string,
+    state: StoryTableDatabaseState,
+  ): StoryTableDatabaseState {
+    const p = this.subPath('table-db', `${safeId(storyKey)}.json`);
+    try {
+      writeJsonAtomic(p, state);
+    } finally {
+      this.invalidateCache(p);
+    }
+    return state;
+  }
+
+  deleteStoryTableDatabase(storyKey: string): void {
+    const p = this.subPath('table-db', `${safeId(storyKey)}.json`);
+    if (!fs.existsSync(p)) return;
+    try {
+      fs.unlinkSync(p);
+    } finally {
+      this.invalidateCache(p);
+    }
   }
 
   private listCollection<T>(folder: string): T[] {

@@ -2,12 +2,12 @@ import {
   buildDiscordMvuEmbed,
   buildDiscordThinkingEmbed,
   extractAllThinkingFromTurn,
-  formatMvuAsBulletList,
   resolveDiscordDisplayStyle,
   type DiscordEmbed,
 } from '../core/discord-formatter.js';
 import { extractTurnOptions } from '../core/im-formatter.js';
 import { readableMvuData } from '../core/mvu-data.js';
+import { buildMvuStatusSections, formatMvuSectionsAsMarkdown } from '../core/mvu-status-formatter.js';
 import {
   applyMvuUpdates,
   extractInitVarFromLorebooks,
@@ -185,7 +185,7 @@ export async function tryHandleImSlashCommand(
       '`/rollback` — 撤回最新一楼（用于手机端重 Roll）',
       '`/cards` / `/card <序号>` — 查看或切换角色卡',
       '`/slots` / `/slot <序号|new>` — 查看、切换或新建周目存档',
-      '`/format [clean|raw|summary] [think=on|off] [style=prose|embed|plain]` — 查看或切换输出格式',
+      '`/format [clean|raw|summary] [think=on|off] [stats=mvu|basic|off] [style=prose|embed|plain]` — 查看或切换输出格式',
     ];
     await sendCommandReply(
       storage,
@@ -253,25 +253,28 @@ export async function tryHandleImSlashCommand(
     const cleanStat = readableMvuData(session.statData ?? {});
     const embed = buildDiscordMvuEmbed({
       charName: activeCard?.name,
+      userName: cfg.userName,
       sessionState: session.state,
       statData: cleanStat,
       embedColor,
     });
-    const mvuBullets = Object.keys(cleanStat).length > 0
-      ? formatMvuAsBulletList(cleanStat).join('\n').slice(0, 3200)
-      : '- （当前无 MVU 变量）';
-    const plainLines = [
-      `📊 ${activeCard?.name ?? '角色'} · 实时状态`,
-      `- **时辰**：${session.state.timeOfDay || '未记录'}`,
-      `- **地点**：${session.state.location || '未记录'}`,
-      `- **情绪**：${session.state.mood || '未记录'}`,
-      `- **好感**：${session.state.affection}`,
-      `- **衣着**：${session.state.outfit || '未记录'}`,
-      '',
-      '**MVU 变量**',
-      mvuBullets,
-    ];
-    await sendCommandReply(storage, msg, { text: plainLines.join('\n'), discordEmbed: embed }, fetchImpl);
+    const mvuSections = buildMvuStatusSections(cleanStat, {
+      userName: cfg.userName,
+      charName: activeCard?.name,
+      useCodeTicks: false,
+    });
+    const mvuPlain =
+      mvuSections.length > 0
+        ? formatMvuSectionsAsMarkdown(mvuSections, { heading: `📊 ${activeCard?.name ?? '角色'} · 实时状态` }).slice(0, 3600)
+        : [
+            `📊 ${activeCard?.name ?? '角色'} · 实时状态`,
+            `- **时辰**：${session.state.timeOfDay || '未记录'}`,
+            `- **地点**：${session.state.location || '未记录'}`,
+            `- **情绪**：${session.state.mood || '未记录'}`,
+            `- **好感**：${session.state.affection}`,
+            `- **衣着**：${session.state.outfit || '未记录'}`,
+          ].join('\n');
+    await sendCommandReply(storage, msg, { text: mvuPlain, discordEmbed: embed }, fetchImpl);
     return true;
   }
 
@@ -287,6 +290,7 @@ export async function tryHandleImSlashCommand(
       {
         turn: latest,
         charName: activeCard?.name,
+        userName: cfg.userName,
         avatarDataUrl: activeCard?.avatarDataUrl,
         turnSource: 'im',
         turnImTarget: { provider: msg.provider, chatId: msg.chatId, receiveIdType: msg.receiveIdType },
@@ -447,8 +451,8 @@ export async function tryHandleImSlashCommand(
         msg,
         {
           text: [
-            `🎨 当前输出配置：mode=${f.mode} | 思考块=${f.includeThinking ? 'on' : 'off'} | 状态=${f.includeStats ? 'on' : 'off'} | 摘要=${f.includeSummary ? 'on' : 'off'} | 样式=${style}`,
-            '示例：/format clean think=on style=prose 或 /format raw style=embed',
+            `🎨 当前输出配置：mode=${f.mode} | 思考块=${f.includeThinking ? 'on' : 'off'} | 状态=${f.includeStats ? (f.statsDetail ?? 'mvu') : 'off'} | 摘要=${f.includeSummary ? 'on' : 'off'} | 样式=${style}`,
+            '示例：/format clean stats=mvu style=embed 或 /format clean stats=basic style=prose',
           ].join('\n'),
         },
         fetchImpl,
@@ -462,8 +466,13 @@ export async function tryHandleImSlashCommand(
       if (tok === 'clean' || tok === 'raw' || tok === 'summary') nextFormat.mode = tok;
       else if (tok === 'think=on') nextFormat.includeThinking = true;
       else if (tok === 'think=off') nextFormat.includeThinking = false;
-      else if (tok === 'stats=on') nextFormat.includeStats = true;
-      else if (tok === 'stats=off') nextFormat.includeStats = false;
+      else if (tok === 'stats=on' || tok === 'stats=mvu') {
+        nextFormat.includeStats = true;
+        nextFormat.statsDetail = 'mvu';
+      } else if (tok === 'stats=basic') {
+        nextFormat.includeStats = true;
+        nextFormat.statsDetail = 'basic';
+      } else if (tok === 'stats=off') nextFormat.includeStats = false;
       else if (tok === 'summary=on') nextFormat.includeSummary = true;
       else if (tok === 'summary=off') nextFormat.includeSummary = false;
       else if (tok === 'style=prose') {
@@ -487,7 +496,7 @@ export async function tryHandleImSlashCommand(
       storage,
       msg,
       {
-        text: `✅ 已更新输出格式：mode=${updated.outputFormat.mode} | 思考块=${updated.outputFormat.includeThinking ? 'on' : 'off'} | 状态=${updated.outputFormat.includeStats ? 'on' : 'off'} | 样式=${resolveDiscordDisplayStyle(updated.discord)}`,
+        text: `✅ 已更新输出格式：mode=${updated.outputFormat.mode} | 思考块=${updated.outputFormat.includeThinking ? 'on' : 'off'} | 状态=${updated.outputFormat.includeStats ? (updated.outputFormat.statsDetail ?? 'mvu') : 'off'} | 样式=${resolveDiscordDisplayStyle(updated.discord)}`,
       },
       fetchImpl,
     );
@@ -547,6 +556,7 @@ export async function handleDiscordComponentInteraction(
       : session.state;
     const embed = buildDiscordMvuEmbed({
       charName: activeCard?.name,
+      userName: cfg.userName,
       turnIndex: turn?.index,
       sessionState: stateForDisplay,
       statData: readableMvuData(rawStat),

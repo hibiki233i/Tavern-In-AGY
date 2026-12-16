@@ -303,12 +303,22 @@ export function scanLorebooks(
   // Sort by ST order descending (higher order = higher priority)
   candidates.sort((a, b) => b.entry.order - a.entry.order);
 
-  const budget =
+  // Isolate structured TableDB virtual lorebook budget from standard card/external lorebooks
+  // so high-order DB rows (10000+) never inflate card budgets or starve card green-light entries.
+  const standardBooks = lorebooks.filter((b) => !b.id.startsWith('table-db-'));
+  const tableDbBooks = lorebooks.filter((b) => b.id.startsWith('table-db-'));
+  const standardBudget =
     options.tokenBudgetOverride ??
-    Math.max(512, ...lorebooks.map((b) => b.tokenBudget || 2048));
+    Math.max(512, ...(standardBooks.length > 0 ? standardBooks : lorebooks).map((b) => b.tokenBudget || 2048));
+  const tableDbBudget =
+    options.tokenBudgetOverride ??
+    Math.max(2048, ...tableDbBooks.map((b) => b.tokenBudget || 16384));
 
   const triggered: TriggeredLorebookEntry[] = [];
-  let usedTokens = 0;
+  let usedStandardTokens = 0;
+  let usedTableDbTokens = 0;
+  let triggeredStandardCount = 0;
+  let triggeredTableDbCount = 0;
 
   for (const item of candidates) {
     const lastTurn = options.injectedLorebookTurns[item.entryKey];
@@ -322,12 +332,22 @@ export function scanLorebooks(
     }
 
     const cost = estimateTokens(item.entry.content);
-    if (triggered.length > 0 && usedTokens + cost > budget) {
-      continue;
+    const isTableDb = item.bookId.startsWith('table-db-');
+    if (isTableDb) {
+      if (triggeredTableDbCount > 0 && usedTableDbTokens + cost > tableDbBudget) {
+        continue;
+      }
+      triggered.push(item);
+      usedTableDbTokens += cost;
+      triggeredTableDbCount += 1;
+    } else {
+      if (triggeredStandardCount > 0 && usedStandardTokens + cost > standardBudget) {
+        continue;
+      }
+      triggered.push(item);
+      usedStandardTokens += cost;
+      triggeredStandardCount += 1;
     }
-
-    triggered.push(item);
-    usedTokens += cost;
   }
 
   return {
@@ -335,6 +355,6 @@ export function scanLorebooks(
     constantAfter,
     triggered,
     skippedByCooldown,
-    estimatedTokens: usedTokens,
+    estimatedTokens: usedStandardTokens + usedTableDbTokens,
   };
 }

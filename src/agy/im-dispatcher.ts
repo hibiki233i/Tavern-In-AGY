@@ -214,9 +214,10 @@ export async function dispatchImTurnOutput(
   params: {
     turn: Pick<
       StoryTurn,
-      'turnId' | 'index' | 'userMessage' | 'narrative' | 'displayNarrative' | 'thought' | 'memorySummary' | 'statsSnapshot' | 'options' | 'createdAt'
+      'turnId' | 'index' | 'userMessage' | 'narrative' | 'displayNarrative' | 'thought' | 'memorySummary' | 'statsSnapshot' | 'statData' | 'options' | 'createdAt'
     >;
     charName?: string;
+    userName?: string;
     avatarDataUrl?: string;
     turnSource?: 'im' | 'ui' | 'chat';
     turnImTarget?: ImTargetRef;
@@ -224,7 +225,9 @@ export async function dispatchImTurnOutput(
   },
   fetchImpl: typeof fetch = fetch,
 ): Promise<ImSendResult & { skipped?: boolean }> {
-  const config = resolveImBridgeConfig(storage.getConfig().imBridge);
+  const rootConfig = storage.getConfig();
+  const config = resolveImBridgeConfig(rootConfig.imBridge);
+  const resolvedUserName = params.userName ?? rootConfig.userName;
   if (!params.forceSend && (!config.enabled || !config.outboundEnabled)) {
     return { ok: true, chunksSent: 0, detail: '外部 IM 出站推送未开启', skipped: true };
   }
@@ -266,6 +269,7 @@ export async function dispatchImTurnOutput(
     const payloads = buildDiscordTurnPayloads({
       turn: params.turn,
       charName: params.charName,
+      userName: resolvedUserName,
       avatarDataUrl: params.avatarDataUrl,
       format: config.outputFormat,
       discord: config.discord,
@@ -314,6 +318,7 @@ export async function dispatchImTurnOutput(
     const formatted = formatImTurnOutput({
       turn: params.turn,
       charName: params.charName,
+      userName: resolvedUserName,
       format: config.outputFormat,
     });
 

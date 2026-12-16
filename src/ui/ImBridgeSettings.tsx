@@ -6,6 +6,7 @@ import {
   type ImInboundMode,
   type ImOutputContentMode,
   type ImProvider,
+  type ImStatsDetailLevel,
 } from '../core/types';
 
 export interface ImBridgeStatusSummary {
@@ -778,7 +779,7 @@ export function ImBridgeSettings({
                 })
               }
             />
-            <span>附带地点/情绪/好感状态</span>
+            <span>附带角色状态栏</span>
           </label>
           <label className="row" style={{ justifyContent: 'flex-start', gap: 6 }}>
             <input
@@ -832,6 +833,29 @@ export function ImBridgeSettings({
             />
             <span>剥离残留自定义标签</span>
           </label>
+        </div>
+
+        <div className="row" style={{ marginTop: 6 }}>
+          <span className="muted">状态栏详略度</span>
+          <select
+            className="input"
+            style={{ width: 210 }}
+            value={cfg.outputFormat.statsDetail ?? 'mvu'}
+            disabled={busy || !cfg.outputFormat.includeStats}
+            onChange={(e) =>
+              savePatch({
+                imBridge: {
+                  outputFormat: {
+                    ...cfg.outputFormat,
+                    statsDetail: e.target.value as ImStatsDetailLevel,
+                  },
+                },
+              })
+            }
+          >
+            <option value="mvu">完整 MVU 状态栏（推荐 · 紧凑分栏）</option>
+            <option value="basic">仅 5 项基础摘要（时辰/地点/情绪等）</option>
+          </select>
         </div>
 
         <div className="row" style={{ marginTop: 6 }}>

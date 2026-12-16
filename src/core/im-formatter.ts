@@ -4,13 +4,15 @@ import {
   type StoryTurn,
 } from './types.js';
 import { closeDanglingCotTags } from './regex-engine.js';
+import { buildMvuStatusSections, formatMvuSectionsAsMarkdown } from './mvu-status-formatter.js';
 
 export interface FormatImTurnInput {
   turn: Pick<
     StoryTurn,
-    'index' | 'userMessage' | 'narrative' | 'displayNarrative' | 'thought' | 'memorySummary' | 'statsSnapshot' | 'options'
+    'index' | 'userMessage' | 'narrative' | 'displayNarrative' | 'thought' | 'memorySummary' | 'statsSnapshot' | 'statData' | 'options'
   >;
   charName?: string;
+  userName?: string;
   format?: Partial<ImOutputFormatConfig>;
 }
 
@@ -316,8 +318,20 @@ export function formatImTurnOutput(input: FormatImTurnInput): FormattedImTurnOut
   }
 
   if (fmt.includeStats) {
-    const statsLine = buildStatsLine(turn);
-    if (statsLine) sections.push(statsLine);
+    const mvuSections =
+      fmt.statsDetail !== 'basic'
+        ? buildMvuStatusSections(turn.statData, {
+            userName: input.userName,
+            charName,
+            useCodeTicks: false,
+          })
+        : [];
+    if (mvuSections.length > 0) {
+      sections.push(formatMvuSectionsAsMarkdown(mvuSections, { heading: '【实时状态】' }));
+    } else {
+      const statsLine = buildStatsLine(turn);
+      if (statsLine) sections.push(statsLine);
+    }
   }
 
   if (fmt.includeOptions) {

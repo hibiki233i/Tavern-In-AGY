@@ -13,6 +13,7 @@ export const DEFAULT_MEMORY_PLUGIN_CONFIG: MemoryPluginConfig = {
   summaryLengthHint: 200,
   customPrompt: '',
   summaryDisplayMode: 'fold',
+  longTermMode: 'light_summary',
 };
 
 export function resolveMemoryPluginConfig(
@@ -28,22 +29,36 @@ export function resolveMemoryPluginConfig(
     ? Math.max(50, Math.min(800, Math.floor(lengthRaw)))
     : DEFAULT_MEMORY_PLUGIN_CONFIG.summaryLengthHint;
 
+  const longTermMode =
+    raw?.longTermMode === 'table_db_takeover' || raw?.longTermMode === 'hybrid_both'
+      ? raw.longTermMode
+      : 'light_summary';
+
   return {
     enabled: Boolean(raw?.enabled),
     recentFullFloors,
     summaryLengthHint,
     customPrompt: typeof raw?.customPrompt === 'string' ? raw.customPrompt : '',
     summaryDisplayMode: raw?.summaryDisplayMode === 'hide' ? 'hide' : 'fold',
+    longTermMode,
   };
 }
 
 /**
  * Builds the concise prompt contract instructing the model to append a ~200-char
  * per-turn summary inside `<memory_summary>...</memory_summary>`.
+ * When `longTermMode === 'table_db_takeover'` and `tableDbEnabled` is true,
+ * skips injecting the contract to save main-model tokens & attention.
  */
-export function buildMemoryPromptInstruction(raw?: Partial<MemoryPluginConfig> | null): string {
+export function buildMemoryPromptInstruction(
+  raw?: Partial<MemoryPluginConfig> | null,
+  options?: { tableDbEnabled?: boolean },
+): string {
   const cfg = resolveMemoryPluginConfig(raw);
   if (!cfg.enabled) return '';
+  if (cfg.longTermMode === 'table_db_takeover' && options?.tableDbEnabled === true) {
+    return '';
+  }
 
   const custom = (cfg.customPrompt ?? '').trim();
   if (custom) {

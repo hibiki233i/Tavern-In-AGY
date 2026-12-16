@@ -8,6 +8,28 @@ import { isDeepStrictEqual } from 'node:util';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import {
+  buildAnalyzerStatusSnapshot,
+  clearPendingAnalyzerQueue,
+  commitSubagentAnalysisResult,
+  evaluatePostCommitBackgroundWork,
+  fetchAnalyzerExternalModels,
+  popAndBuildNextSubagentJob,
+  rollbackAnalyzerOutput,
+  runManualAnalyzerTasks,
+  syncAnalyzerOnHistoryMutation,
+} from './analyzer-runner.js';
+import {
+  applyCustomTemplateToTableDb,
+  exportActiveTableDbTemplateJson,
+  getTableDatabaseStatusSnapshot,
+  loadActiveTableDbLorebook,
+  mutateStoryTableDbRow,
+  runExternalApiPlotPlan,
+  runManualTableDbUpdate,
+  syncTableDbAfterRollback,
+} from './table-db-runner.js';
+import { createEmptyChatAnalysisLorebook } from '../core/analyzer-engine.js';
 import { proxyChatApi } from './external-api-proxy.js';
 import {
   buildSanitizedImBridgeStatus,
@@ -63,6 +85,9 @@ import {
 import {
   createDefaultState,
   resolveImBridgeConfig,
+  resolvePeriodicAnalyzerConfig,
+  resolvePlotPlannerConfig,
+  resolveTableDatabaseConfig,
   type CharacterCard,
   type ImBridgeConfig,
   type Lorebook,
@@ -566,13 +591,17 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
       ? undefined
       : (session.scopedVariables?.chatByStoryKey?.[storyKey] ?? {}),
     imBridgeStatus: buildSanitizedImBridgeStatus(storage),
+    analyzerStatus: buildAnalyzerStatusSnapshot(storage),
+    ...(opts?.slimForPanelOpen
+      ? {}
+      : { tableDbStatus: getTableDatabaseStatusSnapshot(storage, { skipDiskIfDisabled: true }) }),
     dataDir: storage.rootDir,
   };
 }
 
 export const server = new McpServer({
   name: 'tavern-in-agy',
-  version: '0.8.9',
+  version: '0.9.0',
 });
 
 // Static allowlist of trusted read-only public CDNs for CSP `connectDomains`.
@@ -896,12 +925,32 @@ server.registerTool(
     void dispatchImTurnOutput(storage, {
       turn,
       charName: activeCardForMvu?.name,
+      userName: config.userName,
       avatarDataUrl: activeCardForMvu?.avatarDataUrl,
       turnSource,
       turnImTarget,
     }).catch((err) => {
       console.error('[TavernIM] Outbound dispatch error:', err);
     });
+
+    // Unified post-commit background work (strict TableDB -> RUBY ordering, supports both external_api & flash subagent)
+    const analyzerEval = evaluatePostCommitBackgroundWork(storage, {
+      card: activeCardForMvu,
+      storyKey,
+      turns: storyLog.readTurns(storyKey),
+    });
+    const analyzerSubagentType =
+      config.directorSubagentType === 'story-writer-enhanced'
+        ? 'story-analyzer-enhanced'
+        : 'story-analyzer';
+    const analyzerTypeSuffix =
+      analyzerSubagentType === 'story-analyzer-enhanced' ? ` type=${analyzerSubagentType}` : '';
+    const analyzerNotice =
+      analyzerEval.mode === 'subagent' && analyzerEval.queuedCount > 0
+        ? ` [PENDING_ANALYSIS:${analyzerEval.queuedCount} model=${analyzerEval.subagentModel ?? 'flash'}${analyzerTypeSuffix}]`
+        : analyzerEval.mode === 'external_api' && analyzerEval.queuedCount > 0
+          ? ` (后台记忆库/档案同步已启动: ${analyzerEval.queuedCount} 项)`
+          : '';
 
     // Return a slim delta payload (~1 KB instead of full bootstrap) to keep conversation trajectory lean;
     // omit per-turn statData snapshot from wire payload (already persisted to JSONL for rollback and returned once at top-level).
@@ -910,7 +959,7 @@ server.registerTool(
       content: [
         {
           type: 'text',
-          text: `Committed turn #${turn.index} (${turn.turnId}). MVU patches applied: ${mvuRes.appliedCount}.`,
+          text: `Committed turn #${turn.index} (${turn.turnId}). MVU patches applied: ${mvuRes.appliedCount}.${analyzerNotice}`,
         },
       ],
       structuredContent: {
@@ -919,6 +968,7 @@ server.registerTool(
         sessionState: session.state,
         statData: readableMvuData(session.statData ?? {}),
         latestOptions: session.latestOptions,
+        ...(analyzerEval.queuedCount > 0 ? { pendingAnalysis: analyzerEval } : {}),
       },
     };
   },
@@ -929,12 +979,41 @@ server.registerTool(
   {
     title: 'Get Live RP State & MVU stat_data',
     description:
-      'Read the active character card summary, current live RP state, MVU `stat_data`, and active preset name.',
+      'Read the active character card summary, current live RP state, MVU `stat_data`, and active preset name. Pass `pullAnalyzerJob: true` inside `story-analyzer` to pull a queued background job, or `runPlotPlan: true` inside `story-director` to run QRF pre-generation plot planning.',
     inputSchema: {
       conversationId: z.string().optional(),
+      pullAnalyzerJob: z.boolean().optional(),
+      runPlotPlan: z.boolean().optional(),
     },
   },
-  async () => {
+  async (args, { signal }) => {
+    if (args.runPlotPlan) {
+      const plotRes = await runExternalApiPlotPlan(storage, { signal });
+      return {
+        content: [{ type: 'text', text: `${plotRes.summary} [PLOT_READY]` }],
+        structuredContent: { plotPlan: plotRes },
+      };
+    }
+    if (args.pullAnalyzerJob) {
+      const popped = popAndBuildNextSubagentJob(storage);
+      if (!popped) {
+        return {
+          content: [{ type: 'text', text: 'No pending background archive analysis job in queue. [REMAINING:0]' }],
+          structuredContent: { analyzerJob: null, remainingAfterPop: 0 },
+        };
+      }
+      return {
+        content: [{ type: 'text', text: popped.systemMessage }],
+        structuredContent: {
+          analyzerJob: {
+            jobId: popped.job.jobId,
+            taskKey: popped.job.taskKey,
+            displayName: popped.job.displayName,
+            remainingAfterPop: popped.remainingAfterPop,
+          },
+        },
+      };
+    }
     const config = storage.getConfig();
     const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
     const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
@@ -972,9 +1051,36 @@ server.registerTool(
       activeGoals: z.array(z.string()).optional(),
       summary: z.string().optional(),
       customFields: z.record(z.string()).optional(),
+      analysisCommit: z
+        .object({
+          jobId: z.string(),
+          content: z.string(),
+        })
+        .optional(),
     },
   },
   async (args) => {
+    if (args.analysisCommit) {
+      const committed = commitSubagentAnalysisResult(storage, args.analysisCommit);
+      const isPlotCommit = committed.jobKind === 'plot_plan';
+      return {
+        content: [
+          {
+            type: 'text',
+            text: isPlotCommit
+              ? committed.ok
+                ? `Plot plan saved: ${committed.displayName ?? 'QRF'} [PLOT_READY]`
+                : `Plot plan failed: ${committed.reason ?? 'unknown error'} [PLOT_READY]`
+              : committed.ok
+                ? `Archive analysis saved: ${committed.displayName ?? committed.outputKey ?? 'done'} [REMAINING:${committed.remainingCount}]`
+                : `Archive analysis failed: ${committed.reason ?? 'unknown error'} [REMAINING:${committed.remainingCount}]`,
+          },
+        ],
+        structuredContent: { analysisCommit: committed },
+        ...(committed.ok ? {} : { isError: true }),
+      };
+    }
+
     // Always write to canonical shared 'default' session so UI and hooks stay consistent
     const session = storage.getSession(DEFAULT_SESSION_ID);
     const st = session.state;
@@ -1015,6 +1121,14 @@ server.registerTool(
     const books: Lorebook[] = config.activeLorebookIds
       .map((id) => storage.getLorebook(id))
       .filter((b): b is Lorebook => b !== null);
+    if (card && resolvePeriodicAnalyzerConfig(config.periodicAnalyzer).enabled) {
+      const chatAnalysisBook = storage.getChatAnalysisLorebook(getActiveStoryKey(config));
+      if (chatAnalysisBook) books.push(chatAnalysisBook);
+    }
+    if (card && resolveTableDatabaseConfig(config.tableDatabase).enabled) {
+      const tableDbBook = loadActiveTableDbLorebook(storage, getActiveStoryKey(config));
+      if (tableDbBook) books.push(tableDbBook);
+    }
     if (card?.embeddedLorebook) books.unshift(card.embeddedLorebook);
 
     const res = scanLorebooks(books, {
@@ -2879,7 +2993,8 @@ registerAppAction(
       enablePostHistoryInjection: z.boolean().optional(),
       statelessPerTurn: z.boolean().optional(),
       directorMode: z.boolean().optional(),
-      directorSubagentType: z.enum(['self', 'story-writer']).optional(),
+      directorSubagentType: z.enum(['self', 'story-writer', 'story-writer-enhanced']).optional(),
+      enhancedSubagentAcknowledged: z.boolean().optional(),
       uiScale: z.number().min(80).max(130).optional(),
       proseFontSize: z.number().min(12).max(22).optional(),
       proseLineHeight: z.number().min(1.4).max(2.2).optional(),
@@ -2896,6 +3011,7 @@ registerAppAction(
           summaryLengthHint: z.number().int().min(50).max(800).optional(),
           customPrompt: z.string().optional(),
           summaryDisplayMode: z.enum(['fold', 'hide']).optional(),
+          longTermMode: z.enum(['light_summary', 'table_db_takeover', 'hybrid_both']).optional(),
         })
         .optional(),
       sensitiveWordFilter: z
@@ -2947,6 +3063,18 @@ registerAppAction(
       const session = storage.getSession(DEFAULT_SESSION_ID);
       clearTurnHandoff(session);
       storage.saveSession(session);
+    }
+    if (patch.directorMode === false) {
+      const shared = storage.getSession(DEFAULT_SESSION_ID);
+      shared.pendingPlotPlan = undefined;
+      if (shared.pendingAnalyzerQueue) {
+        const kept = shared.pendingAnalyzerQueue.filter((j) => j.kind !== 'plot_plan');
+        shared.pendingAnalyzerQueue = kept.length > 0 ? kept : undefined;
+      }
+      if (shared.activeAnalyzerJob?.kind === 'plot_plan') {
+        shared.activeAnalyzerJob = undefined;
+      }
+      storage.saveSession(shared);
     }
     // When switching active card, restore active chat slot's statData or card [initvar]
     if (patch.activeCardId !== undefined && patch.activeCardId !== prev.activeCardId) {
@@ -3234,6 +3362,8 @@ registerAppAction(
     storyLog.replaceTurns(storyKey, parsed.turns.map(turn => ({
       ...turn, userName: turn.userName || parsed.userName || config.userName || 'User',
     })));
+    // Reset old TableDB snapshots on this replaced slot so unrelated snapshots never contaminate imported history
+    storage.deleteStoryTableDatabase(storyKey);
 
     const nextPatch: Partial<TavernConfig> = {
       activeCardId: targetCardId,
@@ -3333,6 +3463,9 @@ registerAppAction(
     }
     const storyKey = resolveStoryKey(config.activeCardId, slotId);
     storyLog.deleteSlot(storyKey);
+    storage.deleteChatAnalysisLorebook(storyKey);
+    storage.deleteStoryAnalyzerState(storyKey);
+    storage.deleteStoryTableDatabase(storyKey);
     const sessionForCleanup = storage.getSession(DEFAULT_SESSION_ID);
     if (sessionForCleanup.scopedVariables) {
       let cleaned = false;
@@ -3668,9 +3801,26 @@ registerAppAction(
     const config = storage.getConfig();
     const storyKey = getActiveStoryKey(config);
     storyLog.rollbackToTurn(storyKey, turnId, inclusive);
+    const remainingAfterRollback = storyLog.readTurns(storyKey);
+    const activeCardForRollback = config.activeCardId ? storage.getCard(config.activeCardId) : null;
+    syncAnalyzerOnHistoryMutation(storage, activeCardForRollback, storyKey, remainingAfterRollback);
+    syncTableDbAfterRollback(storage, storyKey, remainingAfterRollback, activeCardForRollback);
 
     // Restore MVU stat_data (including alternate greeting index), live state, and latestOptions atomically
     syncSessionToStoryKey(config, storyKey);
+    const shared = storage.getSession(DEFAULT_SESSION_ID);
+    clearTurnHandoff(shared);
+    shared.directorTurnState = 'idle';
+    shared.stagedSidePaneInput = undefined;
+    shared.stagedSidePaneInputAt = undefined;
+    shared.pendingDirectorInput = undefined;
+    shared.pendingDirectorInputAt = undefined;
+    shared.stagedScriptPrompts = undefined;
+    shared.stagedScriptPromptsAt = undefined;
+    shared.pendingDirectorScriptPrompts = undefined;
+    shared.pendingAnalyzerQueue = undefined;
+    shared.activeAnalyzerJob = undefined;
+    storage.saveSession(shared);
 
     return {
       content: [{ type: 'text', text: 'story and stat_data rolled back' }],
@@ -3874,6 +4024,7 @@ registerAppAction(
           includeThinking: z.boolean().optional(),
           includeHeader: z.boolean().optional(),
           includeStats: z.boolean().optional(),
+          statsDetail: z.enum(['mvu', 'basic']).optional(),
           includeOptions: z.boolean().optional(),
           includeSummary: z.boolean().optional(),
           stripHtmlWidgets: z.boolean().optional(),
@@ -4027,6 +4178,441 @@ registerAppAction(
         message,
         imBridgeStatus: buildSanitizedImBridgeStatus(storage),
       },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_get_analyzer_status',
+  {
+    title: 'Get Periodic Analyzer Status',
+    description: 'Return current card periodic-analyzer config, bookmarks, dynamic archive entries, and logs.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const analyzerStatus = buildAnalyzerStatusSnapshot(storage);
+    return {
+      content: [{ type: 'text', text: analyzerStatus.hasCardConfig ? 'ready' : 'none' }],
+      structuredContent: { analyzerStatus },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_update_analyzer_config',
+  {
+    title: 'Update Periodic Analyzer Configuration',
+    description: 'Persist periodic-analyzer executor, model tier, external API settings, and isolated API key.',
+    inputSchema: {
+      enabled: z.boolean().optional(),
+      executor: z.enum(['subagent', 'external_api']).optional(),
+      subagentModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
+      enableSanitizer: z.boolean().optional(),
+      respectCardFraming: z.boolean().optional(),
+      useMemorySummary: z.boolean().optional(),
+      summarySource: z.enum(['auto', 'off', 'memory_summary', 'table_db']).optional(),
+      unlimitedInputChars: z.boolean().optional(),
+      activePresetId: z.string().optional(),
+      externalApi: z
+        .object({
+          url: z.string().optional(),
+          model: z.string().optional(),
+          thinkingEnabled: z.boolean().optional(),
+          temperature: z.number().nullable().optional(),
+          topP: z.number().nullable().optional(),
+          maxTokens: z.number().nullable().optional(),
+          reasoningEffort: z.enum(['low', 'medium', 'high', '']).optional(),
+        })
+        .optional(),
+      externalApiKey: z.string().optional(),
+      clearExternalApiKey: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const cfg = storage.getConfig();
+    const current = resolvePeriodicAnalyzerConfig(cfg.periodicAnalyzer);
+    const nextPresets = { ...(current.activePresetByCard ?? {}) };
+    if (args.activePresetId !== undefined && cfg.activeCardId) {
+      nextPresets[cfg.activeCardId] = args.activePresetId.trim();
+    }
+
+    const nextExt = { ...current.externalApi };
+    if (args.externalApi) {
+      if (args.externalApi.url !== undefined) nextExt.url = args.externalApi.url.trim().replace(/\/+$/, '');
+      if (args.externalApi.model !== undefined) nextExt.model = args.externalApi.model.trim();
+      if (args.externalApi.thinkingEnabled !== undefined) nextExt.thinkingEnabled = args.externalApi.thinkingEnabled;
+      if (args.externalApi.reasoningEffort !== undefined) nextExt.reasoningEffort = args.externalApi.reasoningEffort;
+      if ('temperature' in args.externalApi) {
+        nextExt.temperature = args.externalApi.temperature ?? undefined;
+      }
+      if ('topP' in args.externalApi) {
+        nextExt.topP = args.externalApi.topP ?? undefined;
+      }
+      if ('maxTokens' in args.externalApi) {
+        nextExt.maxTokens = args.externalApi.maxTokens ?? undefined;
+      }
+    }
+
+    const nextAnalyzer = resolvePeriodicAnalyzerConfig({
+      ...current,
+      ...(args.enabled !== undefined ? { enabled: args.enabled } : {}),
+      ...(args.executor !== undefined ? { executor: args.executor } : {}),
+      ...(args.subagentModel !== undefined ? { subagentModel: args.subagentModel } : {}),
+      ...(args.enableSanitizer !== undefined ? { enableSanitizer: args.enableSanitizer } : {}),
+      ...(args.respectCardFraming !== undefined ? { respectCardFraming: args.respectCardFraming } : {}),
+      ...(args.useMemorySummary !== undefined ? { useMemorySummary: args.useMemorySummary } : {}),
+      ...(args.summarySource !== undefined ? { summarySource: args.summarySource } : {}),
+      ...(args.unlimitedInputChars !== undefined ? { unlimitedInputChars: args.unlimitedInputChars } : {}),
+      externalApi: nextExt,
+      activePresetByCard: nextPresets,
+    });
+
+    storage.saveConfig({ periodicAnalyzer: nextAnalyzer });
+    if (!nextAnalyzer.enabled) {
+      // Remove only queued ruby_archive jobs when periodicAnalyzer is turned off (keep table_db/plot_plan intact!)
+      const shared = storage.getSession(DEFAULT_SESSION_ID);
+      if (shared.pendingAnalyzerQueue) {
+        const kept = shared.pendingAnalyzerQueue.filter((j) => (j.kind ?? 'ruby_archive') !== 'ruby_archive');
+        shared.pendingAnalyzerQueue = kept.length > 0 ? kept : undefined;
+      }
+      if (shared.activeAnalyzerJob && (shared.activeAnalyzerJob.kind ?? 'ruby_archive') === 'ruby_archive') {
+        shared.activeAnalyzerJob = undefined;
+      }
+      storage.saveSession(shared);
+      if (!resolveTableDatabaseConfig(cfg.tableDatabase).enabled && !resolvePlotPlannerConfig(cfg.plotPlanner).enabled) {
+        clearPendingAnalyzerQueue(storage);
+      }
+    }
+    if (args.clearExternalApiKey) {
+      storage.saveAnalyzerSecrets({ externalApiKey: '' });
+    } else if (args.externalApiKey !== undefined && args.externalApiKey.trim()) {
+      storage.saveAnalyzerSecrets({ externalApiKey: args.externalApiKey.trim() });
+    }
+
+    return {
+      content: [{ type: 'text', text: 'analyzer config updated' }],
+      structuredContent: {
+        analyzerStatus: buildAnalyzerStatusSnapshot(storage),
+        tableDbStatus: getTableDatabaseStatusSnapshot(storage, { skipDiskIfDisabled: true }),
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_run_analyzer',
+  {
+    title: 'Run Periodic Analyzer Task(s)',
+    description: 'Manually trigger one or all periodic analyzer tasks via external API or stage subagent jobs.',
+    inputSchema: {
+      taskSpec: z.string().optional(),
+      runAll: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ taskSpec, runAll }, { signal }) => {
+    const result = await runManualAnalyzerTasks(storage, { taskSpec, runAll, signal });
+    return {
+      content: [{ type: 'text', text: result.summary }],
+      structuredContent: {
+        result,
+        analyzerStatus: buildAnalyzerStatusSnapshot(storage),
+      },
+      ...(result.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_rollback_analyzer',
+  {
+    title: 'Rollback Last Analyzer Output Snapshot',
+    description: 'Restore the single-slot pre-overwrite snapshot of the most recently updated dynamic archive entry.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const res = rollbackAnalyzerOutput(storage);
+    return {
+      content: [{ type: 'text', text: res.ok ? `已回滚档案条目：${res.outputKey}` : (res.reason ?? '回滚失败') }],
+      structuredContent: {
+        result: res,
+        analyzerStatus: buildAnalyzerStatusSnapshot(storage),
+      },
+      ...(res.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_fetch_analyzer_models',
+  {
+    title: 'Fetch External Analyzer API Models',
+    description: 'Probe configured OpenAI-compatible external auxiliary API endpoint and list available models.',
+    inputSchema: {
+      url: z.string().optional(),
+      apiKey: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ url, apiKey }, { signal }) => {
+    const res = await fetchAnalyzerExternalModels(storage, { url, apiKey, signal });
+    return {
+      content: [{ type: 'text', text: res.ok ? `找到 ${res.models.length} 个模型` : (res.error ?? '拉取失败') }],
+      structuredContent: res,
+      ...(res.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_update_analyzer_entry',
+  {
+    title: 'Edit, Toggle, or Delete Dynamic Analysis Lorebook Entry',
+    description: 'Modify content, enabled state, or remove an entry in the current playthrough dynamic archive lorebook.',
+    inputSchema: {
+      uid: z.string(),
+      content: z.string().optional(),
+      enabled: z.boolean().optional(),
+      deleteEntry: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ uid, content, enabled, deleteEntry }) => {
+    const config = storage.getConfig();
+    const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
+    if (!card) {
+      return {
+        content: [{ type: 'text', text: '未激活角色卡' }],
+        structuredContent: { analyzerStatus: buildAnalyzerStatusSnapshot(storage) },
+        isError: true,
+      };
+    }
+    const storyKey = getActiveStoryKey(config);
+    const book =
+      storage.getChatAnalysisLorebook(storyKey) ??
+      createEmptyChatAnalysisLorebook(storyKey, card.name);
+    const idx = book.entries.findIndex((e) => e.uid === uid);
+    if (idx >= 0) {
+      if (deleteEntry) {
+        book.entries.splice(idx, 1);
+      } else {
+        book.entries[idx] = {
+          ...book.entries[idx],
+          ...(content !== undefined ? { content } : {}),
+          ...(enabled !== undefined ? { enabled } : {}),
+        };
+      }
+      storage.saveChatAnalysisLorebook(storyKey, book);
+    }
+    return {
+      content: [{ type: 'text', text: deleteEntry ? 'entry deleted' : 'entry updated' }],
+      structuredContent: { analyzerStatus: buildAnalyzerStatusSnapshot(storage) },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_get_table_db_status',
+  {
+    title: 'Get Structured Memory Database & QRF Plot Planner Status',
+    description: 'Read structured memory database tables, locks, snapshots, logs, and QRF plot planner configuration.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    return {
+      content: [{ type: 'text', text: 'table db status loaded' }],
+      structuredContent: { tableDbStatus: getTableDatabaseStatusSnapshot(storage) },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_update_table_db_config',
+  {
+    title: 'Update Structured Memory Database & QRF Plot Planner Config',
+    description: 'Persist TableDB settings, QRF Plot Planner settings, or optional directorMode linkage.',
+    inputSchema: {
+      tableDatabase: z
+        .object({
+          enabled: z.boolean().optional(),
+          autoUpdateFrequency: z.number().int().min(1).max(50).optional(),
+          autoUpdateThreshold: z.number().int().min(1).max(50).optional(),
+          updateBatchSize: z.number().int().min(1).max(20).optional(),
+          skipUpdateFloors: z.number().int().min(0).max(20).optional(),
+          recentChronicleBlueLightCount: z.number().int().min(0).max(30).optional(),
+          specialIndexLockEnabled: z.boolean().optional(),
+          externalModelOverride: z.string().optional(),
+          worldbookTokenBudget: z.number().int().min(2048).max(65536).optional(),
+        })
+        .optional(),
+      plotPlanner: z
+        .object({
+          enabled: z.boolean().optional(),
+          contextTurns: z.number().int().min(1).max(30).optional(),
+          includeTableDbContext: z.boolean().optional(),
+          enableChronicleRecall: z.boolean().optional(),
+          customPrompt: z.string().optional(),
+          externalModelOverride: z.string().optional(),
+        })
+        .optional(),
+      enableDirectorMode: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const cfg = storage.getConfig();
+    const patch: Partial<TavernConfig> = {};
+
+    if (args.enableDirectorMode === true) {
+      patch.directorMode = true;
+    }
+
+    if (args.tableDatabase) {
+      const nextDb = resolveTableDatabaseConfig({
+        ...cfg.tableDatabase,
+        ...args.tableDatabase,
+      });
+      patch.tableDatabase = nextDb;
+      if (!nextDb.enabled) {
+        const shared = storage.getSession(DEFAULT_SESSION_ID);
+        if (shared.pendingAnalyzerQueue) {
+          const kept = shared.pendingAnalyzerQueue.filter((j) => j.kind !== 'table_db');
+          shared.pendingAnalyzerQueue = kept.length > 0 ? kept : undefined;
+        }
+        if (shared.activeAnalyzerJob?.kind === 'table_db') {
+          shared.activeAnalyzerJob = undefined;
+        }
+        storage.saveSession(shared);
+      }
+    }
+
+    if (args.plotPlanner) {
+      const nextPlot = resolvePlotPlannerConfig({
+        ...cfg.plotPlanner,
+        ...args.plotPlanner,
+      });
+      patch.plotPlanner = nextPlot;
+      if (!nextPlot.enabled) {
+        const shared = storage.getSession(DEFAULT_SESSION_ID);
+        shared.pendingPlotPlan = undefined;
+        if (shared.pendingAnalyzerQueue) {
+          const kept = shared.pendingAnalyzerQueue.filter((j) => j.kind !== 'plot_plan');
+          shared.pendingAnalyzerQueue = kept.length > 0 ? kept : undefined;
+        }
+        if (shared.activeAnalyzerJob?.kind === 'plot_plan') {
+          shared.activeAnalyzerJob = undefined;
+        }
+        storage.saveSession(shared);
+      }
+    }
+
+    storage.saveConfig(patch);
+    return {
+      content: [{ type: 'text', text: 'table database config updated' }],
+      structuredContent: {
+        tableDbStatus: getTableDatabaseStatusSnapshot(storage),
+        analyzerStatus: buildAnalyzerStatusSnapshot(storage),
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_run_table_db',
+  {
+    title: 'Manually Run Structured Memory Table Fill',
+    description: 'Trigger manual table fill via external API or queue subagent jobs.',
+    inputSchema: {
+      targetSheetKeys: z.array(z.string()).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ targetSheetKeys }, { signal }) => {
+    const result = await runManualTableDbUpdate(storage, { targetSheetKeys, signal });
+    return {
+      content: [{ type: 'text', text: result.summary }],
+      structuredContent: {
+        result,
+        tableDbStatus: getTableDatabaseStatusSnapshot(storage),
+      },
+      ...(result.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_mutate_table_db_row',
+  {
+    title: 'Edit, Add, Delete, Lock Row or Restore TableDB Snapshot',
+    description: 'Mutate a row or restore a floor snapshot in the active story structured memory database.',
+    inputSchema: {
+      action: z.enum(['update_row', 'add_row', 'delete_row', 'toggle_lock', 'clear_sheet', 'restore_snapshot']),
+      sheetUid: z.string().optional(),
+      rowIndex: z.number().int().optional(),
+      cells: z.array(z.string()).optional(),
+      rowId: z.string().optional(),
+      ordinal: z.number().int().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const res = mutateStoryTableDbRow(storage, args);
+    return {
+      content: [{ type: 'text', text: res.message }],
+      structuredContent: {
+        result: res,
+        tableDbStatus: getTableDatabaseStatusSnapshot(storage),
+      },
+      ...(res.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_import_table_db_template',
+  {
+    title: 'Import Shujuku Table Template JSON',
+    description: 'Import a community shujuku template JSON (or reset to built-in 8 default sheets).',
+    inputSchema: {
+      templateJson: z.string().optional(),
+      templateName: z.string().optional(),
+      resetToDefault: z.boolean().optional(),
+      applyToCurrentStory: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const res = applyCustomTemplateToTableDb(storage, args);
+    return {
+      content: [{ type: 'text', text: res.ok ? `已应用模板：${res.templateName} (${res.sheetCount} 表)` : (res.error ?? '导入失败') }],
+      structuredContent: {
+        result: res,
+        tableDbStatus: getTableDatabaseStatusSnapshot(storage),
+      },
+      ...(res.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_export_table_db_template',
+  {
+    title: 'Export Shujuku Table Template JSON',
+    description: 'Export current structured memory database schema (optionally with data rows) in shujuku template JSON format.',
+    inputSchema: {
+      includeDataRows: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ includeDataRows }) => {
+    const res = exportActiveTableDbTemplateJson(storage, Boolean(includeDataRows));
+    return {
+      content: [{ type: 'text', text: res.json }],
+      structuredContent: res,
     };
   },
 );

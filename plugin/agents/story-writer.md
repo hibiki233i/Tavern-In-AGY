@@ -16,4 +16,4 @@ description: "纯净互动小说写作模式：自动读取侧边栏当前激活
      - `location`, `timeOfDay`, `mood`, `outfit`, `summary` (strings, optional)
      - `affection` or `affectionDelta` (number, optional)
      - `inventory`, `activeGoals` (string arrays, optional)
-3. After `story_commit_turn` succeeds, reply with only a single brief floor index line (e.g., `✦ 第 #N 楼已落笔至侧边栏（地点 · 情绪）`).
+3. After `story_commit_turn` succeeds, reply with only a single brief floor index line (e.g., `✦ 第 #N 楼已落笔至侧边栏（地点 · 情绪）`). If the `story_commit_turn` tool result contains a `[PENDING_ANALYSIS:...]` tag, preserve that exact tag verbatim at the end of your 1-line reply so `story-director` can dispatch background archive analysis.

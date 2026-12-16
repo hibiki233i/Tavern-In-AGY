@@ -8,6 +8,12 @@ import {
   type ExtractedTurnOption,
 } from './im-formatter.js';
 import {
+  buildMvuStatusSections,
+  formatMvuScalar,
+  formatMvuSectionsAsMarkdown,
+  type MvuStatusSection,
+} from './mvu-status-formatter.js';
+import {
   createDefaultImBridgeConfig,
   createDefaultImOutputFormat,
   type ImDiscordConfig,
@@ -69,17 +75,23 @@ export interface BuildDiscordTurnInput {
     | 'thought'
     | 'memorySummary'
     | 'statsSnapshot'
+    | 'statData'
     | 'options'
     | 'createdAt'
   >;
   charName?: string;
+  userName?: string;
   avatarDataUrl?: string;
   format?: Partial<ImOutputFormatConfig>;
   discord?: Partial<ImDiscordConfig>;
 }
 
 const DEFAULT_EMBED_COLOR = 0xc9a26b;
+const STATUS_EMBED_COLOR = 0x5b7c99;
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
+const MAX_EMBED_FIELDS = 22;
+const MAX_EMBED_CHARS = 5200;
+const MAX_EMBED_UTF8_BYTES = 6400;
 
 function truncateLabel(text: string, maxLen: number): string {
   const cleaned = text.replace(/\s+/g, ' ').trim();
@@ -337,6 +349,7 @@ export function buildDiscordTurnPayloads(input: BuildDiscordTurnInput): DiscordO
     const formatted = formatImTurnOutput({
       turn,
       charName,
+      userName: input.userName,
       format: { ...fmt, maxChunkChars: Math.min(1950, fmt.maxChunkChars) },
     });
     return formatted.chunks.map((chunk, idx) => ({
@@ -394,6 +407,14 @@ export function buildDiscordTurnPayloads(input: BuildDiscordTurnInput): DiscordO
   if (!combinedBody) return [];
 
   const who = charName?.trim() || '角色';
+  const useMvuStats = fmt.includeStats && fmt.statsDetail !== 'basic';
+  const mvuSections = useMvuStats
+    ? buildMvuStatusSections(turn.statData, {
+        userName: input.userName,
+        charName,
+        useCodeTicks: true,
+      })
+    : [];
 
   // Full-width large-font Markdown prose mode (default — 100% chat width + 16px native Discord font + buttons)
   if (style === 'prose') {
@@ -405,8 +426,12 @@ export function buildDiscordTurnPayloads(input: BuildDiscordTurnInput): DiscordO
 
     const tailBlocks: string[] = [];
     if (fmt.includeStats) {
-      const statsBlock = buildMarkdownStatsSection(turn);
-      if (statsBlock) tailBlocks.push(statsBlock);
+      if (mvuSections.length > 0) {
+        tailBlocks.push(formatMvuSectionsAsMarkdown(mvuSections, { heading: '### 📊 实时状态' }));
+      } else {
+        const statsBlock = buildMarkdownStatsSection(turn);
+        if (statsBlock) tailBlocks.push(statsBlock);
+      }
     }
     if (fmt.includeSummary && fmt.mode !== 'summary' && turn.memorySummary?.trim()) {
       tailBlocks.push(`-# 📝 摘要：${turn.memorySummary.trim()}`);
@@ -430,11 +455,89 @@ export function buildDiscordTurnPayloads(input: BuildDiscordTurnInput): DiscordO
 
   const accentColor = dc.embedColor ?? DEFAULT_EMBED_COLOR;
   const avatar = dc.attachAvatar ? decodeAvatarDataUrl(input.avatarDataUrl) : undefined;
-  const statsFields = fmt.includeStats ? buildDiscordStatsFields(turn) : [];
   const optionsFields =
     fmt.includeOptions && extractedOptions.length > 0
       ? buildDiscordOptionsFields(extractedOptions)
       : [];
+
+  const summaryFooterParts: string[] = [];
+  if (fmt.includeSummary && fmt.mode !== 'summary' && turn.memorySummary?.trim()) {
+    summaryFooterParts.push(`📝 ${truncateLabel(turn.memorySummary.trim(), 280)}`);
+  }
+  summaryFooterParts.push('TavernInAGY');
+  const finalFooterText = truncateLabel(summaryFooterParts.join(' · '), 2000);
+
+  // When a card provides structured MVU statData (and statsDetail !== 'basic'),
+  // send story prose in clean Embed card(s) followed by dedicated structured Status Embed card(s)
+  // so large status bars render with clear section headers, inline badges, and zero HTTP 413 risk.
+  if (mvuSections.length > 0) {
+    const storyPayloads: DiscordOutboundPayload[] = pages.map((pageText, idx) => {
+      const isFirst = idx === 0;
+      const embed: DiscordEmbed = {
+        description: pageText,
+        color: accentColor,
+      };
+      if (isFirst && fmt.includeHeader) {
+        embed.title = truncateLabel(`✦ ${who} · 第 #${turn.index} 楼`, 250);
+      }
+      if (isFirst && avatar) {
+        embed.thumbnail = { url: `attachment://${avatar.filename}` };
+      }
+      return {
+        embeds: [embed],
+        ...(isFirst && avatar ? { attachment: avatar } : {}),
+      };
+    });
+
+    const mvuFields = buildDiscordMvuFields(mvuSections);
+    const statusFieldGroups = packFieldsIntoEmbedGroups(mvuFields, {
+      maxChars: MAX_EMBED_CHARS,
+      maxUtf8Bytes: MAX_EMBED_UTF8_BYTES,
+      maxFields: MAX_EMBED_FIELDS,
+    });
+
+    const statusPayloads: DiscordOutboundPayload[] = statusFieldGroups.map((group, idx) => {
+      const embed: DiscordEmbed = {
+        ...(idx === 0 ? { title: truncateLabel(`📊 ${who} · 实时状态`, 250) } : {}),
+        color: STATUS_EMBED_COLOR,
+        fields: group,
+      };
+      return { embeds: [embed] };
+    });
+
+    // Attach optional action list onto the last Status Embed if it fits within Discord's limits;
+    // otherwise append a clean dedicated options Embed so nothing is truncated or rejected.
+    if (optionsFields.length > 0) {
+      const lastStatusEmbed = statusPayloads[statusPayloads.length - 1]?.embeds?.[0];
+      if (lastStatusEmbed && canAppendFieldsToEmbed(lastStatusEmbed, optionsFields)) {
+        lastStatusEmbed.fields = [...(lastStatusEmbed.fields ?? []), ...optionsFields];
+      } else {
+        statusPayloads.push({
+          embeds: [
+            {
+              color: accentColor,
+              fields: optionsFields,
+            },
+          ],
+        });
+      }
+    }
+
+    const finalPayload = statusPayloads[statusPayloads.length - 1];
+    const finalEmbed = finalPayload.embeds![0];
+    finalEmbed.footer = { text: finalFooterText };
+    if (turn.createdAt) {
+      finalEmbed.timestamp = turn.createdAt;
+    }
+    if (components) {
+      finalPayload.components = components;
+    }
+
+    return [...storyPayloads, ...statusPayloads];
+  }
+
+  // Basic 5-field statsSnapshot fallback (or stats disabled)
+  const statsFields = fmt.includeStats ? buildDiscordStatsFields(turn) : [];
 
   return pages.map((pageText, idx) => {
     const isFirst = idx === 0;
@@ -462,12 +565,7 @@ export function buildDiscordTurnPayloads(input: BuildDiscordTurnInput): DiscordO
       embed.fields = fields;
     }
 
-    const footerParts: string[] = [];
-    if (isLast && fmt.includeSummary && fmt.mode !== 'summary' && turn.memorySummary?.trim()) {
-      footerParts.push(`📝 ${truncateLabel(turn.memorySummary.trim(), 280)}`);
-    }
-    footerParts.push('TavernInAGY');
-    embed.footer = { text: truncateLabel(footerParts.join(' · '), 2000) };
+    embed.footer = { text: isLast ? finalFooterText : 'TavernInAGY' };
 
     if (isLast && turn.createdAt) {
       embed.timestamp = turn.createdAt;
@@ -481,11 +579,96 @@ export function buildDiscordTurnPayloads(input: BuildDiscordTurnInput): DiscordO
   });
 }
 
-function formatMvuScalar(value: unknown): string {
-  if (value === null || value === undefined) return '无';
-  if (typeof value === 'boolean') return value ? '是' : '否';
-  if (typeof value === 'number' || typeof value === 'string') return String(value).trim() || '（空）';
-  return JSON.stringify(value);
+function measureFieldsChars(fields: DiscordEmbedField[]): number {
+  return fields.reduce((sum, f) => sum + f.name.length + f.value.length, 0);
+}
+
+function measureFieldsUtf8Bytes(fields: DiscordEmbedField[]): number {
+  return fields.reduce(
+    (sum, f) => sum + Buffer.byteLength(f.name, 'utf8') + Buffer.byteLength(f.value, 'utf8'),
+    0,
+  );
+}
+
+function canAppendFieldsToEmbed(embed: DiscordEmbed, extraFields: DiscordEmbedField[]): boolean {
+  const existing = embed.fields ?? [];
+  if (existing.length + extraFields.length > 24) return false;
+  const totalChars =
+    (embed.title?.length ?? 0) +
+    (embed.description?.length ?? 0) +
+    measureFieldsChars(existing) +
+    measureFieldsChars(extraFields) +
+    320;
+  if (totalChars > MAX_EMBED_CHARS) return false;
+  const totalBytes =
+    Buffer.byteLength(embed.title ?? '', 'utf8') +
+    Buffer.byteLength(embed.description ?? '', 'utf8') +
+    measureFieldsUtf8Bytes(existing) +
+    measureFieldsUtf8Bytes(extraFields) +
+    480;
+  return totalBytes <= MAX_EMBED_UTF8_BYTES;
+}
+
+export function buildDiscordMvuFields(sections: MvuStatusSection[]): DiscordEmbedField[] {
+  const fields: DiscordEmbedField[] = [];
+  for (const sec of sections) {
+    if (sec.lines.length === 0) continue;
+    let buf = '';
+    let chunkIdx = 0;
+    const pushChunk = (value: string) => {
+      fields.push({
+        name: chunkIdx === 0 ? truncateLabel(`▸ ${sec.title}`, 250) : '\u200b',
+        value: truncateMultiline(value, 1020),
+        inline: false,
+      });
+      chunkIdx += 1;
+    };
+    for (const rawLine of sec.lines) {
+      const line = rawLine.length > 1018 ? `${rawLine.slice(0, 1017)}…` : rawLine;
+      const candidate = buf ? `${buf}\n${line}` : line;
+      if (candidate.length > 1020 && buf) {
+        pushChunk(buf);
+        buf = line;
+      } else {
+        buf = candidate;
+      }
+    }
+    if (buf) pushChunk(buf);
+  }
+  return fields;
+}
+
+function packFieldsIntoEmbedGroups(
+  fields: DiscordEmbedField[],
+  limits: { maxChars: number; maxUtf8Bytes: number; maxFields: number },
+): DiscordEmbedField[][] {
+  if (fields.length === 0) return [];
+  const groups: DiscordEmbedField[][] = [];
+  let cur: DiscordEmbedField[] = [];
+  let curChars = 120;
+  let curBytes = 200;
+
+  for (const field of fields) {
+    const fChars = field.name.length + field.value.length;
+    const fBytes = Buffer.byteLength(field.name, 'utf8') + Buffer.byteLength(field.value, 'utf8');
+    if (
+      cur.length > 0 &&
+      (cur.length + 1 > limits.maxFields ||
+        curChars + fChars > limits.maxChars ||
+        curBytes + fBytes > limits.maxUtf8Bytes)
+    ) {
+      groups.push(cur);
+      cur = [field];
+      curChars = 120 + fChars;
+      curBytes = 200 + fBytes;
+    } else {
+      cur.push(field);
+      curChars += fChars;
+      curBytes += fBytes;
+    }
+  }
+  if (cur.length > 0) groups.push(cur);
+  return groups;
 }
 
 export function formatMvuAsBulletList(
@@ -544,12 +727,45 @@ export function formatMvuAsBulletList(
 
 export function buildDiscordMvuEmbed(params: {
   charName?: string;
+  userName?: string;
   turnIndex?: number;
   sessionState: LiveCharacterState;
   statData: Record<string, unknown>;
   embedColor?: number;
 }): DiscordEmbed {
-  const { charName, turnIndex, sessionState, statData, embedColor } = params;
+  const { charName, userName, turnIndex, sessionState, statData, embedColor } = params;
+  const titleSuffix = turnIndex !== undefined ? ` · 第 #${turnIndex} 楼快照` : ' · 当前实时状态';
+  const title = truncateLabel(`📊 ${charName?.trim() || '角色'}${titleSuffix}`, 250);
+
+  const mvuSections = buildMvuStatusSections(statData, {
+    userName,
+    charName,
+    useCodeTicks: true,
+  });
+
+  if (mvuSections.length > 0) {
+    const allFields = buildDiscordMvuFields(mvuSections);
+    const groups = packFieldsIntoEmbedGroups(allFields, {
+      maxChars: MAX_EMBED_CHARS,
+      maxUtf8Bytes: MAX_EMBED_UTF8_BYTES,
+      maxFields: 24,
+    });
+    const fields = groups[0] ?? [];
+    const extraNotes: string[] = [];
+    if (sessionState.inventory?.length) extraNotes.push(`- **背包**：${sessionState.inventory.join('、')}`);
+    if (sessionState.activeGoals?.length) extraNotes.push(`- **目标**：${sessionState.activeGoals.join('；')}`);
+    if (groups.length > 1) {
+      extraNotes.push(`-# 另有 ${groups.slice(1).reduce((n, g) => n + g.length, 0)} 个分区超出单卡片上限已省略`);
+    }
+    return {
+      title,
+      ...(extraNotes.length > 0 ? { description: extraNotes.join('\n') } : {}),
+      color: embedColor ?? STATUS_EMBED_COLOR,
+      fields,
+      footer: { text: 'TavernInAGY · MVU 状态面板' },
+    };
+  }
+
   const baseLines: string[] = [];
   if (sessionState.timeOfDay) baseLines.push(`- **时辰**：${sessionState.timeOfDay}`);
   if (sessionState.location) baseLines.push(`- **地点**：${sessionState.location}`);
@@ -559,27 +775,15 @@ export function buildDiscordMvuEmbed(params: {
   if (sessionState.inventory?.length) baseLines.push(`- **背包**：${sessionState.inventory.join('、')}`);
   if (sessionState.activeGoals?.length) baseLines.push(`- **目标**：${sessionState.activeGoals.join('；')}`);
 
-  const mvuLines =
-    statData && Object.keys(statData).length > 0 ? formatMvuAsBulletList(statData) : [];
-
-  const sections: string[] = [];
-  if (baseLines.length > 0) {
-    sections.push(`**基础状态**\n${baseLines.join('\n')}`);
-  }
-  if (mvuLines.length > 0) {
-    sections.push(`**MVU 变量**\n${mvuLines.join('\n')}`);
-  }
-
-  let description = sections.join('\n\n').trim() || '- （当前无 MVU 变量与状态记录）';
+  let description = baseLines.length > 0 ? baseLines.join('\n') : '- （当前无 MVU 变量与状态记录）';
   if (description.length > 3850) {
     description = `${description.slice(0, 3850).trim()}\n- …（内容过长已截断）`;
   }
 
-  const titleSuffix = turnIndex !== undefined ? ` · 第 #${turnIndex} 楼快照` : ' · 当前实时状态';
   return {
-    title: truncateLabel(`📊 ${charName?.trim() || '角色'}${titleSuffix}`, 250),
+    title,
     description,
-    color: embedColor ?? DEFAULT_EMBED_COLOR,
+    color: embedColor ?? STATUS_EMBED_COLOR,
     footer: { text: 'TavernInAGY · MVU 状态面板' },
   };
 }

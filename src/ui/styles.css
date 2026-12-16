@@ -487,6 +487,61 @@ body {
   resize: vertical;
 }
 
+.composer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.composer-toolbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.composer-toolbar .composer-tool-btn,
+.composer-toolbar .composer-tool-select {
+  height: 26px;
+  box-sizing: border-box;
+  font-family: var(--font-serif);
+  font-size: 11.5px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.composer-toolbar .composer-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 0 8px;
+}
+
+.composer-toolbar .composer-tool-btn.is-disabled,
+.composer-toolbar .composer-tool-btn:disabled,
+.composer-toolbar .composer-tool-select:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.composer-toolbar .composer-tool-btn.is-disabled {
+  pointer-events: none;
+}
+
+.composer-toolbar .composer-tool-select {
+  width: auto;
+  padding: 0 6px;
+  margin: 0;
+  cursor: pointer;
+}
+
+.composer-toolbar .composer-tool-select:hover:not(:disabled) {
+  border-color: var(--ink-accent);
+}
+
 .avatar {
   width: 44px;
   height: 44px;
