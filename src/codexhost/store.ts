@@ -3,10 +3,12 @@ import { chmodSync, constants, copyFileSync, existsSync, readFileSync, renameSyn
 import { basename } from 'node:path';
 import { createDefaultSensitiveWordFilterConfig, resolveSensitiveWordFilterConfig } from '../core/bopomofo-filter.js';
 import { createDefaultPromptPaddingConfig, resolvePromptPaddingConfig } from '../core/prompt-padding.js';
-import type { CharacterCard, Lorebook, Preset, RegexScript, SensitiveWordFilterConfig, PromptPaddingConfig } from '../core/types.js';
+import type { CharacterCard, Lorebook, Preset, RegexScript, TavernHelperScript, SensitiveWordFilterConfig, PromptPaddingConfig } from '../core/types.js';
 import { extractCardAnalyzerConfig, type NormalizedCardAnalyzerConfig } from '../core/analyzer-config.js';
 import { DEFAULT_TABLE_DATABASE_CONFIG, DEFAULT_PLOT_PLANNER_CONFIG, resolveTableDatabaseConfig, resolvePlotPlannerConfig,
   type MemoryLongTermMode, type TableDatabaseConfig, type PlotPlannerConfig, type PendingPlotPlan } from '../core/table-db-types.js';
+import { withHelperScriptIds } from '../core/helper-scripts.js';
+import { DEFAULT_EXTERNAL_API, normalizeExternalApi, type BackgroundExecutor, type ExternalApiSettings } from './external-api.js';
 import type { SubagentTier } from './roles.js';
 
 export const harnesses = ['claude-code', 'antigravity', 'codex'] as const;
@@ -64,11 +66,15 @@ export function activateCandidate(floor: Floor, candidates: Candidate[], index: 
 }
 export type Card = Pick<CharacterCard, 'name' | 'description' | 'personality' | 'scenario' |
   'firstMessage' | 'alternateGreetings' | 'systemPrompt' | 'postHistoryInstructions' |
-  'messageExample' | 'embeddedLorebook' | 'regexScripts'> & { analyzerConfig?: NormalizedCardAnalyzerConfig };
+  'messageExample' | 'embeddedLorebook' | 'regexScripts'> & {
+    analyzerConfig?: NormalizedCardAnalyzerConfig;
+    tavernHelperScripts?: TavernHelperScript[];
+  };
 
 export type HostAnalyzerSettings = { enabled: boolean; activePresetId: string; autoTrigger: boolean };
 export type BackgroundJobKind = 'table_fill' | 'qrf_plan' | 'ruby_analyze';
 export type BackgroundJob = {
+  executor?: BackgroundExecutor;
   key: string; kind: BackgroundJobKind; label: string; stage: 'dispatching' | 'writing';
   directorMode: DirectorMode; harness: Harness; directorThread: string; directorTurnId?: string;
   writerThread?: string; writerTurnId?: string; writerTaskName?: string; handoffFile?: string; outputFile?: string;
@@ -87,12 +93,13 @@ export type Story = {
   analyzerSettings: HostAnalyzerSettings;
   customAnalyzerConfig?: NormalizedCardAnalyzerConfig;
   pendingPlotPlan?: PendingPlotPlan;
+  backgroundExecutor: BackgroundExecutor;
   backgroundJob?: BackgroundJob;
   memoryEnabled: boolean; recentFullFloors: number;
   sensitiveFilterConfig: SensitiveWordFilterConfig;
   promptPaddingConfig: PromptPaddingConfig;
   chatVariables: Record<string, string>;
-  ejsEnabled: boolean; richDisplayEnabled: boolean;
+  ejsEnabled: boolean; richDisplayEnabled: boolean; richBridgeEnabled: boolean;
   id: string; revision: number; card: Card; player: string; floors: Floor[];
   bindings: Partial<Record<Harness, { thread: string; cursor: string }>>;
   pending?: Pending;
@@ -104,6 +111,8 @@ export type Story = {
 
 export type Persona = { id: string; name: string; description: string };
 export type Library = {
+  externalApi: ExternalApiSettings;
+  helperScripts: (TavernHelperScript & { id: string })[];
   director?: DirectorBinding;
   presets: Preset[];
   lorebooks: Lorebook[];
@@ -149,6 +158,7 @@ export function readJson<T extends object>(file: string, warnings: string[], fal
 
 export function readLibrary(file: string, warnings: string[] = []): Library {
   const library = readJson<Library>(file, warnings, {
+    externalApi: { ...DEFAULT_EXTERNAL_API }, helperScripts: [],
     presets: [], lorebooks: [], regexScripts: [],
     personas: [{ id: 'default', name: '旅人', description: '' }], activePersonaId: 'default',
   }, data => !!data && Array.isArray(data.personas) && data.personas.length > 0 &&
@@ -157,6 +167,12 @@ export function readLibrary(file: string, warnings: string[] = []): Library {
   library.presets ??= [];
   library.lorebooks ??= [];
   library.regexScripts ??= [];
+  library.helperScripts = withHelperScriptIds(Array.isArray(library.helperScripts) ? library.helperScripts : []);
+  try { library.externalApi = normalizeExternalApi(DEFAULT_EXTERNAL_API, library.externalApi ?? {}); }
+  catch {
+    library.externalApi = { ...DEFAULT_EXTERNAL_API };
+    warnings.push('外部 API 设置无效，已恢复为关闭状态。');
+  }
   const d = library.director;
   if (!d || typeof d.thread !== 'string' || !THREAD_ID.test(d.thread) || !harnesses.includes(d.harness) ||
       !Number.isFinite(d.createdAt) || d.createdAt < 0 ||
@@ -179,7 +195,7 @@ export function storyDefaults() {
     sensitiveFilterConfig: createDefaultSensitiveWordFilterConfig(),
     promptPaddingConfig: createDefaultPromptPaddingConfig(),
     chatVariables: {} as Record<string, string>,
-    ejsEnabled: true, richDisplayEnabled: false,
+    ejsEnabled: true, richDisplayEnabled: false, richBridgeEnabled: false, backgroundExecutor: 'director' as const,
     greetingIndex: 0, presetId: null, lorebookIds: [], embeddedLorebookEnabled: true,
     personaId: null, authorsNote: '', authorsNoteEnabled: false, initState: {},
   };
@@ -189,6 +205,8 @@ export function readStories(file: string, warnings: string[] = []): Story[] {
   const stories = readJson<Story[]>(file, warnings, [], Array.isArray);
   return stories.map(s => ({
     ...storyDefaults(), ...s, cardId: s.cardId || s.id,
+    backgroundExecutor: s.backgroundExecutor === 'external_api' ? 'external_api' : 'director',
+    richDisplayEnabled: s.richDisplayEnabled === true, richBridgeEnabled: s.richBridgeEnabled === true,
     sensitiveFilterConfig: resolveSensitiveWordFilterConfig(s.sensitiveFilterConfig),
     promptPaddingConfig: resolvePromptPaddingConfig(s.promptPaddingConfig),
     chatVariables: s.chatVariables ?? {},
@@ -197,7 +215,9 @@ export function readStories(file: string, warnings: string[] = []): Story[] {
     analyzerSettings: { ...storyDefaults().analyzerSettings, ...s.analyzerSettings },
     recentFullFloors: Number.isInteger(s.recentFullFloors)
       ? Math.max(1, Math.min(50, s.recentFullFloors)) : 10,
-    card: { ...s.card, systemPrompt: s.card.systemPrompt ?? '',
+    card: { ...s.card,
+      ...(s.card.tavernHelperScripts?.length && { tavernHelperScripts: withHelperScriptIds(s.card.tavernHelperScripts) }),
+      systemPrompt: s.card.systemPrompt ?? '',
       postHistoryInstructions: s.card.postHistoryInstructions ?? '', messageExample: s.card.messageExample ?? '' },
   }));
 }
@@ -212,7 +232,10 @@ export function storeCard(parsed: CharacterCard): Card {
   if (!name || !(description || firstMessage || personality || scenario || alternateGreetings?.length))
     throw Error('角色卡缺少人物或开场信息。');
   const analyzerConfig = extractCardAnalyzerConfig(parsed);
-  const card = { ...(analyzerConfig && { analyzerConfig }), name, description, personality, scenario, firstMessage, alternateGreetings,
+  const scripts = withHelperScriptIds(parsed.tavernHelperScripts ?? []);
+  if (scripts.reduce((sum, script) => sum + Buffer.byteLength(script.content), 0) > 256 * 1024)
+    throw Error('卡片助手脚本超过 256 KiB。');
+  const card = { ...(scripts.length && { tavernHelperScripts: scripts }), ...(analyzerConfig && { analyzerConfig }), name, description, personality, scenario, firstMessage, alternateGreetings,
     systemPrompt, postHistoryInstructions, messageExample, embeddedLorebook, regexScripts };
   checkSize(card, '卡片文本');
   return card;

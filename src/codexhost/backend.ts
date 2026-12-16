@@ -3,6 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync,
   readSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { z } from 'zod';
+import { proxyChatApi } from '../agy/external-api-proxy.js';
+import { withHelperScriptIds } from '../core/helper-scripts.js';
+import type { TavernHelperScript } from '../core/types.js';
+import { ExternalRuns, maskApiKey, normalizeExternalApi, readApiKey, testExternalModels, writeApiKey,
+  type ExternalTask, type ModelOverrides, type ProxyFn } from './external-api.js';
 import { normalizeAnalyzerConfigData } from '../core/analyzer-config.js';
 import { resolvePlotPlannerConfig, resolveTableDatabaseConfig } from '../core/table-db-types.js';
 import { BUILTIN_SENSITIVE_WORDS, filterSensitiveWordsToBopomofo } from '../core/bopomofo-filter.js';
@@ -98,7 +104,8 @@ type Configuration = Revision & AddonConfig & Partial<Pick<Story,
   'dispatchMode' | 'directorMode' | 'subagentTier' | 'writerRole' | 'writerModels' |
   'memoryLongTermMode' | 'memoryEnabled' | 'recentFullFloors' | 'playthroughName' | 'preferredHarness' |
   'presetId' | 'lorebookIds' | 'embeddedLorebookEnabled' | 'personaId' | 'player' |
-  'authorsNote' | 'authorsNoteEnabled' | 'greetingIndex' | 'ejsEnabled' | 'richDisplayEnabled'>>;
+  'authorsNote' | 'authorsNoteEnabled' | 'greetingIndex' | 'ejsEnabled' | 'richDisplayEnabled' |
+  'backgroundExecutor' | 'richBridgeEnabled'>>;
 type Create = { json?: string; png?: string; player?: string; personaId?: string };
 type Import = { json: string; name?: string };
 type Ref = { id: string };
@@ -243,6 +250,7 @@ function privateDir(path: string) {
   chmodSync(path, 0o700);
 }
 type Directed = Pending | BackgroundJob;
+type BackgroundMeta = Pick<BackgroundJob, 'targetOrdinal' | 'sheetUids' | 'inputHash' | 'taskId' | 'presetId'>;
 function listedWriter(req: Directed, list: Reply) {
   return list.threads?.find(t => t.title === req.writerTaskName && t.harnessId === req.harness &&
     typeof t.threadId === 'string' && THREAD_ID.test(t.threadId) && t.threadId !== req.directorThread);
@@ -364,6 +372,44 @@ function regexDetail(r: Library['regexScripts'][number]) {
     markdownOnly, promptOnly, substituteRegex, trimStrings };
 }
 
+const helperInput = z.object({
+  id: z.string().min(1).optional(),
+  name: z.string().trim().min(1).refine(name => [...name].length <= 120),
+  content: z.string().refine(text => Buffer.byteLength(text) <= 128 * 1024),
+  info: z.string().refine(text => Buffer.byteLength(text) <= 2048).optional(),
+  enabled: z.boolean().optional(),
+}).strict();
+
+function helperSummary({ id, name, enabled, info, content }: TavernHelperScript) {
+  return { id: id!, name, enabled, info: info ?? '', bytes: Buffer.byteLength(content) };
+}
+
+function helperView(s: Story, data: Library, preset: Preset | null) {
+  const global = data.helperScripts, presetScripts = preset?.tavernHelperScripts ?? [], card = s.card.tavernHelperScripts ?? [];
+  const active = [];
+  const send = s.richDisplayEnabled && s.richBridgeEnabled;
+  for (const [source, scripts] of [['global', global], ['preset', presetScripts], ['card', card]] as const) {
+    for (const { id, name, enabled, content } of scripts) {
+      if (enabled === true) active.push({ id, name, source, content });
+    }
+  }
+  const summary = {
+    helperScriptSummary: { globalCount: global.length, presetCount: presetScripts.length, cardCount: card.length, enabledCount: active.length },
+    cardHelperScripts: card.map(helperSummary),
+  };
+  if (!send) return summary;
+  // Count escaped JSON after resolving ID collisions. Never send a partially cut script.
+  const activeHelperScripts = [];
+  let budget = 256 * 1024 - 2;
+  for (const item of withHelperScriptIds(active)) {
+    const bytes = jsonBytes(item) + (activeHelperScripts.length ? 1 : 0);
+    if (bytes > budget) continue;
+    activeHelperScripts.push(item);
+    budget -= bytes;
+  }
+  return { ...summary, activeHelperScripts };
+}
+
 export class Studio {
   private readonly file: string;
   private stories: Story[];
@@ -373,7 +419,9 @@ export class Studio {
   private readonly activeStops = new Set<string>();
   private readonly workspaceDir: string;
   private readonly handoffDir: string;
-  constructor(private readonly dir: string, private run: Runner = cli(), private codexhostDir?: string) {
+  private readonly externalRuns = new ExternalRuns();
+  constructor(private readonly dir: string, private run: Runner = cli(), private codexhostDir?: string,
+    private proxy: ProxyFn = proxyChatApi) {
     mkdirSync(dir,{recursive:true});
     this.workspaceDir = resolve(dir, 'workspace');
     this.handoffDir = resolve(dir, 'handoff');
@@ -447,10 +495,68 @@ export class Studio {
     }
     return this.directorStatus();
   }
+  getExternalApi() {
+    const key = readApiKey(this.dir);
+    return { settings: this.data.externalApi, hasApiKey: !!key, apiKeyMask: maskApiKey(key) };
+  }
+  saveExternalApi(p: { settings?: Partial<Library['externalApi']>; apiKey?: string; clearApiKey?: boolean }) {
+    const current = this.data.externalApi;
+    const settings = normalizeExternalApi(current, p.settings === undefined ? {} : p.settings);
+    if (p.apiKey !== undefined && typeof p.apiKey !== 'string') throw Error('密钥格式无效。');
+    const oldKey = readApiKey(this.dir);
+    const key = p.clearApiKey !== undefined && flag(p.clearApiKey) ? '' : p.apiKey?.trim() ?? oldKey;
+    if (key && (settings.url.includes(key) || settings.model.includes(key)))
+      throw Error('请仅在密钥栏中填写凭据。');
+    if (oldKey && key === oldKey && current.url && p.apiKey === undefined &&
+        (!settings.url || new URL(current.url).origin !== new URL(settings.url).origin)) throw Error('更换外部 API 站点时请重新填写或清除密钥。');
+    if (p.apiKey !== undefined || p.clearApiKey) writeApiKey(this.dir, key);
+    try { this.updateLibrary({ externalApi: settings }); }
+    catch (error) {
+      if (key !== oldKey) writeApiKey(this.dir, oldKey);
+      throw error;
+    }
+    return this.getExternalApi();
+  }
+  testExternalModels(p: ModelOverrides = {}) {
+    return testExternalModels(this.data.externalApi, readApiKey(this.dir), p, this.proxy);
+  }
+  helperList() { return { helperScripts: this.data.helperScripts }; }
+  saveHelper(raw: unknown) {
+    const parsed = helperInput.safeParse(raw);
+    if (!parsed.success) throw Error('助手脚本无效，名称须为 1–120 字，正文最多 128 KiB，说明最多 2 KiB。');
+    const p = parsed.data, scripts = this.data.helperScripts;
+    const old = p.id ? byId(scripts, p.id, '助手脚本') : null;
+    const script = { id: old?.id ?? randomUUID(), name: p.name, content: p.content,
+      enabled: p.enabled ?? old?.enabled ?? false, info: p.info ?? old?.info ?? '' };
+    const helperScripts = old ? scripts.map(item => item === old ? script : item) : [...scripts, script];
+    if (jsonBytes(helperScripts) > 512 * 1024) throw Error('全局助手脚本库超过 512 KiB。');
+    this.updateLibrary({ helperScripts });
+    return { script, helperScripts };
+  }
+  toggleHelper({ id, enabled }: Ref & { enabled: boolean }) {
+    const old = byId(this.data.helperScripts, id, '助手脚本');
+    const script = { ...old, enabled: flag(enabled) };
+    const helperScripts = this.data.helperScripts.map(item => item === old ? script : item);
+    this.updateLibrary({ helperScripts });
+    return { script, helperScripts };
+  }
+  deleteHelper({ id }: Ref) {
+    const old = byId(this.data.helperScripts, id, '助手脚本');
+    this.updateLibrary({ helperScripts: this.data.helperScripts.filter(item => item !== old) });
+    return this.helperList();
+  }
+  toggleCardHelper(p: Revision & { scriptId: string; enabled: boolean }) {
+    const s = this.idle(p), scripts = s.card.tavernHelperScripts ?? [];
+    const enabled = flag(p.enabled);
+    if (!scripts.some(script => script.id === p.scriptId)) throw Error('卡片助手脚本不存在。');
+    const tavernHelperScripts = scripts.map(script => script.id === p.scriptId ? { ...script, enabled } : script);
+    return this.saveCard(s, { ...s.card, tavernHelperScripts });
+  }
   library() {
     const { defaultConfig, ...status } = this.directorStatus();
     return {
       ...status, defaultDirector: defaultConfig,
+      externalApi: this.getExternalApi(), helperScripts: this.data.helperScripts.map(helperSummary),
       paddingCorpus: BUILTIN_PADDING_CORPUS.map(({ id, title }) => ({ id, title })),
       builtinSensitiveWordCount: BUILTIN_SENSITIVE_WORDS.length,
       stories: this.list(), setup: SETUP, warnings: [...this.warnings], ...this.presetList(), ...this.lorebookList(),
@@ -487,6 +593,7 @@ export class Studio {
     const preset = parsePresetJson(raw, {
       id: randomUUID(), name: name?.trim() || (typeof raw?.name === 'string' && raw.name.trim()) || undefined,
     });
+    if (preset.tavernHelperScripts) preset.tavernHelperScripts = withHelperScriptIds(preset.tavernHelperScripts);
     checkSize(preset, '预设');
     this.updateLibrary({ presets: [...this.data.presets, preset] });
     return preset;
@@ -686,6 +793,11 @@ export class Studio {
     if (p.promptPaddingConfig !== undefined) next.promptPaddingConfig = editors.paddingConfig(s, p.promptPaddingConfig);
     if (p.ejsEnabled !== undefined) next.ejsEnabled = flag(p.ejsEnabled);
     if (p.richDisplayEnabled !== undefined) next.richDisplayEnabled = flag(p.richDisplayEnabled);
+    if (p.richBridgeEnabled !== undefined) next.richBridgeEnabled = flag(p.richBridgeEnabled);
+    if (p.backgroundExecutor !== undefined) {
+      if (p.backgroundExecutor !== 'director' && p.backgroundExecutor !== 'external_api') throw Error('后台执行器无效。');
+      next.backgroundExecutor = p.backgroundExecutor;
+    }
     if (p.memoryLongTermMode !== undefined) {
       if (!['light_summary', 'table_db_takeover', 'hybrid_both'].includes(p.memoryLongTermMode))
         throw Error('长期记忆模式无效。');
@@ -1039,9 +1151,23 @@ export class Studio {
       throw Error('发送状态不明，请检查导演会话。');
     return this.save({ ...reserved, pending: { ...pending, turnId: ack.turnId, directorTurnId: ack.turnId } });
   }
-  private async dispatchBackground(s: Story, kind: BackgroundJobKind, label: string, prompt: string,
-    meta: Pick<BackgroundJob, 'targetOrdinal' | 'sheetUids' | 'inputHash' | 'taskId' | 'presetId'>, run: Runner) {
+  private dispatchExternalBackground(s: Story, kind: BackgroundJobKind, label: string, task: ExternalTask, meta: BackgroundMeta) {
+    const settings = normalizeExternalApi(this.data.externalApi, {});
+    if (!settings.enabled) throw Error('请先启用外部 API。');
+    if (!settings.url) throw Error('请填写外部 API 地址。');
+    if (!task.modelOverride?.trim() && !settings.model) throw Error('请指定外部 API 模型。');
+    const apiKey = readApiKey(this.dir);
+    const key = randomUUID();
+    const saved = this.saveRequest(s, { ...meta, key, kind, label, executor: 'external_api', stage: 'writing',
+      directorMode: s.directorMode, harness: 'antigravity', directorThread: '', startedAt: Date.now() });
+    this.externalRuns.start(key, { ...task, settings, apiKey }, this.proxy);
+    return saved;
+  }
+  private async dispatchBackground(s: Story, kind: BackgroundJobKind, label: string,
+    analysis: ExternalTask & { prompt: string }, meta: BackgroundMeta, run: Runner) {
     this.idle(s);
+    if (s.backgroundExecutor === 'external_api') return this.dispatchExternalBackground(s, kind, label, analysis, meta);
+    const { prompt } = analysis;
     const director = this.data.director;
     if (!director) throw Error('请先启动或绑定酒馆导演会话。');
     const native = directorMode(s.directorMode) === 'subagent';
@@ -1086,16 +1212,16 @@ export class Studio {
     if (p.mode !== undefined && p.mode !== 'due' && p.mode !== 'full') throw Error('填表模式无效。');
     const task = addons.buildTableFillTask(s, this.table(s), this.opening(s), p);
     if (!task) return s;
-    const { prompt, ...meta } = task;
-    return this.dispatchBackground(s, 'table_fill', 'TableDB 填表', prompt, meta, run);
+    const { targetOrdinal, sheetUids } = task;
+    return this.dispatchBackground(s, 'table_fill', 'TableDB 填表', task, { targetOrdinal, sheetUids }, run);
   }
   async planStart(p: Revision & { input: string }) {
     const run = rpcRunner(this.run), s = this.idle(p);
     if (!s.plotPlannerConfig.enabled) throw Error('请先启用 QRF。');
-    const { prompt, inputHash } = addons.buildQrfTask(s, editedText(p.input, 64, '行动'),
+    const task = addons.buildQrfTask(s, editedText(p.input, 64, '行动'),
       s.tableDbConfig.enabled && s.plotPlannerConfig.includeTableDbContext ? this.table(s) : null,
       s.analyzerSettings.enabled ? this.archive(s) : null, this.opening(s));
-    return this.dispatchBackground(s, 'qrf_plan', 'QRF 剧情规划', prompt, { inputHash }, run);
+    return this.dispatchBackground(s, 'qrf_plan', 'QRF 剧情规划', task, { inputHash: task.inputHash }, run);
   }
   clearPlan(p: Revision) {
     const s = this.idle(p);
@@ -1109,8 +1235,8 @@ export class Studio {
     const task = addons.buildRubyTask(s, this.archive(s), s.tableDbConfig.enabled ? this.table(s) : null,
       this.opening(s), resources(s, this.data).books, p);
     if (!task) return s;
-    const { prompt, label, ...meta } = task;
-    return this.dispatchBackground(s, 'ruby_analyze', label, prompt, meta, run);
+    const { label, targetOrdinal, taskId, presetId } = task;
+    return this.dispatchBackground(s, 'ruby_analyze', label, task, { targetOrdinal, taskId, presetId }, run);
   }
 
   async syncBackground(p: Ref) {
@@ -1119,18 +1245,31 @@ export class Studio {
     if (!job || this.activeStops.has(job.key)) return { view: this.view(s) };
     if (job.stopping) throw Error('停止结果未确认，请重试停止或放弃本轮。');
     let completed: Record<string, unknown> | undefined;
-    const story = await this.syncDirector(p, job, run, started, (current, req, raw) => {
+    const failExternal = (reason: string): never => {
+      addons.logExternalFailure(this.dir, s, job, reason);
+      this.save({ ...s, backgroundJob: undefined });
+      this.externalRuns.take(job.key);
+      throw Error(reason);
+    };
+    const complete = (current: Story, req: BackgroundJob, raw: string) => {
+      // A bad model response is terminal. Disk errors must leave the result available for retry.
+      function apply<T>(fn: () => T): T {
+        if (req.executor !== 'external_api') return fn();
+        try { return fn(); }
+        catch { return failExternal('外部模型返回的分析结果格式无效，请检查提示词后重试。'); }
+      }
+      const executor = req.executor === 'external_api' ? req.executor : req.directorMode;
       if (Buffer.byteLength(raw) > REPLY_LIMIT) throw Error('结果超过 256 KiB，未写入。');
       const next = { ...current, backgroundJob: undefined, revision: current.revision + 1 };
       const { kind, label, targetOrdinal, sheetUids, inputHash, taskId, presetId } = req;
       if (kind === 'qrf_plan' && inputHash) {
-        next.pendingPlotPlan = addons.finishQrfOutput(current, raw, inputHash);
+        next.pendingPlotPlan = apply(() => addons.finishQrfOutput(current, raw, inputHash));
         completed = { kind, label, recalledCodes: next.pendingPlotPlan.recalledCodes, summary: '剧情细纲已就绪。' };
       } else if (kind === 'table_fill' && targetOrdinal && sheetUids?.length) {
         const db = this.table(current);
         if (db.lastJob?.key !== req.key) {
-          const result = addons.applyTableFillOutput(db, raw, targetOrdinal, sheetUids, req.directorMode,
-            current.tableDbConfig.specialIndexLockEnabled);
+          const result = apply(() => addons.applyTableFillOutput(db, raw, targetOrdinal, sheetUids, executor,
+            current.tableDbConfig.specialIndexLockEnabled));
           db.lastJob = { key: req.key, result };
           addons.writeTableDbState(this.dir, db);
         }
@@ -1139,21 +1278,32 @@ export class Studio {
         const archive = this.archive(current);
         if (archive.lastJob?.key !== req.key) {
           const task = addons.rubyTask(current, taskId, presetId);
-          const result = addons.applyRubyOutput(current, archive, task, raw, targetOrdinal);
+          const result = apply(() => addons.applyRubyOutput(current, archive, task, raw, targetOrdinal, executor));
           archive.lastJob = { key: req.key, result };
           addons.writeAnalyzerState(this.dir, archive);
         }
         completed = { kind, label, ...archive.lastJob.result };
       } else throw Error('后台任务记录不完整。');
       const saved = this.save(next);
-      this.removeHandoff(req);
+      if (req.executor === 'external_api') this.externalRuns.take(req.key);
+      else this.removeHandoff(req);
       return saved;
-    });
+    };
+    if (job.executor === 'external_api') {
+      const result = this.externalRuns.peek(job.key);
+      if (!result) throw Error('外部分析任务已中断或结果已过期，请放弃本轮后重试。');
+      if (result.status === 'running') return { view: this.view(s) };
+      if (result.status === 'failed') return failExternal(result.error);
+      const saved = complete(s, job, result.text);
+      return { view: this.view(saved), completed };
+    }
+    const story = await this.syncDirector(p, job, run, started, complete);
     return { view: this.view(story), ...(completed && { completed }) };
   }
   async stopBackground(p: Ref & { key: string }) {
     const s = this.get(p), job = s.backgroundJob;
     if (!job || job.key !== p.key) throw Error('后台任务已更新。');
+    if (job.executor === 'external_api') return this.forgetBackground(p);
     if (this.activeStops.has(job.key)) throw Error('正在停止后台任务。');
     const stopping = this.saveRequest(s, { ...job, stopping: true });
     this.activeStops.add(job.key);
@@ -1163,6 +1313,7 @@ export class Studio {
   async discardBackground(p: Ref & { key: string }) {
     const job = this.get(p).backgroundJob;
     if (!job || job.key !== p.key) throw Error('后台任务已更新。');
+    if (job.executor === 'external_api') return this.forgetBackground(p);
     // Try to stop a verified live turn. Explicit discard must also work after a lost receipt or failed stop.
     if (!job.stopping) {
       try { return await this.stopBackground(p); }
@@ -1175,8 +1326,9 @@ export class Studio {
   private forgetBackground(p: Ref & { key: string }) {
     const s = this.get(p), job = s.backgroundJob;
     if (!job || job.key !== p.key) throw Error('后台任务已更新。');
+    if (job.executor === 'external_api') this.externalRuns.abort(job.key);
     const saved = this.save({ ...s, backgroundJob: undefined });
-    this.removeHandoff(job);
+    if (job.executor !== 'external_api') this.removeHandoff(job);
     return saved;
   }
 
@@ -1644,6 +1796,7 @@ function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbS
     sensitiveFilterConfig: s.sensitiveFilterConfig, promptPaddingConfig: s.promptPaddingConfig,
     chatVariables: s.chatVariables,
     ejsEnabled: s.ejsEnabled, richDisplayEnabled: s.richDisplayEnabled, hasRichDisplay,
+    backgroundExecutor: s.backgroundExecutor, richBridgeEnabled: s.richBridgeEnabled, ...helperView(s, data, preset),
     ...(openingDisplay.displaySegments ? { openingSegments: openingDisplay.displaySegments } : {}),
     cardId: s.cardId, playthroughName: s.playthroughName, preferredHarness: s.preferredHarness,
     memoryLongTermMode: s.memoryLongTermMode, tableDbConfig, tableDbSummary: addons.tableDbStats(db),
@@ -1693,6 +1846,14 @@ export function activate(ctx: Context) {
     });
   }
   register('library', studio.library);
+  register('externalApi.get', studio.getExternalApi);
+  register('externalApi.save', studio.saveExternalApi);
+  register('externalApi.testModels', studio.testExternalModels);
+  register('helper.list', studio.helperList);
+  register('helper.save', studio.saveHelper);
+  register('helper.toggle', studio.toggleHelper);
+  register('helper.delete', studio.deleteHelper);
+  registerStory('story.toggleCardHelper', studio.toggleCardHelper);
   register('director.status', studio.directorStatus);
   register('director.setup', studio.setupDirector);
   register('available', studio.available);

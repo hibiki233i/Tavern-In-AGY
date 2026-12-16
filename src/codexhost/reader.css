@@ -847,6 +847,13 @@
   background: currentColor;
 }
 
+/* A bridged panel: the inked seal with a second, hollow one linked behind it, a panel that may
+   reach back to the study through its one guarded door. */
+.ts-sandbox.is-bridge .ts-sandbox-seal::before {
+  margin-right: 9px;
+  box-shadow: 4px -3px 0 -1px var(--ts-sheet), 4px -3px 0 0 currentColor;
+}
+
 .ts-sandbox-toggle {
   margin-left: auto;
 }
@@ -983,6 +990,11 @@
 
 .ts-ledger > .ts-hint {
   margin-top: 10px;
+}
+
+/* The ledger's own slot: redrawn alone on a quiet revision, invisible to the manuscript's gaps. */
+.ts-ledger-slot {
+  display: contents;
 }
 
 .ts-json-edit {
@@ -1217,6 +1229,24 @@
 
 .ts-draft:disabled {
   opacity: 0.6;
+}
+
+/* A card filled the box: it takes the writer's pigment once and lets it soak away. Sending is still a click. */
+.ts-draft.is-filled {
+  border-color: var(--hand);
+  animation: ts-filled 1.6s ease-out;
+}
+
+@keyframes ts-filled {
+  from {
+    background-color: color-mix(in srgb, var(--hand) 14%, var(--ts-paper));
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--hand) 24%, transparent);
+  }
+
+  to {
+    background-color: var(--ts-paper);
+    box-shadow: 0 0 0 0 transparent;
+  }
 }
 
 .ts-row {
@@ -3677,6 +3707,236 @@ textarea.ts-code {
   }
 }
 
+/* ---------- v0.9: the card bridge, the background executor, the external API and helper scripts
+   All off by default; nothing here draws until the reader turns something on or opens it. */
+
+/* 本故事: the bridge's terms, what a panel may and may not do, as two plain lines. */
+.ts-bridge > .ts-sub:first-of-type {
+  margin-top: 6px;
+}
+
+.ts-bridge-terms {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 3px 10px;
+  margin: 0 0 2px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.ts-bridge-terms dt {
+  color: var(--ts-ink-muted);
+}
+
+.ts-bridge-terms dd {
+  margin: 0;
+  color: var(--ts-ink);
+  overflow-wrap: anywhere;
+}
+
+/* 规划与分析: who does the background work. Two seals and the rule between them: this story on
+   the left, the one doing its work on the right, inked and joined when that work has somewhere to go. */
+.ts-exec-line {
+  position: relative;
+  margin: 2px 0 0;
+  padding-left: 36px;
+  color: var(--ts-ink);
+  font-size: 12.5px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.ts-exec-line::before {
+  content: "";
+  position: absolute;
+  top: 6.5px;
+  left: 0;
+  width: 23px;
+  height: 7px;
+  background:
+    linear-gradient(var(--ts-ink-muted), var(--ts-ink-muted)) left center / 7px 7px no-repeat,
+    repeating-linear-gradient(to right, var(--ts-ink-muted) 0 2px, transparent 2px 4px) 8px center / 14px 1px no-repeat;
+}
+
+.ts-exec-line::after {
+  content: "";
+  position: absolute;
+  top: 6.5px;
+  left: 22px;
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--ts-ink-muted);
+  border-radius: 1px;
+}
+
+.ts-exec-line.is-ready::before {
+  background:
+    linear-gradient(var(--ts-ink), var(--ts-ink)) left center / 7px 7px no-repeat,
+    linear-gradient(var(--ts-ink-muted), var(--ts-ink-muted)) 7px center / 15px 1px no-repeat;
+}
+
+.ts-exec-line.is-ready::after {
+  background: var(--hand);
+  border-color: var(--hand);
+}
+
+/* The shared API settings fold away under a perforated seam, the same seam that marks where a
+   sandboxed plate begins: below it, the study talks to the outside. */
+.ts-ext {
+  min-width: 0;
+  margin-top: 6px;
+  background: var(--ts-paper);
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+}
+
+.ts-ext > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 12px;
+  list-style: none;
+  cursor: pointer;
+}
+
+.ts-ext > summary::-webkit-details-marker {
+  display: none;
+}
+
+.ts-ext > summary::after {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-left: 2px;
+  border: solid var(--ts-ink-muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+  transition: transform 160ms ease;
+}
+
+.ts-ext[open] > summary {
+  border-bottom: 1px dashed var(--ts-rule-strong);
+}
+
+.ts-ext[open] > summary::after {
+  transform: translateY(1px) rotate(-135deg);
+}
+
+.ts-root .ts-ext > summary:focus-visible {
+  outline-offset: -2px;
+}
+
+.ts-ext-title {
+  flex: 1;
+  min-width: 0;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.ts-ext-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px 12px;
+  border: 0;
+}
+
+.ts-ext-body:disabled {
+  opacity: 0.6;
+}
+
+.ts-ext-body > .ts-entries {
+  margin-block: -4px;
+}
+
+.ts-ext .ts-inline {
+  flex-wrap: wrap;
+}
+
+.ts-ext .ts-inline > .ts-field {
+  flex: 1 1 10em;
+}
+
+.ts-ext .ts-inline > .ts-ghost {
+  flex: none;
+}
+
+.ts-ext .ts-slip-field > .ts-choice,
+.ts-ext .ts-slip-field > .ts-notice {
+  margin-top: 4px;
+}
+
+/* The key: never shown, only whether one is kept and its mask. */
+.ts-key-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 8px;
+  margin-top: 2px;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
+}
+
+.ts-key-state {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ts-key-mask {
+  color: var(--ts-ink-bright);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.03em;
+}
+
+.ts-key-line > .ts-mini {
+  margin-right: -6px;
+}
+
+.ts-slip-field > .ts-key-line + .ts-hint:empty {
+  display: none;
+}
+
+.ts-ext .ts-confirm {
+  margin-top: 6px;
+}
+
+/* 全局助手脚本: the same switch-and-tools lines as library entries, the code in a taller box. */
+.ts-helpers {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+textarea.ts-helper-code {
+  min-height: 11em;
+  max-height: 50vh;
+  tab-size: 2;
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
+}
+
+@container ts (max-width: 340px) {
+  .ts-exec-line {
+    padding-left: 34px;
+  }
+
+  .ts-ext > summary,
+  .ts-ext-body {
+    padding-inline: 10px;
+  }
+}
+
 /* ---------- wide page and narrow sidebar */
 
 @container ts (min-width: 720px) {
@@ -3787,8 +4047,14 @@ textarea.ts-code {
 
   .ts-shelf-name::before,
   .ts-tools,
-  .ts-qrf-card > summary::after {
+  .ts-qrf-card > summary::after,
+  .ts-ext > summary::after {
     transition: none;
+  }
+
+  /* A filled input box keeps its pigment edge for the moment and skips the soak. */
+  .ts-draft.is-filled {
+    animation: none;
   }
 
   /* The background stripe stands still, half inked, still reading as "in progress". */

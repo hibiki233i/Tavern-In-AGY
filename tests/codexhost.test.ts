@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { load as parseYaml } from 'js-yaml';
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, linkSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { buildHostExtension } from '../scripts/build-host.mjs';
 import { crc32, deflateSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isHostEjsLoaded, renderDisplayText } from '../src/codexhost/composer.js';
+import { ExternalRuns, maskApiKey, type ProxyFn } from '../src/codexhost/external-api.js';
 import { activate, Studio, SETUP, cli, type Runner } from '../src/codexhost/backend.js';
 import { DIRECTOR_SETUP, MANAGED_ROLE_SLUGS, readRoleInstructions, SUBAGENT_TIERS } from '../src/codexhost/roles.js';
 
@@ -615,10 +616,10 @@ function ordered(text: string, parts: string[]) {
   }
 }
 
-it('exposes all 83 Host RPCs and initializes private JSON files', async () => {
+it('exposes all 91 Host RPCs and initializes private JSON files', async () => {
   const { dir } = fixture();
   const { names, call } = api(dir);
-  expect(names).toHaveLength(83);
+  expect(names).toHaveLength(91);
   expect(names.sort()).toEqual([
     'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
     'catalog', 'previewDetail', 'story.configure', 'preset.import', 'preset.get', 'preset.togglePrompt',
@@ -632,6 +633,8 @@ it('exposes all 83 Host RPCs and initializes private JSON files', async () => {
     'qrf.planStart', 'qrf.clear', 'analyzer.get', 'analyzer.importConfig', 'analyzer.clearConfig',
     'analyzer.toggleEntry', 'analyzer.deleteEntry', 'analyzer.rollback', 'analyzer.runStart',
     'bg.sync', 'bg.stop', 'bg.discard',
+    'externalApi.get', 'externalApi.save', 'externalApi.testModels',
+    'helper.list', 'helper.save', 'helper.toggle', 'helper.delete', 'story.toggleCardHelper',
     'filter.preview', 'vars.set', 'vars.delete', 'vars.clear',
     'lorebook.create', 'lorebook.saveEntry', 'lorebook.deleteEntry', 'card.get', 'card.update',
     'card.lorebook.get', 'card.lorebook.saveEntry', 'card.lorebook.toggleEntry', 'card.lorebook.deleteEntry',
@@ -1368,7 +1371,7 @@ it('renders authored EJS before macros with isolated opening and per-turn variab
   expect(await call('previewDetail', { ...disabled, input })).toMatchObject({
     ejsEvaluated: false, prompt: expect.stringContaining('<%= getwi("码头") %>'),
   });
-  for (const patch of [{ ejsEnabled: 1 }, { richDisplayEnabled: 'true' }])
+  for (const patch of [{ ejsEnabled: 1 }, { richDisplayEnabled: 'true' }, { richBridgeEnabled: 1 }])
     await expect(call('story.configure', { ...disabled, ...patch })).rejects.toThrow(/开关/);
 });
 
@@ -2093,11 +2096,22 @@ it('keeps all addons dormant for new stories and legacy stories with no addon ke
   const { dir, studio, cc, sent } = fixture();
   const file = join(dir, 'stories-v1.json');
   const [legacy] = JSON.parse(readFileSync(file, 'utf8'));
-  for (const k of ['tableDbConfig', 'plotPlannerConfig', 'analyzerSettings', 'memoryLongTermMode']) delete legacy[k];
+  for (const k of ['tableDbConfig', 'plotPlannerConfig', 'analyzerSettings', 'memoryLongTermMode',
+    'backgroundExecutor', 'richBridgeEnabled']) delete legacy[k];
+  const libraryFile = join(dir, 'library-v1.json');
+  const library = JSON.parse(readFileSync(libraryFile, 'utf8'));
+  delete library.externalApi;
+  delete library.helperScripts;
+  writeFileSync(libraryFile, JSON.stringify(library));
   writeFileSync(file, JSON.stringify([legacy]));
   const { call } = api(dir);
   const view = await call('get', cc);
+  for (const data of [await call('library'), studio.library()]) {
+    expect(data).toMatchObject({ externalApi: { settings: { enabled: false }, hasApiKey: false, apiKeyMask: '' }, helperScripts: [] });
+  }
   for (const item of [view, studio.view(studio.get(cc))]) {
+    expect(item).toMatchObject({ backgroundExecutor: 'director', richBridgeEnabled: false });
+    expect(item).not.toHaveProperty('activeHelperScripts');
     expect(item).toMatchObject({ memoryLongTermMode: 'light_summary', tableDbConfig: { enabled: false },
       plotPlannerConfig: { enabled: false }, analyzerSettings: { enabled: false, activePresetId: '', autoTrigger: true },
       dueBackground: { tableDbDue: false, tableDbGroupCount: 0, rubyDueCount: 0, rubyDueNames: [] } });
@@ -2108,7 +2122,7 @@ it('keeps all addons dormant for new stories and legacy stories with no addon ke
   expect(await call('preview', cc)).not.toMatch(/TableDB|RUBY|QRF|memory_summary/);
   for (const method of ['tabledb.fillStart', 'qrf.planStart', 'analyzer.runStart'])
     await expect(call(method, cc)).rejects.toThrow(/启用/);
-  for (const patch of [{ tableDbConfig: { enabled: 1 } }, { tableDbConfig: { updateBatchSize: 0 } },
+  for (const patch of [{ backgroundExecutor: 'bad' }, { tableDbConfig: { enabled: 1 } }, { tableDbConfig: { updateBatchSize: 0 } },
     { plotPlannerConfig: { contextTurns: 31 } }, { memoryLongTermMode: 'bad' }, { analyzerSettings: { autoTrigger: 'yes' } }])
     await expect(call('story.configure', { ...cc, ...patch })).rejects.toThrow();
   expect(readdirSync(dir).sort()).toEqual(['library-v1.json', 'stories-v1.json']);
@@ -2903,4 +2917,279 @@ it('returns a compact view when full editable card and floor window would exceed
   expect(result.view.revision).toBe(1);
   expect(bytes({ ...result, card: full })).toBeGreaterThanOrEqual(2 * 1024 * 1024);
   expect(result).not.toHaveProperty('card');
+});
+
+const externalUrl = 'https://models.example.org/v1';
+const privateKey = 'fake-credential-for-tests';
+const externalSettings = { enabled: true, url: externalUrl, model: 'shared-model' };
+function proxyReply(body: unknown, status = 200) {
+  return { content: [], structuredContent: { status, body } };
+}
+function chatReply(content: string) {
+  return proxyReply({ choices: [{ message: { content } }] });
+}
+
+it('isolates credentials, masks every settings response and rejects invalid targets and settings before writing', async () => {
+  const { dir } = fixture(), { call } = api(dir);
+  const file = join(dir, 'secrets-v1.json');
+  const saved = await call('externalApi.save', { settings: externalSettings, apiKey: privateKey });
+  expect(saved).toMatchObject({ settings: externalSettings, hasApiKey: true, apiKeyMask: 'fak••••ests' });
+  expect(maskApiKey('12345678')).toBe('••••');
+  expect(maskApiKey('')).toBe('');
+  expect(statSync(file).mode & 0o777).toBe(0o600);
+  expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ externalApiKey: privateKey });
+  for (const name of ['library-v1.json', 'stories-v1.json']) expect(readFileSync(join(dir, name), 'utf8')).not.toContain(privateKey);
+  for (const response of [saved, await call('externalApi.get'), await api(dir).call('library')]) {
+    expect(JSON.stringify(response)).not.toContain(privateKey);
+    expect(response).toStrictEqual(JSON.parse(JSON.stringify(response)));
+  }
+  for (const url of ['http://169.254.169.254/v1', 'http://metadata.google.internal', 'http://0.0.0.0:8000',
+    'ftp://example.com', 'https://user:pass@example.com', 'http://[fe80::1]', 'http://[::]']) {
+    await expect(call('externalApi.save', { settings: { url }, apiKey: 'replaced' })).rejects.toThrow();
+    await expect(call('externalApi.testModels', { url })).rejects.toThrow();
+  }
+  for (const settings of [{ apiKey: privateKey }, { model: 'x'.repeat(129) }, { temperature: -1 }, { temperature: 2.1 },
+    { topP: 0 }, { topP: 1.1 }, { maxTokens: 63 }, { maxTokens: 64.5 }, { maxTokens: 32769 },
+    { reasoningEffort: 'max' }, { thinkingEnabled: 'false' }, { enabled: 1 }, null]) {
+    await expect(call('externalApi.save', { settings })).rejects.toThrow();
+  }
+  expect(await call('externalApi.get')).toStrictEqual(saved);
+  expect(await call('externalApi.save', { clearApiKey: true })).toMatchObject({ hasApiKey: false, apiKeyMask: '' });
+  expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({});
+  expect(statSync(file).mode & 0o777).toBe(0o600);
+});
+
+it('refuses linked secrets and never exposes a corrupt JSON fragment', async () => {
+  const { dir } = fixture(), { call } = api(dir);
+  const target = join(dir, 'other.json'), file = join(dir, 'secrets-v1.json');
+  writeFileSync(target, privateKey);
+  for (const link of [symlinkSync, linkSync]) {
+    link(target, file);
+    await expect(call('externalApi.get')).rejects.toThrow(/独立普通文件/);
+    await expect(call('externalApi.save', { apiKey: 'new' })).rejects.toThrow(/独立普通文件/);
+    rmSync(file);
+  }
+  writeFileSync(file, privateKey);
+  await expect(call('externalApi.get')).rejects.toThrow(/^密钥文件无法读取/);
+  expect(readFileSync(target, 'utf8')).toBe(privateKey);
+});
+
+it('tests models while disabled with a 6500 ms deadline, scoped credentials and sanitized errors', async () => {
+  const { dir, run } = fixture();
+  const proxy = vi.fn<ProxyFn>().mockResolvedValueOnce(proxyReply({ data: [
+    { id: 'z' }, { id: 'a' }, { id: 2 }, {}, null, { id: 'a' }, { id: privateKey },
+  ] })).mockResolvedValueOnce(proxyReply({ data: Array.from({ length: 201 }, (_, i) => ({ id: 'model-' + i })) }))
+    .mockResolvedValueOnce(proxyReply({ error: { message: privateKey } }, 401)).mockRejectedValueOnce(Error(privateKey));
+  const studio = new Studio(dir, run, undefined, proxy);
+  studio.saveExternalApi({ settings: { url: externalUrl }, apiKey: privateKey });
+  const timeout = vi.spyOn(AbortSignal, 'timeout');
+  try {
+    expect(await studio.testExternalModels({ url: externalUrl })).toStrictEqual({ ok: true, status: 200, models: ['a', 'z'] });
+    expect(timeout).toHaveBeenCalledWith(6500);
+    expect(proxy).toHaveBeenCalledWith({ mode: 'models_get', url: externalUrl, apiKey: privateKey }, true, expect.any(AbortSignal));
+    expect((await studio.testExternalModels({ url: 'https://other.example.org' })).models).toHaveLength(200);
+    expect(proxy.mock.calls[1][0].apiKey).toBe('');
+    for (const status of [401, 502]) {
+      const result = await studio.testExternalModels({ apiKey: 'test-only' });
+      expect(result).toMatchObject({ ok: false, status, models: [], error: expect.any(String) });
+      expect(JSON.stringify(result)).not.toContain(privateKey);
+    }
+    expect(proxy.mock.calls[2][0].apiKey).toBe('test-only');
+    const deadline = new AbortController();
+    timeout.mockReturnValueOnce(deadline.signal);
+    proxy.mockImplementationOnce(() => new Promise(() => {}));
+    const stalled = studio.testExternalModels();
+    deadline.abort();
+    expect(await stalled).toMatchObject({ ok: false, status: 504, models: [], error: expect.stringContaining('超时') });
+  } finally { timeout.mockRestore(); }
+});
+
+it('runs QRF, TableDB and RUBY asynchronously without a director, sharing payloads and committing once', async () => {
+  const { dir, cc } = fixture(), pending = gate();
+  const runner = vi.fn<Runner>();
+  const proxy = vi.fn<ProxyFn>().mockImplementationOnce(async () => {
+    await pending.wait;
+    return chatReply('<plot>登船</plot>');
+  }).mockResolvedValueOnce(chatReply(tableInsert)).mockResolvedValueOnce(chatReply('抵达南岸。'));
+  const studio = new Studio(dir, runner, undefined, proxy);
+  const s = studio.analyzerConfig({ ...cc, json: JSON.stringify({ tasks: [rubyTask], gen: { enabled: true, temperature: 0.42 } }) }, false);
+  const ready = studio.configure({ ...s, backgroundExecutor: 'external_api', analyzerSettings: { enabled: true },
+    plotPlannerConfig: { enabled: true, externalModelOverride: 'planner' },
+    tableDbConfig: { enabled: true, externalModelOverride: 'tables' } });
+  const plan = { ...ready, input: '验票' };
+  await expect(studio.planStart(plan)).rejects.toThrow(/启用外部 API/);
+  studio.saveExternalApi({ settings: { enabled: true } });
+  await expect(studio.planStart(plan)).rejects.toThrow(/地址/);
+  studio.saveExternalApi({ settings: { url: externalUrl }, apiKey: privateKey });
+  await expect(studio.runStart(ready)).rejects.toThrow(/模型/);
+  const started = performance.now();
+  const job = studio.view(await studio.planStart(plan)).backgroundJob!;
+  expect(performance.now() - started).toBeLessThan(50);
+  expect(job).toMatchObject({ kind: 'qrf_plan', stage: 'writing', executor: 'external_api', directorThread: '' });
+  expect(job).not.toHaveProperty('messages');
+  expect((await studio.syncBackground(cc)).view.backgroundJob).toEqual(job);
+  pending.release();
+  await vi.waitFor(async () => expect((await studio.syncBackground(cc)).view.pendingPlotPlan?.planText).toBe('登船'));
+  studio.saveExternalApi({ settings: { model: 'shared-model', topP: 0.9, maxTokens: 1024 } });
+  await studio.fillStart(studio.get(cc));
+  const results = await Promise.all([studio.syncBackground(cc), studio.syncBackground(cc)]);
+  expect(results.filter(result => result.completed)).toMatchObject([{ completed: { kind: 'table_fill', appliedOps: 1 } }]);
+  expect(studio.getTableDb(cc).state.logs[0]).toMatchObject({ executor: 'external_api', ok: true });
+  await studio.runStart(studio.get(cc));
+  const ruby = await studio.syncBackground(cc);
+  expect(ruby.completed).toMatchObject({ kind: 'ruby_analyze' });
+  expect(ruby.view).not.toHaveProperty('backgroundJob');
+  expect(studio.getAnalyzer(cc).state.logs[0]).toMatchObject({ executor: 'external_api', ok: true });
+  expect(proxy).toHaveBeenCalledTimes(3);
+  for (const [index, [request, enabled, signal]] of proxy.mock.calls.entries()) {
+    expect(enabled).toBe(true);
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(request).toMatchObject({ mode: 'generate', apiKey: privateKey, url: externalUrl,
+      payload: { model: ['planner', 'tables', 'shared-model'][index], messages: [
+        { role: 'system', content: expect.any(String) }, { role: 'user', content: expect.any(String) },
+      ] } });
+    expect(JSON.stringify(request.payload)).not.toContain(privateKey);
+  }
+  expect(proxy.mock.calls[2][0].payload).toMatchObject({ temperature: 0.42, top_p: 0.9, max_tokens: 1024 });
+  expect(readFileSync(join(dir, 'stories-v1.json'), 'utf8')).not.toContain(privateKey);
+  expect(runner).not.toHaveBeenCalled();
+});
+
+it('aborts external jobs on stop and discard, ignores late completions and recovers after restart', async () => {
+  const { dir, cc, run } = fixture(), pending = gate();
+  const proxy = vi.fn<ProxyFn>(async () => { await pending.wait; return chatReply(tableInsert); });
+  const studio = new Studio(dir, run, undefined, proxy);
+  studio.saveExternalApi({ settings: externalSettings });
+  const story = studio.configure({ ...cc, backgroundExecutor: 'external_api', tableDbConfig: { enabled: true } });
+  for (const method of ['stopBackground', 'discardBackground'] as const) {
+    const job = (await studio.fillStart(story)).backgroundJob!;
+    const signal = proxy.mock.calls.at(-1)![2];
+    await expect(studio[method]({ id: cc.id, key: 'wrong' })).rejects.toThrow(/更新/);
+    expect(signal.aborted).toBe(false);
+    expect((await studio[method]({ id: cc.id, key: job.key })).backgroundJob).toBeUndefined();
+    expect(signal.aborted).toBe(true);
+  }
+  const job = (await studio.fillStart(story)).backgroundJob!;
+  const { call } = api(dir);
+  await expect(call('bg.sync', cc)).rejects.toThrow(/中断.*放弃/);
+  const view = await call('bg.discard', { id: cc.id, key: job.key });
+  expect(view).not.toHaveProperty('backgroundJob');
+  pending.release();
+  expect((await call('tabledb.get', cc)).stats.totalRows).toBe(0);
+});
+
+it('logs sanitized external failures without accepting echoed credentials or advancing memory', async () => {
+  const { dir, cc, run } = fixture();
+  const proxy = vi.fn<ProxyFn>().mockResolvedValueOnce(proxyReply({ error: privateKey }, 403))
+    .mockResolvedValueOnce(chatReply(privateKey)).mockRejectedValueOnce(Error(privateKey))
+    .mockResolvedValueOnce(chatReply('invalid table commands')).mockResolvedValueOnce(chatReply('  '));
+  const studio = new Studio(dir, run, undefined, proxy);
+  const s = studio.analyzerConfig({ ...cc, json: JSON.stringify({ tasks: [rubyTask] }) }, false);
+  const story = studio.configure({ ...s, backgroundExecutor: 'external_api', tableDbConfig: { enabled: true },
+    analyzerSettings: { enabled: true } });
+  studio.saveExternalApi({ settings: externalSettings, apiKey: privateKey });
+  for (const start of ['fillStart', 'runStart', 'fillStart', 'fillStart', 'runStart'] as const) {
+    await studio[start](story);
+    const failure = await studio.syncBackground(cc).catch(error => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure.message).toMatch(/^外部模型/);
+    expect(failure.message).not.toContain(privateKey);
+    expect(studio.get(cc).backgroundJob).toBeUndefined();
+  }
+  for (const state of [studio.getTableDb(cc).state, studio.getAnalyzer(cc).state]) {
+    expect(state.logs[0]).toMatchObject({ executor: 'external_api', ok: false });
+    expect(JSON.stringify(state)).not.toContain(privateKey);
+  }
+});
+
+it('bounds finished external runs without evicting a live request', async () => {
+  const runs = new ExternalRuns(), pending = gate();
+  const params = { settings: externalSettings, apiKey: '', messages: [] };
+  runs.start('running', params, async () => { await pending.wait; return chatReply('late'); });
+  for (let i = 0; i < 17; i++) runs.start(String(i), params, async () => chatReply('done'));
+  await vi.waitFor(() => expect(runs.peek('16')?.status).toBe('completed'));
+  expect(runs.peek('0')).toBeUndefined();
+  expect(runs.take('1')?.text).toBe('done');
+  expect(runs.peek('1')).toBeUndefined();
+  expect(runs.peek('running')?.status).toBe('running');
+  runs.abort('running');
+  pending.release();
+});
+
+it('gates helper bodies on both flags, preserves imported scripts and edits only the selected card script', async () => {
+  const { dir } = fixture(), { call } = api(dir);
+  const imported = (name: string) => ({ id: 'duplicate', enabled: true, name, content: 'code-' + name });
+  const extensions = { tavern_helper: { scripts: [imported('card'), { ...imported('off'), enabled: false }] } };
+  const story = await call('create', { json: JSON.stringify({ data: { ...card.data, extensions } }) });
+  expect(story.cardHelperScripts.map((script: any) => script.id)).toEqual(['duplicate', 'duplicate#2']);
+  const { preset } = await call('preset.import', { json: JSON.stringify({ name: '预设', main_prompt: '提示',
+    extensions: { tavern_helper: { scripts: [imported('preset')] } } }) });
+  const { script } = await call('helper.save', { name: 'global', content: 'initial', info: '说明' });
+  expect(script.enabled).toBe(false);
+  const update = await call('helper.save', { id: script.id, name: 'global', content: 'code-global' });
+  expect(update.helperScripts).toHaveLength(1);
+  const toggle = await call('helper.toggle', { id: script.id, enabled: true });
+  expect(toggle.script).toMatchObject({ content: 'code-global', info: '说明', enabled: true });
+  expect(await call('helper.list')).toStrictEqual({ helperScripts: [toggle.script] });
+  const library = await call('library');
+  expect(library.helperScripts).toStrictEqual([{ id: script.id, name: 'global', enabled: true, info: '说明', bytes: 11 }]);
+  const display = await call('story.configure', { ...story, presetId: preset.id, richDisplayEnabled: true });
+  expect(display.helperScriptSummary).toStrictEqual({ globalCount: 1, presetCount: 1, cardCount: 2, enabledCount: 3 });
+  for (const response of [story, display, library, await call('preset.get', preset), await call('card.get', story)]) {
+    expect(response).not.toHaveProperty('activeHelperScripts');
+    expect(JSON.stringify(response)).not.toContain('code-');
+    expect(JSON.parse(JSON.stringify(response))).toStrictEqual(response);
+  }
+  const both = await call('story.configure', { ...display, richBridgeEnabled: true });
+  const active = both.activeHelperScripts;
+  expect(active.map((s: any) => s.source)).toEqual(['global', 'preset', 'card']);
+  expect(active.map((s: any) => s.content)).toEqual(['code-global', 'code-preset', 'code-card']);
+  expect(new Set(active.map((s: any) => s.id)).size).toBe(3);
+  expect(await api(dir).call('get', story)).toStrictEqual(both);
+  const params = { id: both.id, revision: both.revision, scriptId: both.cardHelperScripts[0].id, enabled: false };
+  const disabled = await call('story.toggleCardHelper', params);
+  expect(disabled.activeHelperScripts).toHaveLength(2);
+  expect(disabled.cardHelperScripts[0].enabled).toBe(false);
+  await expect(call('story.toggleCardHelper', params)).rejects.toThrow(/刷新/);
+  const off = await call('story.configure', { ...disabled, richBridgeEnabled: false });
+  const bridgeOnly = await call('story.configure', { ...off, richBridgeEnabled: true, richDisplayEnabled: false });
+  for (const view of [off, bridgeOnly]) {
+    expect(view).not.toHaveProperty('activeHelperScripts');
+    expect(JSON.stringify(view)).not.toContain('code-');
+  }
+  expect(await call('helper.delete', { id: script.id })).toStrictEqual({ helperScripts: [] });
+  expect(await api(dir).call('helper.list')).toStrictEqual({ helperScripts: [] });
+});
+
+it('enforces UTF-8 helper limits and skips whole scripts when the IPC allowance is exhausted', async () => {
+  const { dir, cc } = fixture(), { call } = api(dir);
+  for (const patch of [{ name: ' ' }, { name: 'a'.repeat(121) }, { content: '雨'.repeat(44000) },
+    { info: '雨'.repeat(683) }, { enabled: 1 }]) {
+    await expect(call('helper.save', { name: 'a', content: 'x', ...patch })).rejects.toThrow();
+  }
+  const extensions = { tavern_helper: { scripts: [{ name: 'too big', content: '雨'.repeat(88000) }] } };
+  await expect(call('create', { json: JSON.stringify({ data: { ...card.data, extensions } }) })).rejects.toThrow(/256 KiB/);
+  const large = { name: 'a', content: 'x'.repeat(128 * 1024), enabled: true };
+  for (let i = 0; i < 3; i++) await call('helper.save', large);
+  await expect(call('helper.save', large)).rejects.toThrow(/512 KiB/);
+  const view = await call('story.configure', { ...cc, richDisplayEnabled: true, richBridgeEnabled: true });
+  expect(view.helperScriptSummary.enabledCount).toBe(3);
+  expect(view.activeHelperScripts[0].content).toBe(large.content);
+  expect(Buffer.byteLength(JSON.stringify(view.activeHelperScripts))).toBeLessThanOrEqual(256 * 1024);
+});
+
+it('retries a failed external story commit without a second request or duplicated table rows', async () => {
+  const { dir, cc, run } = fixture();
+  const proxy = vi.fn<ProxyFn>().mockResolvedValue(chatReply(tableInsert));
+  const studio = new Studio(dir, run, undefined, proxy);
+  studio.saveExternalApi({ settings: externalSettings });
+  const story = studio.configure({ ...cc, backgroundExecutor: 'external_api', tableDbConfig: { enabled: true } });
+  const job = (await studio.fillStart(story)).backgroundJob!;
+  vi.mocked(renameSync).mockImplementationOnce(vi.mocked(renameSync).getMockImplementation()!)
+    .mockImplementationOnce(() => { throw Error('story save failed'); });
+  await expect(studio.syncBackground(cc)).rejects.toThrow('story save failed');
+  expect(studio.get(cc).backgroundJob?.key).toBe(job.key);
+  expect((await studio.syncBackground(cc)).view.tableDbSummary.totalRows).toBe(1);
+  expect(studio.getTableDb(cc).state.logs).toHaveLength(1);
+  expect(proxy).toHaveBeenCalledTimes(1);
 });

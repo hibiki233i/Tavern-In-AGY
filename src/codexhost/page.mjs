@@ -92,10 +92,11 @@ const LONG_TERM_MODES = [
     hint: '每楼摘要和表格数据库同时写进上下文：信息最全，上下文也最长。',
   },
 ];
+// `api`: the same job when the story hands its background work to an external API instead of the director.
 const JOBS = new Map([
-  ['table_fill', { doing: '正在维护表格数据库…', name: '表格数据库维护' }],
-  ['qrf_plan', { doing: '正在规划本轮剧情细纲（QRF）…', name: '剧情细纲规划' }],
-  ['ruby_analyze', { doing: '正在整理周期档案（RUBY）…', name: '周期档案整理' }],
+  ['table_fill', { doing: '正在维护表格数据库…', api: '正在通过外部 API 维护表格数据库…', name: '表格数据库维护' }],
+  ['qrf_plan', { doing: '正在规划本轮剧情细纲（QRF）…', api: '正在通过外部 API 规划剧情细纲…', name: '剧情细纲规划' }],
+  ['ruby_analyze', { doing: '正在整理周期档案（RUBY）…', api: '正在通过外部 API 整理周期档案…', name: '周期档案整理' }],
 ]);
 // TableDB knobs: the backend clamps to the same ranges, the reader says so before saving.
 const TDB_KNOBS = [
@@ -146,6 +147,30 @@ const CARD_GROUPS = [
 ];
 const FILTER_TRIAL_CHARS = 2000; // the 注音 trial box; a quick check, not a whole chapter
 const MAX_VAR_KEY_CHARS = 128;
+
+// v0.9: background jobs on an external OpenAI-compatible API, and TavernHelper-style helper scripts.
+// The ranges match the backend's schema, so a value it would refuse is caught before saving.
+const EXECUTOR_CHOICES = [
+  ['director', '导演子代理（默认，沿用当前导演会话）'],
+  ['external_api', '外部 OpenAI 兼容 API（独立直连，无需启动导演）'],
+];
+const EFFORTS = [['', '默认（不指定）'], ['low', '低'], ['medium', '中'], ['high', '高']];
+const EXT_MODEL_CHARS = 128;
+// `open`: the minimum itself is excluded. `rule` finishes the sentence when a value is out of range.
+const EXT_NUMBERS = [
+  { key: 'temperature', label: '温度', min: 0, max: 2, int: false, rule: '要在 0 到 2 之间', title: '0 到 2，越高越发散；留空用接口默认' },
+  { key: 'topP', label: 'Top P', min: 0, max: 1, int: false, open: true, rule: '要大于 0、不超过 1', title: '大于 0、不超过 1；留空用接口默认' },
+  { key: 'maxTokens', label: '最大输出', min: 64, max: 32768, int: true, rule: '要是 64 到 32768 之间的整数', title: '一次最多写多少 token；留空用接口默认' },
+];
+const originOf = (url) => {
+  try { return new URL(url).origin; } catch { return ''; }
+};
+const hostOf = (url) => {
+  try { return new URL(url).host; } catch { return url; }
+};
+const HELPER_NAME_CHARS = 120;
+const HELPER_CODE_BYTES = 128 * 1024;
+const HELPER_INFO_BYTES = 2 * 1024;
 
 const handName = (id) => HANDS.find((x) => x.id === id)?.name ?? id ?? '未知后端';
 const lastIndex = (story) => story?.floors?.at(-1)?.index ?? 0;
@@ -463,6 +488,8 @@ function tdbConfigOf(story) {
   const config = { enabled: raw.enabled === true, specialIndexLockEnabled: raw.specialIndexLockEnabled !== false };
   for (const knob of TDB_KNOBS) config[knob.key] = intOf(raw[knob.key], knob.fallback);
   config.customTemplateName = str(raw.customTemplateName);
+  // null: this backend has no per-job model for the external API, so the field stays hidden.
+  config.externalModelOverride = typeof raw.externalModelOverride === 'string' ? raw.externalModelOverride.trim() : null;
   return config;
 }
 
@@ -474,6 +501,7 @@ function qrfConfigOf(story) {
     includeTableDbContext: raw.includeTableDbContext !== false,
     enableChronicleRecall: raw.enableChronicleRecall !== false,
     customPrompt: typeof raw.customPrompt === 'string' ? raw.customPrompt : '',
+    externalModelOverride: typeof raw.externalModelOverride === 'string' ? raw.externalModelOverride.trim() : null,
   };
 }
 
@@ -723,6 +751,167 @@ function promptDraft(prompt) {
   };
 }
 
+// ---------- v0.9: defensive readers for the external API, helper scripts and card-sent state writes
+
+// externalApi.get / .save and library().externalApi. The key itself never reaches the reader, only its mask.
+function externalApiOf(raw) {
+  const s = objOf(raw?.settings);
+  const num = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+  return {
+    settings: {
+      enabled: s.enabled === true,
+      url: textOf(s.url).trim(),
+      model: textOf(s.model).trim(),
+      temperature: num(s.temperature),
+      topP: num(s.topP),
+      maxTokens: num(s.maxTokens),
+      reasoningEffort: EFFORTS.some(([id]) => id === s.reasoningEffort) ? s.reasoningEffort : '',
+      thinkingEnabled: s.thinkingEnabled === true,
+    },
+    hasApiKey: raw?.hasApiKey === true,
+    apiKeyMask: str(raw?.apiKeyMask),
+  };
+}
+
+// library().helperScripts carry a byte count; helper.* answers carry the code itself.
+function helperRow(raw) {
+  if (!isPlainObject(raw) || !str(raw.id)) return null;
+  const content = typeof raw.content === 'string' ? raw.content : null;
+  return {
+    id: str(raw.id),
+    name: str(raw.name) || '未命名脚本',
+    enabled: raw.enabled === true,
+    info: textOf(raw.info).trim(),
+    bytes: Number.isFinite(raw.bytes) ? Math.max(0, Math.floor(raw.bytes)) : content === null ? 0 : byteLength(content),
+    content,
+  };
+}
+const helperRows = (value) => list(value).map(helperRow).filter(Boolean);
+
+// What the manuscript draws from a view, short of the state ledger. Two views with the same key
+// draw the same pages, so a write that changed only the state or the variables can leave every
+// sandboxed plate (and whatever its scripts are holding) in place.
+function displayKey(view) {
+  return JSON.stringify([view?.opening ?? null, view?.openingSegments ?? null, view?.hasRichDisplay ?? null,
+    view?.greetingIndex ?? null, list(view?.floors)]);
+}
+
+// MVU leaves `_` keys to the story itself and `$` keys are hidden metadata: a card never writes either.
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const guardedKey = (key) => key.startsWith('_') || key.startsWith('$') || UNSAFE_KEYS.has(key);
+const PATCH_OPS = new Set(['add', 'remove', 'replace', 'test']);
+const jsonCopy = (value) => JSON.parse(JSON.stringify(value));
+
+// RFC 6901: "/a/b" walks down from the root; ~1 stands for "/" and ~0 for "~". "" (the root) is refused.
+function pointerParts(pointer) {
+  if (typeof pointer !== 'string' || !pointer.startsWith('/')) return null;
+  return pointer.slice(1).split('/').map((part) => part.replace(/~1/g, '/').replace(/~0/g, '~'));
+}
+const pointerOf = (parts) => parts.map((part) => `/${String(part).replace(/~/g, '~0').replace(/\//g, '~1')}`).join('');
+
+// A card's path: a JSON pointer, or the lodash form TavernHelper cards use ("stat_data.角色.好感度[0]").
+function statPath(path) {
+  const raw = String(path ?? '').trim();
+  if (!raw) return null;
+  if (raw.startsWith('/')) return pointerParts(raw);
+  const parts = [];
+  for (const piece of raw.split('.')) {
+    const match = /^([^[\]]*)((?:\[\d+\])*)$/.exec(piece);
+    if (!match || (!match[1] && !match[2])) return null;
+    if (match[1]) parts.push(match[1]);
+    for (const index of match[2].matchAll(/\[(\d+)\]/g)) parts.push(index[1]);
+  }
+  if (parts[0] === 'stat_data') parts.shift();
+  return parts.length ? parts : null;
+}
+
+const arrayAt = (key, length) => (/^(0|[1-9]\d*)$/.test(key) && Number(key) < length ? Number(key) : -1);
+
+function childAt(node, key) {
+  if (Array.isArray(node)) {
+    const at = arrayAt(key, node.length);
+    return at < 0 ? undefined : node[at];
+  }
+  return isPlainObject(node) && Object.hasOwn(node, key) ? node[key] : undefined;
+}
+
+function hasPath(doc, parts) {
+  let node = doc;
+  for (const key of parts) {
+    node = childAt(node, key);
+    if (node === undefined) return false;
+  }
+  return true;
+}
+
+// updateStat(path, value) behaves like lodash's _.set, which TavernHelper cards expect: missing
+// parent objects are added first. A missing list index is not invented; the patch then refuses it.
+function pathWrite(doc, parts, value) {
+  const ops = [];
+  let node = doc;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const next = childAt(node, parts[i]);
+    if (next === undefined) {
+      if (Array.isArray(node)) break;
+      for (let j = i; j < parts.length - 1; j += 1) ops.push({ op: 'add', path: pointerOf(parts.slice(0, j + 1)), value: {} });
+      return [...ops, { op: 'add', path: pointerOf(parts), value }];
+    }
+    node = next;
+  }
+  return [{ op: hasPath(doc, parts) ? 'replace' : 'add', path: pointerOf(parts), value }];
+}
+
+// A full stat_data object from an older card script becomes leaf-level operations: only what
+// actually changed is written, and guarded keys are left alone rather than refusing the whole update.
+function statDiff(before, after, parts, ops) {
+  for (const [key, value] of Object.entries(after)) {
+    if (guardedKey(key) || value === undefined || ops.length > BRIDGE_PATCH_OPS) continue;
+    const path = [...parts, key];
+    const has = Object.hasOwn(before, key);
+    if (has && isPlainObject(before[key]) && isPlainObject(value)) statDiff(before[key], value, path, ops);
+    else if (!has || JSON.stringify(before[key]) !== JSON.stringify(value)) ops.push({ op: has ? 'replace' : 'add', path: pointerOf(path), value });
+  }
+  return ops;
+}
+
+// Applies add / remove / replace / test to a copy. The backend's state.patch takes a whole state,
+// so the reader is where a card's write is held to its paths: no root, no guarded key, nothing missing.
+function applyStatPatch(base, ops) {
+  const doc = jsonCopy(objOf(base));
+  for (const op of ops) {
+    if (!isPlainObject(op) || !PATCH_OPS.has(op.op)) return { error: '只支持 add、remove、replace、test 四种操作' };
+    const parts = pointerParts(op.path);
+    if (!parts || !parts.length || parts.some((part) => !part)) return { error: '路径无效，卡片也不能整体替换状态' };
+    const where = parts.join('.');
+    if (parts.some(guardedKey)) return { error: `「${where}」是只读或隐藏字段` };
+    if (op.op !== 'remove' && op.value === undefined) return { error: `「${where}」缺少要写入的值` };
+    let parent = doc;
+    for (const key of parts.slice(0, -1)) {
+      parent = childAt(parent, key);
+      if (!parent || typeof parent !== 'object') return { error: `路径「${where}」不存在` };
+    }
+    const key = parts.at(-1);
+    let current;
+    if (Array.isArray(parent)) {
+      const at = op.op === 'add' && key === '-' ? parent.length
+        : op.op === 'add' ? arrayAt(key, parent.length + 1) : arrayAt(key, parent.length);
+      if (at < 0) return { error: `「${where}」超出了列表范围` };
+      current = parent[at];
+      if (op.op === 'remove') parent.splice(at, 1);
+      else if (op.op === 'add') parent.splice(at, 0, jsonCopy(op.value));
+      else if (op.op === 'replace') parent[at] = jsonCopy(op.value);
+    } else {
+      const has = Object.hasOwn(parent, key);
+      if (!has && op.op !== 'add') return { error: `「${where}」不存在` };
+      current = parent[key];
+      if (op.op === 'remove') delete parent[key];
+      else if (op.op !== 'test') parent[key] = jsonCopy(op.value);
+    }
+    if (op.op === 'test' && JSON.stringify(current) !== JSON.stringify(op.value)) return { error: `「${where}」与卡片预期的值不同` };
+  }
+  return { state: doc };
+}
+
 function builder(doc) {
   return function h(tag, attrs, ...kids) {
     const el = doc.createElement(tag);
@@ -765,6 +954,36 @@ const SANDBOX_STOP_TEXT = '这个面板试图跳转到沙箱之外，已停止�
 
 const richOn = (story) => story?.richDisplayEnabled === true;
 const richSegments = (value) => (Array.isArray(value) && value.length ? value : null);
+
+// v0.9, opt-in and off by default: a restricted bridge for widget plates whose story turned on both
+// switches. Three hops, each dropping anything outside four actions: the card asks its shell, the
+// shell relays with the reader's token (which the card never sees), and the reader acts only after
+// its own checks. Nothing on this path can send, generate or touch a lorebook.
+const SANDBOX_BRIDGE = 'ts-sandbox-bridge'; // shell -> reader: one whitelisted action, with the token
+const SANDBOX_READY = 'ts-sandbox-ready'; // shell -> reader: the shell is up and wants the latest snapshot
+const BRIDGE_SYNC = 'ts:bridge-sync'; // reader -> shell: the read-only snapshot, with the token
+const BRIDGE_ACT = 'ts:bridge-act'; // card -> shell: an action request
+const CARD_SYNC = 'tavern:statSync'; // shell -> card: the snapshot, never the token
+const BRIDGE_ACTIONS = new Set(['setInput', 'selectGreeting', 'updateStat', 'setVar']);
+const BRIDGE_INPUT_CHARS = 4000;
+const BRIDGE_VALUE_CHARS = 64 * 1024; // one action's JSON, checked in the shell and again in the reader
+const BRIDGE_PATCH_OPS = 200;
+const BRIDGE_BLOCKED = '安全边界禁止自动发送';
+const FILL_FLASH_MS = 1600;
+
+const bridgeOn = (story) => richOn(story) && story?.richBridgeEnabled === true;
+
+// JSON for an inline <script>: nothing in it can close the element or open an HTML comment.
+const scriptJson = (value) => JSON.stringify(value ?? null)
+  .replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')
+  .replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+
+// FNV-1a: enough to notice that a helper script's code changed, so its plates are rebuilt.
+function textHash(text) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193);
+  return (hash >>> 0).toString(36);
+}
 // Exact for a double-quoted attribute value: the tokenizer only ends it at " and decodes &.
 const attrText = (text) => text.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
 
@@ -841,8 +1060,8 @@ function sandboxProbe() {
 // Runs in the shell. Accepts heights only from its own card frame and relays them with the token.
 // Any blocked child-frame navigation fires a frame-src CSP violation on the shell (even when a
 // script redirects synchronously before the first load) or a second load; the frame is removed
-// and a short note takes its place.
-function sandboxRelay(token) {
+// and a short note takes its place. Without the bridge this is the stage-five relay, byte for byte.
+function sandboxRelay(token, bridge = false) {
   return `(function(){var t=${JSON.stringify(token)},f=document.querySelector("iframe"),loads=0,last=-1;`
     + `function send(h){h=Math.max(0,Math.min(${SANDBOX_MAX},Math.ceil(h)));if(h===last)return;last=h;`
     + `parent.postMessage({type:${JSON.stringify(SANDBOX_MESSAGE)},token:t,height:h},"*");}`
@@ -854,7 +1073,106 @@ function sandboxRelay(token) {
     + `if(!d||typeof d!=="object"||d.type!==${JSON.stringify(SANDBOX_INNER)}||typeof d.height!=="number"||!isFinite(d.height))return;`
     + `var h=Math.max(0,Math.min(${SANDBOX_MAX},Math.ceil(d.height)));f.style.height=h+"px";send(h);});`
     + 'if(f)f.addEventListener("load",function(){loads+=1;if(loads>=2)stop();});'
+    + (bridge ? sandboxBridgeRelay() : '')
     + '})();';
+}
+
+// The shell's half of the bridge, inside the relay's closure (t is the token, f the card frame).
+// Down: a snapshot from the reader (source must be the parent, token must match) goes to the card
+// without the token, and again once the card has loaded so the first one is never lost to a race.
+// Up: only four actions from the card's own window, and only within a few seconds of the reader
+// touching this panel (user activation reaches the shell from its child frame, never from the page).
+// Each payload is rebuilt from known fields; tavern:send, generate, slash commands and lorebook
+// writes match nothing here and are dropped. The legacy names are the ones older card scripts post.
+function sandboxBridgeRelay() {
+  const j = JSON.stringify;
+  return 'var snap=null,acts={setInput:1,selectGreeting:1,updateStat:1,setVar:1},'
+    + 'legacy={"tavern:setInput":"setInput","tavern:selectGreeting":"selectGreeting","tavern:updateStat":"updateStat","tavern:setVar":"setVar"};'
+    + 'function own(o,k){return Object.prototype.hasOwnProperty.call(o,k);}'
+    + 'function touched(){var u=navigator.userActivation;return !u||u.isActive===true;}'
+    + `function clean(v){try{var s=JSON.stringify(v);if(typeof s!=="string"||s.length>${BRIDGE_VALUE_CHARS})return;return JSON.parse(s);}catch(e){}}`
+    + 'function text(v,n){return String(v==null?"":v).slice(0,n);}'
+    + 'function pack(a,d){var v;'
+    + `if(a==="setInput")return{text:text(d.text,${BRIDGE_INPUT_CHARS * 2})};`
+    + 'if(a==="selectGreeting"){v=Number(d.index);return v>=0&&v<1000&&Math.floor(v)===v?{index:v}:null;}'
+    + `if(a==="setVar"){v=text(d.key,256);return v?{key:v,value:text(d.value,${BRIDGE_VALUE_CHARS})}:null;}`
+    + 'if(Array.isArray(d.patch)){v=clean(d.patch);return v?{patch:v}:null;}'
+    + 'if(d.statData&&typeof d.statData==="object"&&!Array.isArray(d.statData)){v=clean(d.statData);return v?{statData:v}:null;}'
+    + 'if(typeof d.path==="string"&&own(d,"value")){v=clean(d.value);return v===undefined?null:{path:d.path.slice(0,512),value:v};}'
+    + 'return null;}'
+    + `function down(){if(snap&&f&&f.contentWindow)f.contentWindow.postMessage({type:${j(CARD_SYNC)},payload:snap},"*");}`
+    + 'addEventListener("message",function(e){var d=e.data,a,p;if(!d||typeof d!=="object")return;'
+    + `if(e.source===parent){if(d.type===${j(BRIDGE_SYNC)}&&d.token===t&&d.payload&&typeof d.payload==="object"){snap=d.payload;down();}return;}`
+    + 'if(!f||e.source!==f.contentWindow)return;'
+    + `if(d.type===${j(BRIDGE_ACT)}){a=d.action;d=d.payload;}else a=typeof d.type==="string"&&own(legacy,d.type)?legacy[d.type]:"";`
+    + 'if(typeof a!=="string"||!own(acts,a)||!d||typeof d!=="object"||!touched())return;'
+    + `p=pack(a,d);if(p)parent.postMessage({type:${j(SANDBOX_BRIDGE)},token:t,action:a,payload:p},"*");});`
+    + 'if(f)f.addEventListener("load",down);'
+    + `parent.postMessage({type:${j(SANDBOX_READY)},token:t},"*");`;
+}
+
+// Runs in the card frame before any helper script or card markup: TavernBridge and its TavernHelper
+// alias. Reads come from a snapshot (the one baked in at build time, then each statSync); writes
+// become requests to the shell. Sending and generating always answer { ok: false, blocked: true }.
+// Nothing here is a boundary — the card shares this realm — the shell and the reader are.
+function sandboxBridgeShim(snapshot) {
+  const j = JSON.stringify;
+  return '(function(){'
+    + `var R=${j(BRIDGE_BLOCKED)},S=null,last="",hooks=[],api;`
+    + 'function obj(v){return v&&typeof v==="object"&&!Array.isArray(v)?v:{};}'
+    + 'function num(v,d){v=Number(v);return isFinite(v)?Math.floor(v):d;}'
+    + 'function copy(v){try{return structuredClone(v);}catch(e){return JSON.parse(JSON.stringify(v));}}'
+    + 'function norm(p){p=obj(p);return{statData:obj(p.statData),chatVariables:obj(p.chatVariables),'
+    + 'charName:String(p.charName||""),userName:String(p.userName||""),greetingIndex:num(p.greetingIndex,0),'
+    + 'greetingCount:num(p.greetingCount,1),floorIndex:num(p.floorIndex,0)};}'
+    + 'function adopt(p){var n=norm(p),s=JSON.stringify(n);if(s===last)return false;last=s;S=n;return true;}'
+    + `adopt(${scriptJson(snapshot)});`
+    + `function post(a,p){try{parent.postMessage({type:${j(BRIDGE_ACT)},action:a,payload:p},"*");return{ok:true,requested:true};}`
+    + 'catch(e){return{ok:false,reason:String(e&&e.message||e)};}}'
+    + 'function refuse(what){try{console.warn("[TavernBridge] "+what+"："+R);}catch(e){}return{ok:false,blocked:true,reason:R};}'
+    + 'function topic(n){n=String(n||"");return n==="stat_sync"||n==="tavern:statSync"?"statSync":n;}'
+    + 'function on(n,fn){if(topic(n)!=="statSync"||typeof fn!=="function")return function(){};hooks.push(fn);'
+    + 'return function(){var i=hooks.indexOf(fn);if(i>=0)hooks.splice(i,1);};}'
+    + 'function emit(){var list=hooks.slice();for(var i=0;i<list.length;i++){try{list[i](copy(S));}catch(e){try{console.error(e);}catch(_){}}}'
+    + 'try{dispatchEvent(new CustomEvent("tavern:statSync",{detail:copy(S)}));}catch(e){}}'
+    + 'function slash(cmd){var s=String(cmd==null?"":cmd).trim(),m=/^\\/setinput\\s+([\\s\\S]*\\S)\\s*$/i.exec(s);'
+    + 'return Promise.resolve(m&&!/\\|\\s*\\//.test(m[1])?api.setInput(m[1]):refuse("triggerSlash"));}'
+    + 'api=Object.freeze({'
+    + 'getVariables:function(){var v=copy(S.chatVariables);v.stat_data=copy(S.statData);return v;},'
+    + 'getStatData:function(){return copy(S.statData);},'
+    + 'getCharData:function(){return{name:S.charName,userName:S.userName};},'
+    + 'getGreetingIndex:function(){return S.greetingIndex;},'
+    + 'getGreetingCount:function(){return S.greetingCount;},'
+    + 'getFloorIndex:function(){return S.floorIndex;},'
+    + 'on:on,eventOn:on,'
+    + 'setInput:function(t){return post("setInput",{text:String(t==null?"":t)});},'
+    + 'selectGreeting:function(i){return post("selectGreeting",{index:Number(i)});},'
+    + 'updateStat:function(p,v){return post("updateStat",{path:String(p==null?"":p),value:v});},'
+    + 'patchStat:function(ops){return post("updateStat",{patch:ops});},'
+    + 'setVariable:function(k,v){if(v!==null&&typeof v==="object"){try{v=JSON.stringify(v);}catch(e){v=String(v);}}'
+    + 'return post("setVar",{key:String(k==null?"":k),value:String(v==null?"":v)});},'
+    + 'send:function(){return refuse("send");},'
+    + 'generate:function(){return refuse("generate");},'
+    + 'triggerSlash:slash});'
+    + 'try{Object.defineProperty(window,"TavernBridge",{value:api,enumerable:true});}catch(e){}'
+    + 'window.TavernHelper=api;'
+    + 'if(typeof window.getVariables!=="function")window.getVariables=api.getVariables;'
+    + 'if(typeof window.eventOn!=="function")window.eventOn=api.on;'
+    + 'if(typeof window.triggerSlash!=="function")window.triggerSlash=slash;'
+    + 'addEventListener("message",function(e){if(e.source!==parent)return;var d=e.data;'
+    + `if(!d||typeof d!=="object"||d.type!==${j(CARD_SYNC)}||!d.payload||typeof d.payload!=="object")return;if(adopt(d.payload))emit();});`
+    + '})();';
+}
+
+// One helper script, in its own element so a syntax error costs only itself, and inside try/catch
+// plus an async wrapper so a thrown error or a rejected top-level await never stops the card.
+// "</script" and "<!--" are the only sequences that can end or derail a script element; inside
+// strings, templates, regexes and comments the escaped forms mean the same characters.
+function helperScriptTag(script, nonceAttr) {
+  const code = String(script?.content ?? '').replace(/<\/(script)/gi, '<\\/$1').replace(/<!--/g, '<\\!--');
+  const label = scriptJson(str(script?.name) || str(script?.id) || '助手脚本');
+  return `<script${nonceAttr}>(function(){var n=${label};function r(e){try{console.error("[助手脚本] "+n,e);}catch(_){}}`
+    + `try{var p=(async function(){\n${code}\n}).call(window);if(p&&typeof p.catch==="function")p.catch(r);}catch(e){r(e);}})();</script>`;
 }
 
 // Builds the shell's srcdoc for one segment; the card document rides inside it as an escaped srcdoc.
@@ -862,18 +1180,26 @@ function sandboxRelay(token) {
 // <!doctype>/<html>/<head> into the prologue, and a fragment lands in <body>.
 // Both frames share one policy (a srcdoc frame also inherits its parent's). 'html' segments get a
 // nonce-only script-src, which blocks the card's own scripts, inline handlers and javascript: URLs.
-function buildSandboxDoc(rawHtml, { token, allowCardScripts, ink }) {
+// `bridge` ({ snapshot, scripts }) is only ever passed for a widget plate: there script-src is
+// 'unsafe-inline' and must stay so (CSP ignores 'unsafe-inline' once any nonce is listed), so the
+// shim and helper scripts share the probe's nonce slot — a nonce on a static plate, none on a widget.
+function buildSandboxDoc(rawHtml, { token, allowCardScripts, ink, bridge = null }) {
   const tone = ink === 'light' ? 'light' : 'dark';
   const markup = String(rawHtml ?? '').replace(/<base\b[^>]*>/gi, '');
   const nonce = allowCardScripts ? '' : randomToken();
   const policy = sandboxPolicy(allowCardScripts ? "'unsafe-inline'" : `'nonce-${nonce}'`);
   const nonceAttr = nonce ? ` nonce="${nonce}"` : '';
+  const helpers = bridge
+    ? `<script${nonceAttr}>${sandboxBridgeShim(bridge.snapshot)}</script>`
+      + list(bridge.scripts).map((script) => helperScriptTag(script, nonceAttr)).join('')
+    : '';
   const card = sandboxHead(policy, tone, sandboxBase(tone))
     + `<script${nonceAttr}>${sandboxProbe()}</script>`
+    + helpers
     + markup;
   return sandboxHead(policy, tone, sandboxShellStyle(tone)) + '</head><body>'
     + `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" title="卡片内容" srcdoc="${attrText(card)}"></iframe>`
-    + `<script${nonceAttr}>${sandboxRelay(token)}</script></body></html>`;
+    + `<script${nonceAttr}>${sandboxRelay(token, Boolean(bridge))}</script></body></html>`;
 }
 
 export function mount(container, api, context) {
@@ -907,6 +1233,9 @@ export function mount(container, api, context) {
     lib: {
       presets: [], lorebooks: [], personas: [], activePersonaId: '', regexScripts: [],
       paddingCorpus: [], builtinWords: null, stage8: false,
+      // v0.9: null until library() reports them; an older backend never shows either section.
+      externalApi: null, // { settings, hasApiKey, apiKeyMask }
+      helperScripts: null, // [{ id, name, enabled, info, bytes, content: null }]
     },
     upload: null, // { scope, sent, total, committing } while a chunked upload is on its way
     libRev: 0,
@@ -974,6 +1303,10 @@ export function mount(container, api, context) {
       bookNew: null, // { name } a lorebook being created
       regexForm: null, // { id, base, values, keep } a global regex being written
       promptForm: null, // { presetId, identifier, marker, base, values, keep } a preset prompt being written
+      // v0.9. extCfg is a syncDraft of the shared external API settings; ext holds what is never saved as-is.
+      extCfg: null, // { id: 'global', base, values } 外部 API settings being edited
+      ext: null, // { open, key, models, testing, test } the key being typed and the last model list
+      helpers: null, // { items, loading, error, form } 全局助手脚本 with their code, read on demand
     },
   };
 
@@ -1005,6 +1338,16 @@ export function mount(container, api, context) {
   let cardBookSeq = 0;
   const sandboxFrames = new Map(); // token -> iframe in the current manuscript
   const sandboxHeights = new Map(); // plate key -> last reported height, so rebuilds keep their layout
+  // v0.9 bridge. Only widget plates of a story with both switches on are listed here.
+  const bridgeFrames = new Map(); // token -> { storyId, floorIndex }
+  const snapshots = new WeakMap(); // view -> { base, key }: the read-only snapshot every bridged plate shares
+  const helperKeys = new WeakMap(); // view -> signature of its activeHelperScripts
+  let bridgeSent = ''; // the snapshot key the bridged plates already hold
+  let bridgeBusy = false; // a card's state or variable write is on its way
+  let ledgerSlot = null; // the state ledger's place in the manuscript, redrawn alone on a quiet revision
+  let ledgerRev = '';
+  let fillTimer = 0;
+  let helperSeq = 0;
 
   const root = h('div', { class: 'ts-root', lang: 'zh-CN' });
   const header = h('header', { class: 'ts-head' });
@@ -1116,6 +1459,18 @@ export function mount(container, api, context) {
 
   const directorReady = () => Boolean(state.director?.thread);
   const modelsOf = (hand) => state.models.get(hand) ?? [];
+
+  // v0.9: a story's background jobs (TableDB upkeep, QRF plans, RUBY archives) run on the director
+  // or, once the story picks it, on the shared external API, which needs no director at all.
+  const usesExternal = (story) => story?.backgroundExecutor === 'external_api';
+  function externalReady() {
+    const s = state.lib.externalApi?.settings;
+    return Boolean(s?.enabled && s.url && s.model);
+  }
+  const bgReady = (story) => (usesExternal(story) ? externalReady() : directorReady());
+  // Why a background button is held, or null when it is not.
+  const bgWait = (story, what) => (bgReady(story) ? null
+    : usesExternal(story) ? `外部 API 启用并填好地址与默认模型之后才能${what}` : `酒馆导演就位之后才能${what}`);
 
   function findModel(hand, id) {
     if (!id) return null;
@@ -1329,6 +1684,9 @@ export function mount(container, api, context) {
       lib.builtinWords = Math.max(0, Math.floor(result.builtinSensitiveWordCount));
       lib.stage8 = true;
     }
+    // v0.9: also only from library(); externalApi.* and helper.* answers are adopted where they are made.
+    if (isPlainObject(result.externalApi)) lib.externalApi = externalApiOf(result.externalApi);
+    if (Array.isArray(result.helperScripts)) lib.helperScripts = helperRows(result.helperScripts).map((row) => ({ ...row, content: null }));
     // Older backends send no warnings; workshop responses leave the last library() reading alone.
     if (Array.isArray(result.warnings)) {
       state.warnings = result.warnings.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim());
@@ -1620,7 +1978,7 @@ export function mount(container, api, context) {
   // ---------- automatic upkeep after a floor lands: never a notice, never in the way
 
   function upkeepDue(story, only) {
-    if (!story || held(story) || !directorReady() || state.view !== 'reader') return null;
+    if (!story || held(story) || !bgReady(story) || state.view !== 'reader') return null;
     const due = dueOf(story);
     if (only !== 'ruby' && tdbConfigOf(story).enabled && due.tableDbDue === true) return 'table';
     const ruby = rubySettingsOf(story);
@@ -1694,14 +2052,19 @@ export function mount(container, api, context) {
   win.addEventListener('focus', onReturn);
   root.addEventListener('pointerenter', onReturn);
 
-  // The only thing a sandboxed plate may say is its own content height. The token finds the
-  // frame, the source must be that exact frame's window, and every other message is dropped.
+  // A sandboxed plate may say its own content height and, on a bridged plate only, ask for the
+  // snapshot or one whitelisted action. The token finds the frame, the source must be that exact
+  // frame's window, and every other message is dropped.
   function onSandboxMessage(event) {
     if (event.origin !== 'null') return;
     const data = event.data;
     if (!data || typeof data !== 'object' || typeof data.token !== 'string') return;
     const frame = sandboxFrames.get(data.token);
     if (!frame || event.source !== frame.contentWindow) return;
+    if (data.type === SANDBOX_BRIDGE || data.type === SANDBOX_READY) {
+      onBridgeMessage(data, frame);
+      return;
+    }
     if (data.type !== SANDBOX_MESSAGE || typeof data.height !== 'number' || !Number.isFinite(data.height)) return;
     const px = Math.round(Math.min(SANDBOX_MAX, Math.max(SANDBOX_MIN, data.height)));
     if (frame.style.height === `${px}px`) return;
@@ -1717,6 +2080,215 @@ export function mount(container, api, context) {
     if (atEnd) scroller.scrollTop = scroller.scrollHeight;
   }
   win.addEventListener('message', onSandboxMessage);
+
+  // ---------- v0.9: the restricted bridge, on the reader's side
+
+  // The snapshot every bridged plate of a view shares; each plate adds its own floor index.
+  function bridgeBase(story) {
+    let hit = snapshots.get(story);
+    if (!hit) {
+      const base = {
+        statData: isPlainObject(story.state) ? story.state : {},
+        chatVariables: objOf(story.chatVariables),
+        charName: str(story.name),
+        userName: str(story.player),
+        greetingIndex: greetingAt(story),
+        greetingCount: greetingTotal(story),
+      };
+      hit = { base, key: JSON.stringify(base) };
+      snapshots.set(story, hit);
+    }
+    return hit;
+  }
+
+  const activeHelpers = (story) => list(story?.activeHelperScripts)
+    .filter((s) => isPlainObject(s) && typeof s.content === 'string' && s.content.trim());
+
+  // Plates are rebuilt when a helper script is switched, edited or reordered, never on a timer.
+  function helperSignature(story) {
+    let key = helperKeys.get(story);
+    if (key === undefined) {
+      key = activeHelpers(story).map((s) => `${str(s.source)}:${str(s.id)}:${s.content.length}:${textHash(s.content)}`).join('|');
+      helperKeys.set(story, key);
+    }
+    return key;
+  }
+
+  function postSnapshot(frame, token, story, slot) {
+    try {
+      frame.contentWindow?.postMessage({
+        type: BRIDGE_SYNC, token, payload: { ...bridgeBase(story).base, floorIndex: slot.floorIndex },
+      }, '*');
+    } catch { /* the frame is on its way out */ }
+  }
+
+  // After each render: plates built in it already hold the snapshot; plates kept from before get
+  // the new one, so a state or variable change reaches them without redrawing a single frame.
+  function syncBridges(rebuilt) {
+    const story = state.story;
+    if (!story || state.view !== 'reader' || !bridgeOn(story) || !bridgeFrames.size) {
+      bridgeSent = '';
+      return;
+    }
+    const key = bridgeBase(story).key;
+    if (rebuilt || key === bridgeSent) {
+      bridgeSent = key;
+      return;
+    }
+    bridgeSent = key;
+    for (const [token, slot] of bridgeFrames) {
+      const frame = sandboxFrames.get(token);
+      if (frame && slot.storyId === story.id) postSnapshot(frame, token, story, slot);
+    }
+  }
+
+  // The shell already kept the action to four names and rebuilt its payload; the reader checks
+  // again, against the story as it is now, and acts only through paths a reader could take by hand.
+  function onBridgeMessage(data, frame) {
+    const slot = bridgeFrames.get(data.token);
+    const story = state.story;
+    if (disposed || !slot || !story || slot.storyId !== story.id || state.view !== 'reader' || !bridgeOn(story)) return;
+    if (data.type === SANDBOX_READY) {
+      postSnapshot(frame, data.token, story, slot);
+      return;
+    }
+    if (!BRIDGE_ACTIONS.has(data.action) || !isPlainObject(data.payload)) return;
+    if (data.action === 'setInput') bridgeInput(story, data.payload);
+    else if (data.action === 'selectGreeting') bridgeGreeting(story, data.payload);
+    else if (data.action === 'updateStat') bridgeStat(story, data.payload);
+    else bridgeVar(story, data.payload);
+  }
+
+  // Said where the reader is looking, never silently swallowed. With a reply draft open its notices
+  // are drawn inside the manuscript, so there the bridge only speaks rather than redraw every plate.
+  function bridgeNote(text, tone = 'info') {
+    if (!draftOf(state.story)) state.notice = { tone, text };
+    announce(text);
+  }
+
+  function bridgeRefused(text) {
+    bridgeNote(text, 'error');
+    render();
+  }
+
+  // Fills the input box and stops there. Sending stays the reader's own click.
+  function bridgeInput(story, payload) {
+    const text = [...String(payload.text ?? '')].slice(0, BRIDGE_INPUT_CHARS).join('');
+    if (!text.trim()) return;
+    if (state.busy || state.autoSend?.storyId === story.id) {
+      bridgeRefused('书房正在处理上一步，卡片建议的行动没有填入输入框。');
+      return;
+    }
+    state.drafts.set(story.id, text);
+    draftBox.value = text;
+    bridgeNote('卡片已把建议行动填入输入框，请确认后再发送。');
+    render();
+    // Motion that answers the click: the box the text went into glows once, then settles.
+    draftBox.classList.remove('is-filled');
+    void draftBox.offsetWidth;
+    draftBox.classList.add('is-filled');
+    win.clearTimeout(fillTimer);
+    fillTimer = win.setTimeout(() => draftBox.classList.remove('is-filled'), FILL_FLASH_MS);
+  }
+
+  // Only before the first floor, the same switch as the opening's own 上一版 / 下一版.
+  function bridgeGreeting(story, payload) {
+    const index = Number(payload.index);
+    if (!Number.isInteger(index) || story.floors.length !== 0 || index < 0 || index >= greetingTotal(story)) return;
+    if (index === greetingAt(story)) return;
+    if (held(story) || state.busy || bridgeBusy) {
+      bridgeRefused('书房正忙，卡片没能切换开场白，请稍后再点一次。');
+      return;
+    }
+    void act(async () => {
+      const { view, seq } = await call('story.configure', { id: story.id, revision: story.revision, greetingIndex: index });
+      applyView(view, seq);
+      info(`卡片切换到了第 ${index + 1} 版开场白。`);
+    }, { refresh: true });
+  }
+
+  function bridgeIdle(story) {
+    if (!held(story) && !state.busy && !bridgeBusy) return true;
+    bridgeRefused('书房正忙，卡片的改动没有保存，请稍后再点一次。');
+    return false;
+  }
+
+  // { path, value }, an RFC 6902 patch, or an older script's whole stat_data. Whatever the form,
+  // the reader applies it to the state it is showing and the backend validates the result.
+  function bridgeStat(story, payload) {
+    if (!bridgeIdle(story)) return;
+    if (state.stateEdit?.id === story.id) {
+      bridgeRefused('你正在手动编辑状态，卡片发来的状态更新没有保存。');
+      return;
+    }
+    const current = isPlainObject(story.state) ? story.state : {};
+    let ops = null;
+    if (Array.isArray(payload.patch)) ops = payload.patch;
+    else if (isPlainObject(payload.statData)) ops = statDiff(current, payload.statData, [], []);
+    else if (typeof payload.path === 'string' && payload.value !== undefined) {
+      const parts = statPath(payload.path);
+      if (parts) ops = pathWrite(current, parts, payload.value);
+    }
+    if (!ops || ops.length > BRIDGE_PATCH_OPS || JSON.stringify(ops).length > BRIDGE_VALUE_CHARS) {
+      bridgeRefused('卡片发来的状态更新格式不对，已忽略。');
+      return;
+    }
+    if (!ops.length) return;
+    const result = applyStatPatch(current, ops);
+    if (result.error) {
+      bridgeRefused(`卡片的状态更新没有保存：${result.error}。`);
+      return;
+    }
+    const json = JSON.stringify(result.state);
+    if (json === JSON.stringify(current)) return;
+    if (byteLength(json) > MAX_STATE_BYTES) {
+      bridgeRefused('卡片更新后的状态超过 128 KiB，没有保存。');
+      return;
+    }
+    void bridgeWrite(story, 'state.patch', { state: result.state }, '卡片已更新状态。');
+  }
+
+  function bridgeVar(story, payload) {
+    const key = String(payload.key ?? '').trim();
+    const value = String(payload.value ?? '');
+    const problem = varKeyProblem(key);
+    if (problem) {
+      bridgeRefused(`卡片想写入的变量名不能用：${problem}`);
+      return;
+    }
+    if (byteLength(value) > 16 * 1024) {
+      bridgeRefused('卡片想写入的变量值超过 16 KiB，已忽略。');
+      return;
+    }
+    if (objOf(story.chatVariables)[key] === value) return;
+    if (!bridgeIdle(story)) return;
+    void bridgeWrite(story, 'vars.set', { key, value }, `卡片已写入变量「${key}」。`);
+  }
+
+  // A card's write never goes through act(): busy would redraw the manuscript and every plate with
+  // it. When the answer draws the same pages, the revision is recorded as quiet, like a writer
+  // choice, so the plates stay and only the ledger and the snapshot follow.
+  async function bridgeWrite(story, method, extra, message) {
+    bridgeBusy = true;
+    const base = quietRevision?.id === story.id && quietRevision.to === story.revision ? quietRevision.from : story.revision;
+    const before = displayKey(story);
+    try {
+      const { view: result, seq } = await call(method, { id: story.id, revision: story.revision, ...extra });
+      if (disposed || state.story?.id !== story.id) return;
+      const view = viewIn(result);
+      if (!view) return;
+      const quiet = displayKey(view) === before;
+      if (applyView(view, seq) && quiet) quietRevision = { id: view.id, from: base, to: view.revision };
+      bridgeNote(message);
+    } catch (error) {
+      if (disposed || state.story?.id !== story.id) return;
+      bridgeNote(`卡片的改动没有保存：${errorText(error)}`, 'error');
+      await refreshStory();
+    } finally {
+      bridgeBusy = false;
+      if (!disposed) render();
+    }
+  }
 
   // ---------- actions
 
@@ -1989,8 +2561,9 @@ export function mount(container, api, context) {
 
   // ---------- QRF: a plot plan written before the turn
 
-  // Planning needs the director: it is the director that writes the plan.
-  const qrfOn = (story) => qrfConfigOf(story).enabled && isDirectorMode(story) && directorReady();
+  // Planning belongs to director-mode stories. The plan itself is written by the story's background
+  // executor: the director, or the external API, which plans without a director on hand.
+  const qrfOn = (story) => qrfConfigOf(story).enabled && isDirectorMode(story) && bgReady(story);
 
   // A plan this reader saw being made fits only its own action. One made before this page
   // opened (or in another window) is trusted: the backend matches it against the input itself.
@@ -3333,8 +3906,13 @@ export function mount(container, api, context) {
     const config = tdbConfigOf(story);
     const base = { specialIndexLockEnabled: config.specialIndexLockEnabled };
     for (const knob of TDB_KNOBS) base[knob.key] = String(config[knob.key]);
+    if (config.externalModelOverride !== null) base.externalModelOverride = config.externalModelOverride;
     return syncDraft('tdbCfg', story.id, base);
   }
+
+  // The per-job model for the external API; empty falls back to the shared default model.
+  const overrideProblem = (draft) => 'externalModelOverride' in draft.values
+    && chars(draft.values.externalModelOverride.trim()) > EXT_MODEL_CHARS;
 
   const knobProblem = (draft) => TDB_KNOBS.find((knob) => !inRange(draft.values[knob.key], knob.min, knob.max)) ?? null;
 
@@ -3355,6 +3933,13 @@ export function mount(container, api, context) {
     }
     if (draft.values.specialIndexLockEnabled !== draft.base.specialIndexLockEnabled) {
       patch.specialIndexLockEnabled = draft.values.specialIndexLockEnabled;
+    }
+    if (overrideProblem(draft)) {
+      blocked({ text: `外部 API 模型名最多 ${EXT_MODEL_CHARS} 个字。`, focus: 'tdb-model' });
+      return;
+    }
+    if ('externalModelOverride' in draft.base && draft.values.externalModelOverride !== draft.base.externalModelOverride) {
+      patch.externalModelOverride = draft.values.externalModelOverride.trim();
     }
     focusNext = 'tabledb-save';
     configure({ tableDbConfig: patch }, '表格设定已保存，从下一次整理起生效。');
@@ -3381,8 +3966,8 @@ export function mount(container, api, context) {
   function fillTables(mode, sheetUid) {
     const story = state.story;
     if (!story || held(story) || state.busy) return;
-    if (!directorReady()) {
-      deskError('酒馆导演就位之后才能整理表格。');
+    if (!bgReady(story)) {
+      deskError(`${bgWait(story, '整理表格')}。`);
       render();
       return;
     }
@@ -3525,6 +4110,15 @@ export function mount(container, api, context) {
         message: '本故事的作用域变量已全部清空。', focus: 'var-add',
         after: () => { done(); if (state.desk.vars) state.desk.vars.edit = null; },
       });
+    } else if (ask.kind === 'extapi-clear-key') {
+      if (state.busy) return;
+      void act(async () => {
+        adoptExternal(await invoke('externalApi.save', { clearApiKey: true }));
+        done();
+        extSlot().key = '';
+        say('已清除保存的外部 API 密钥。');
+        focusNext = 'extapi-key';
+      }, { scope: 'desk' });
     }
   }
 
@@ -3608,6 +4202,7 @@ export function mount(container, api, context) {
       includeTableDbContext: config.includeTableDbContext,
       enableChronicleRecall: config.enableChronicleRecall,
       customPrompt: config.customPrompt,
+      ...(config.externalModelOverride === null ? {} : { externalModelOverride: config.externalModelOverride }),
     });
   }
 
@@ -3630,9 +4225,15 @@ export function mount(container, api, context) {
       render();
       return;
     }
+    if (overrideProblem(draft)) {
+      blocked({ text: `外部 API 模型名最多 ${EXT_MODEL_CHARS} 个字。`, focus: 'qrf-model' });
+      return;
+    }
     const patch = {};
     for (const key of Object.keys(draft.base)) {
-      if (draft.values[key] !== draft.base[key]) patch[key] = key === 'contextTurns' ? Number(draft.values[key]) : draft.values[key];
+      if (draft.values[key] === draft.base[key]) continue;
+      patch[key] = key === 'contextTurns' ? Number(draft.values[key])
+        : key === 'externalModelOverride' ? draft.values[key].trim() : draft.values[key];
     }
     focusNext = 'qrf-save';
     configure({ plotPlannerConfig: patch }, '规划设定已保存，从下一轮起生效。');
@@ -3666,8 +4267,8 @@ export function mount(container, api, context) {
   function runRuby(taskId) {
     const story = state.story;
     if (!story || held(story) || state.busy) return;
-    if (!directorReady()) {
-      deskError('酒馆导演就位之后才能运行分析任务。');
+    if (!bgReady(story)) {
+      deskError(`${bgWait(story, '运行分析任务')}。`);
       render();
       return;
     }
@@ -3698,6 +4299,274 @@ export function mount(container, api, context) {
         throw error;
       }
     }, { refresh: true, scope: 'desk' });
+  }
+
+  // ----- v0.9: the story's background executor and the shared external API
+
+  function pickExecutor(value) {
+    const story = state.story;
+    if (!story || held(story) || state.busy || value === story.backgroundExecutor) return;
+    if (!EXECUTOR_CHOICES.some(([id]) => id === value)) return;
+    const external = value === 'external_api';
+    const ready = external ? externalReady() : directorReady();
+    focusNext = 'bg-executor';
+    configure({ backgroundExecutor: value }, external
+      ? `本故事的后台任务改由外部 API 执行。${ready ? '' : '外部 API 还没有启用，或缺少地址与默认模型；填好之后才能运行。'}`
+      : `本故事的后台任务改由导演子代理执行。${ready ? '' : '酒馆导演就位之后才能运行。'}`);
+  }
+
+  function extSlot() {
+    if (!state.desk.ext) state.desk.ext = { open: null, key: '', models: [], testing: false, test: null };
+    return state.desk.ext;
+  }
+
+  const numText = (value) => (value === null || value === undefined ? '' : String(value));
+
+  // The saved settings flow into every field the reader has not touched; the key never does.
+  function extDraft() {
+    const s = (state.lib.externalApi ?? externalApiOf(null)).settings;
+    return syncDraft('extCfg', 'global', {
+      enabled: s.enabled, url: s.url, model: s.model,
+      temperature: numText(s.temperature), topP: numText(s.topP), maxTokens: numText(s.maxTokens),
+      reasoningEffort: s.reasoningEffort, thinkingEnabled: s.thinkingEnabled,
+    });
+  }
+
+  // The backend's own rules, in the same order, so the reason arrives before the round trip.
+  function extProblem(draft, slot) {
+    const v = draft.values;
+    const url = v.url.trim();
+    if (url && !/^https?:$/.test((() => { try { return new URL(url).protocol; } catch { return ''; } })())) {
+      return { text: '接口地址要以 http:// 或 https:// 开头。', focus: 'extapi-url' };
+    }
+    if (chars(v.model.trim()) > EXT_MODEL_CHARS) return { text: `默认模型名最多 ${EXT_MODEL_CHARS} 个字。`, focus: 'extapi-model' };
+    for (const n of EXT_NUMBERS) {
+      const text = String(v[n.key]).trim();
+      if (!text) {
+        // The backend merges settings, so a saved value can be changed but not emptied.
+        if (draft.base[n.key] !== '') return { text: `「${n.label}」保存过之后不能清空，可以改成别的数值。`, focus: `extapi-${n.key}` };
+        continue;
+      }
+      const num = Number(text);
+      const ok = Number.isFinite(num) && (!n.int || Number.isInteger(num)) && num <= n.max && (n.open ? num > n.min : num >= n.min);
+      if (!ok) return { text: `「${n.label}」${n.rule}。`, focus: `extapi-${n.key}` };
+    }
+    // A saved key belongs to its site: moving to another one needs a new key, or none.
+    const saved = state.lib.externalApi;
+    if (saved?.hasApiKey && saved.settings.url && !slot.key.trim() && (!url || originOf(url) !== originOf(saved.settings.url))) {
+      return { text: '更换或清空接口地址时，请重新填写密钥，或先清除已保存的密钥。', focus: 'extapi-key' };
+    }
+    return null;
+  }
+
+  function adoptExternal(result) {
+    if (!isPlainObject(result) || !isPlainObject(result.settings)) return;
+    state.lib.externalApi = externalApiOf(result);
+    state.libRev += 1;
+  }
+
+  function saveExternalApi() {
+    const draft = state.desk.extCfg;
+    const slot = extSlot();
+    if (!draft || state.busy) return;
+    const problem = extProblem(draft, slot);
+    if (problem) { blocked(problem); return; }
+    const key = slot.key.trim();
+    const settings = {};
+    for (const [name, value] of Object.entries(draft.values)) {
+      if (value === draft.base[name]) continue;
+      if (EXT_NUMBERS.some((n) => n.key === name)) settings[name] = Number(String(value).trim());
+      else settings[name] = typeof value === 'string' ? value.trim() : value;
+    }
+    const changed = Object.keys(settings).length > 0;
+    if (!changed && !key) return;
+    focusNext = 'extapi-save';
+    void act(async () => {
+      adoptExternal(await invoke('externalApi.save', { ...(changed ? { settings } : {}), ...(key ? { apiKey: key } : {}) }));
+      // Saved as typed: the form starts again from what the backend kept ("0.70" comes back as "0.7").
+      state.desk.extCfg = null;
+      slot.key = '';
+      const s = state.lib.externalApi?.settings;
+      say(`外部 API 设置已保存${key ? '，密钥只存在后端的本机文件里' : ''}。${!s?.enabled ? '总开关关闭时，任何故事都不会调用它。'
+        : externalReady() ? '' : '还要填好接口地址和默认模型，后台任务才能用它。'}`);
+    }, { scope: 'desk' });
+  }
+
+  // Runs beside other actions: a slow endpoint holds only its own button for up to a few seconds.
+  function testModels() {
+    const draft = state.desk.extCfg;
+    const slot = extSlot();
+    if (!draft || state.busy || slot.testing) return;
+    const url = draft.values.url.trim();
+    if (!url) { blocked({ text: '先填写接口地址，才能拉取模型列表。', focus: 'extapi-url' }); return; }
+    const key = slot.key.trim();
+    const keep = activeElement()?.getAttribute('data-focus') ?? null;
+    slot.testing = true;
+    slot.test = null;
+    render();
+    invoke('externalApi.testModels', { url, ...(key ? { apiKey: key } : {}) }).then((result) => {
+      if (disposed) return;
+      const models = [...new Set(list(result?.models).filter((m) => typeof m === 'string' && m.trim()).map((m) => m.trim()))];
+      const ok = result?.ok === true;
+      slot.models = ok ? models : [];
+      slot.test = ok
+        ? { tone: 'info', text: models.length ? `拉取到 ${models.length} 个模型，可以在下面直接选用。` : '接口可以连通，但没有列出任何模型，请手动填写。' }
+        : { tone: 'error', text: str(result?.error) || `没能拉取模型列表（HTTP ${intOf(result?.status, 0)}）。` };
+    }, (error) => {
+      if (disposed) return;
+      slot.models = [];
+      slot.test = { tone: 'error', text: errorText(error) };
+    }).finally(() => {
+      if (disposed) return;
+      slot.testing = false;
+      if (slot.test) announce(slot.test.text);
+      // Back to the button only if its own disabling pushed the focus away, never from a field being typed in.
+      const now = activeElement()?.getAttribute('data-focus') ?? null;
+      if (!focusNext && keep && (!now || now === 'desk-close')) focusNext = slot.models.length && keep === 'extapi-test' ? 'extapi-models' : keep;
+      render();
+    });
+  }
+
+  function pickModel(model) {
+    const draft = state.desk.extCfg;
+    if (!draft || !model) return;
+    draft.values.model = model;
+    focusNext = 'extapi-model';
+    render();
+  }
+
+  // ----- v0.9: global helper scripts. The list comes with library(); the code only when it is edited.
+
+  function helperSlot() {
+    if (!state.desk.helpers) state.desk.helpers = { items: null, loading: false, error: '', form: null };
+    return state.desk.helpers;
+  }
+
+  // helper.list and every helper.* write answer with the whole list, code included.
+  function adoptHelpers(result) {
+    if (!Array.isArray(result?.helperScripts)) return false;
+    const rows = helperRows(result.helperScripts);
+    helperSlot().items = rows;
+    state.lib.helperScripts = rows.map((row) => ({ ...row, content: null }));
+    return true;
+  }
+
+  function loadHelpers() {
+    const slot = helperSlot();
+    slot.loading = true;
+    slot.error = '';
+    const mine = ++helperSeq;
+    return invoke('helper.list').then((result) => {
+      if (disposed || mine !== helperSeq) return false;
+      slot.loading = false;
+      if (!adoptHelpers(result)) slot.error = '没有收到助手脚本。';
+      return !slot.error;
+    }, (error) => {
+      if (disposed || mine !== helperSeq) return false;
+      slot.loading = false;
+      slot.error = errorText(error);
+      return false;
+    });
+  }
+
+  // A story showing bridged plates reads itself again, so their helper scripts follow the change.
+  async function refreshBridged() {
+    if (bridgeOn(state.story)) await refreshStory();
+  }
+
+  async function openHelperForm(row) {
+    if (state.busy) return;
+    const slot = helperSlot();
+    let values = { name: '', info: '', content: '', enabled: false };
+    if (row) {
+      let full = slot.items?.find((item) => item.id === row.id);
+      if (!full || full.content === null) {
+        const loading = loadHelpers();
+        render(); // shows 正在读取 while the code comes in
+        await loading;
+        if (disposed) return;
+        full = slot.items?.find((item) => item.id === row.id);
+      }
+      if (!full || full.content === null) {
+        deskError(slot.error || '没有读到这条脚本的代码，暂时不能编辑。');
+        render();
+        return;
+      }
+      values = { name: full.name, info: full.info, content: full.content, enabled: full.enabled };
+    }
+    slot.form = { id: row ? row.id : null, base: { ...values }, values };
+    state.desk.confirm = null;
+    focusNext = row ? 'helper-f-code' : 'helper-f-name';
+    revealFocus = true;
+    render();
+  }
+
+  function cancelHelperForm() {
+    const slot = state.desk.helpers;
+    const form = slot?.form;
+    if (!form) return;
+    slot.form = null;
+    focusNext = form.id ? `helper-edit-${form.id}` : 'helper-new';
+    render();
+  }
+
+  function helperProblem(v) {
+    const name = v.name.trim();
+    if (!name) return { text: '先给脚本起个名字。', focus: 'helper-f-name' };
+    if (chars(name) > HELPER_NAME_CHARS) return { text: `脚本名称最多 ${HELPER_NAME_CHARS} 个字。`, focus: 'helper-f-name' };
+    if (byteLength(v.info.trim()) > HELPER_INFO_BYTES) return { text: '备注超过 2 KiB。', focus: 'helper-f-info' };
+    if (!v.content.trim()) return { text: '脚本代码还是空的。', focus: 'helper-f-code' };
+    if (byteLength(v.content) > HELPER_CODE_BYTES) return { text: '脚本代码超过 128 KiB。', focus: 'helper-f-code' };
+    return null;
+  }
+
+  function saveHelperForm() {
+    const slot = state.desk.helpers;
+    const form = slot?.form;
+    if (!form || state.busy) return;
+    const problem = helperProblem(form.values);
+    if (problem) { blocked(problem); return; }
+    const v = form.values;
+    const name = v.name.trim();
+    const params = { ...(form.id ? { id: form.id } : {}), name, content: v.content, info: v.info.trim(), enabled: v.enabled };
+    void act(async () => {
+      const result = await invoke('helper.save', params);
+      adoptHelpers(result);
+      slot.form = null;
+      const saved = helperRow(result?.script);
+      say(form.id ? `助手脚本「${name}」已保存。` : `已新建助手脚本「${name}」${v.enabled ? '并启用' : ''}。`);
+      focusNext = saved ? `helper-edit-${saved.id}` : 'helper-new';
+      await refreshBridged();
+    }, { scope: 'desk' });
+  }
+
+  // Flips locally first, like lorebook entries, so the box does not flicker while the call runs.
+  function toggleHelper(row, on) {
+    if (state.busy) return;
+    row.enabled = on;
+    focusNext = `helper-on-${row.id}`;
+    void act(async () => {
+      try {
+        adoptHelpers(await invoke('helper.toggle', { id: row.id, enabled: on }));
+      } catch (error) {
+        row.enabled = !on;
+        throw error;
+      }
+      say(on ? `已启用助手脚本「${row.name}」。` : `已停用助手脚本「${row.name}」。`);
+      await refreshBridged();
+    }, { scope: 'desk' });
+  }
+
+  function deleteHelper(row) {
+    if (state.busy) return;
+    void act(async () => {
+      adoptHelpers(await invoke('helper.delete', { id: row.id }));
+      state.desk.confirm = null;
+      if (state.desk.helpers?.form?.id === row.id) state.desk.helpers.form = null;
+      say(`已删除助手脚本「${row.name}」。`);
+      focusNext = 'helper-new';
+      await refreshBridged();
+    }, { scope: 'desk' });
   }
 
   // ---------- stage eight: context preprocessing, chat variables and the asset editors
@@ -4394,6 +5263,7 @@ export function mount(container, api, context) {
       [desk.vars?.edit, 'var-text', () => desk.vars.edit.text !== desk.vars.edit.base, cancelVarEdit],
       [desk.vars?.add, 'var-new-', () => Boolean(desk.vars.add.key.trim() || desk.vars.add.value), cancelVarAdd],
       [desk.card?.open && desk.card.values, 'card-f-', () => cardDirty(desk.card), toggleCardEdit],
+      [desk.helpers?.form, 'helper-f-', () => draftDirty(desk.helpers.form), cancelHelperForm],
     ];
     const hit = editors.find(([open, prefix]) => open && focus.startsWith(prefix));
     if (!hit) return false;
@@ -4497,12 +5367,19 @@ export function mount(container, api, context) {
   // so the other panels keep whatever state their own scripts were holding.
   function sandboxPlate(story, place, index, seg) {
     const widget = seg.kind === 'widget';
+    // Only a panel whose scripts already run gets the bridge; a static plate stays script-free.
+    const bridged = widget && bridgeOn(story);
     const key = `${story.id}:${place}:${index}`;
     const sizeKey = `${key}:${seg.html.length}`;
     const focus = `sandbox-${place}-${index}`;
     const title = (typeof seg.title === 'string' && seg.title.trim()) || (widget ? '美化面板' : '排版块');
-    const seal = widget ? '空源沙箱' : '静态沙箱';
-    const plate = h('figure', { class: `ts-sandbox${widget ? ' is-widget' : ''}`, 'aria-label': `${title}，${seal}` });
+    const seal = bridged ? '交互沙箱' : widget ? '空源沙箱' : '静态沙箱';
+    const sealTip = bridged
+      ? '面板脚本在空源沙箱里运行，不能联网。点按面板后，它可以把建议填进输入框、更新状态与变量；发送仍由你决定。'
+      : widget ? '面板脚本只在空源沙箱里运行，不能联网，也读不到书房的任何数据。' : '只显示排版，卡片里的脚本一律不运行。';
+    const plate = h('figure', {
+      class: `ts-sandbox${widget ? ' is-widget' : ''}${bridged ? ' is-bridge' : ''}`, 'aria-label': `${title}，${seal}`,
+    });
     let token = '';
 
     const toggle = () => {
@@ -4516,7 +5393,10 @@ export function mount(container, api, context) {
     };
 
     function draw() {
-      if (token) sandboxFrames.delete(token);
+      if (token) {
+        sandboxFrames.delete(token);
+        bridgeFrames.delete(token);
+      }
       token = '';
       const source = state.sandboxSource.has(key);
       let body;
@@ -4524,16 +5404,14 @@ export function mount(container, api, context) {
         body = h('pre', { class: 'ts-sandbox-src', tabindex: '0', 'aria-label': `${title}的源码`, text: seg.html });
       } else {
         token = randomToken();
-        body = sandboxFrame(token, seg.html, widget, `${title}（${seal}）`, sizeKey);
+        // A plate redrawn alone after a quiet revision bakes in the story as it is now.
+        const now = state.story?.id === story.id ? state.story : story;
+        body = sandboxFrame(token, seg.html, widget, `${title}（${seal}）`, sizeKey, bridged ? { story: now, place } : null);
       }
       plate.replaceChildren(
         h('figcaption', { class: 'ts-sandbox-head' },
           h('span', { class: 'ts-sandbox-title', text: title }),
-          h('span', {
-            class: 'ts-sandbox-seal',
-            title: widget ? '面板脚本只在空源沙箱里运行，不能联网，也读不到书房的任何数据。' : '只显示排版，卡片里的脚本一律不运行。',
-            text: seal,
-          }),
+          h('span', { class: 'ts-sandbox-seal', title: sealTip, text: seal }),
           h('button', {
             class: 'ts-mini ts-sandbox-toggle', type: 'button', 'data-focus': focus, onclick: toggle,
             title: source ? '回到沙箱里的显示效果' : '以纯文本查看这段 HTML，不会运行其中的任何代码',
@@ -4548,14 +5426,24 @@ export function mount(container, api, context) {
 
   // sandbox="allow-scripts" and nothing else: no same-origin, forms, popups, modals, downloads
   // or top navigation. The shell inside holds no card markup, so this frame never navigates.
-  function sandboxFrame(token, html, widget, label, sizeKey) {
+  // `bridge` ({ story, place }) bakes in the current snapshot and the story's helper scripts; the
+  // opening is floor 0, like SillyTavern's first message.
+  function sandboxFrame(token, html, widget, label, sizeKey, bridge = null) {
+    const floorIndex = bridge ? (bridge.place === 'open' ? 0 : Math.max(0, intOf(bridge.place, 0))) : 0;
     const frame = h('iframe', {
       class: 'ts-sandbox-frame', sandbox: 'allow-scripts', referrerpolicy: 'no-referrer', loading: 'lazy',
       title: label, 'data-sandbox': sizeKey,
-      srcdoc: buildSandboxDoc(html, { token, allowCardScripts: widget, ink: root.dataset.ink }),
+      srcdoc: buildSandboxDoc(html, {
+        token, allowCardScripts: widget, ink: root.dataset.ink,
+        bridge: bridge ? {
+          snapshot: { ...bridgeBase(bridge.story).base, floorIndex },
+          scripts: activeHelpers(bridge.story),
+        } : null,
+      }),
     });
     frame.style.height = `${sandboxHeights.get(sizeKey) ?? SANDBOX_START}px`;
     sandboxFrames.set(token, frame);
+    if (bridge) bridgeFrames.set(token, { storyId: bridge.story.id, floorIndex });
     return frame;
   }
 
@@ -5174,7 +6062,11 @@ export function mount(container, api, context) {
     else if (!story.floors.length && !draft) {
       items.push(h('p', { class: 'ts-empty', text: `写下${story.player}的第一个行动，再选一位执笔者，故事就从第 1 楼开始。` }));
     }
-    items.push(ledger(story));
+    // The ledger keeps a slot of its own (display: contents, so the manuscript's gaps are unchanged):
+    // a quiet revision redraws it alone and leaves the pages and their sandboxed plates as they are.
+    ledgerSlot = h('div', { class: 'ts-ledger-slot' }, ledger(story));
+    ledgerRev = `${story.id}:${story.revision}`;
+    items.push(ledgerSlot);
     return h('div', { class: 'ts-manuscript ts-measure' }, items);
   }
 
@@ -5213,15 +6105,34 @@ export function mount(container, api, context) {
       warn,
       // Sandboxed plates bake their ink into srcdoc, and each one may be showing its source instead.
       Boolean(s.richDisplayEnabled), Boolean(s.ejsEnabled), Boolean(s.hasRichDisplay),
-      richOn(s) ? [root.dataset.ink, [...state.sandboxSource].filter((k) => k.startsWith(`${s.id}:`)).sort()] : null]);
+      // v0.9: the bridge switch and the helper scripts are baked into srcdoc too. The snapshot is
+      // not: it reaches standing plates as a statSync message instead of a redraw.
+      richOn(s) ? [root.dataset.ink, [...state.sandboxSource].filter((k) => k.startsWith(`${s.id}:`)).sort(),
+        bridgeOn(s), bridgeOn(s) ? helperSignature(s) : null] : null]);
+  }
+
+  // A quiet revision (writer choices, a card's own state or variable write) leaves the manuscript
+  // and its plates alone; only the state ledger beneath them is redrawn.
+  function refreshLedger() {
+    const s = state.story;
+    if (!ledgerSlot?.isConnected || !s || state.view !== 'reader') return;
+    const rev = `${s.id}:${s.revision}`;
+    if (rev === ledgerRev) return;
+    ledgerRev = rev;
+    ledgerSlot.replaceChildren(...[ledger(s)].filter(Boolean));
   }
 
   // Returns true when the manuscript was rebuilt.
   function renderBody() {
     const key = bodySignature();
-    if (key === bodyKey) return false;
+    if (key === bodyKey) {
+      refreshLedger();
+      return false;
+    }
     bodyKey = key;
     sandboxFrames.clear(); // the old frames are about to leave the document
+    bridgeFrames.clear();
+    ledgerSlot = null;
     let content;
     if (state.loading) content = h('p', { class: 'ts-loading ts-measure', text: '正在打开书房…' });
     else if (state.view === 'import' || !state.story) content = importView();
@@ -5495,11 +6406,13 @@ export function mount(container, api, context) {
   }
 
   // Above the writer row while a background job runs: what it is doing and the ways out.
+  // An external-API job has no session to open: it is a direct call, stopped or discarded from here.
   function jobBar(story, job) {
     const asking = isAsking(job);
     const meta = jobInfo(job);
+    const external = job.executor === 'external_api';
     const auto = job.kind === 'qrf_plan' && state.autoSend?.storyId === story.id;
-    const thread = str(job.writerThread) || str(job.directorThread);
+    const thread = external ? '' : str(job.writerThread) || str(job.directorThread);
     const sessionLabel = str(job.writerThread) ? '打开分析会话' : '打开导演会话';
     let lead;
     let note;
@@ -5513,13 +6426,14 @@ export function mount(container, api, context) {
       lead = `正在停止${meta.name}…`;
       note = '停止结果尚未确认。可以重试停止，或直接放弃。';
     } else {
-      lead = meta.doing;
+      lead = external ? meta.api ?? meta.doing : meta.doing;
       const label = str(job.label);
       note = [label && label !== meta.name ? label : '', auto ? '细纲写好后会自动交给导演续写这一轮。' : ''].filter(Boolean).join('。');
     }
     return h('section', {
-      class: `ts-bg-bar${asking ? ' is-asking' : ''}${state.bgError ? ' is-error' : ''}${job.stopping ? ' is-stopping' : ''}`,
-      'data-hand': HANDS.some((x) => x.id === job.harness) ? job.harness : 'card',
+      class: `ts-bg-bar${asking ? ' is-asking' : ''}${state.bgError ? ' is-error' : ''}${job.stopping ? ' is-stopping' : ''}${external ? ' is-external' : ''}`,
+      // No engine of the studio does this work, so its stripe is the card's plain ink.
+      'data-hand': !external && HANDS.some((x) => x.id === job.harness) ? job.harness : 'card',
       'aria-label': '后台任务',
     },
     h('div', { class: 'ts-bg-text' },
@@ -6432,7 +7346,71 @@ export function mount(container, api, context) {
           story.richDisplayEnabled = on;
           configure({ richDisplayEnabled: on }, on ? '已开启美化卡片沙箱视图。' : '已关闭美化卡片沙箱视图，恢复纯文本显示。');
         },
-      }) : null));
+      }) : null),
+      // v0.9: the bridge hangs under the sandbox switch it depends on, and only a backend that knows it shows it.
+      rich && typeof story.richBridgeEnabled === 'boolean' ? bridgePart(story) : null);
+  }
+
+  // The second switch, its terms in two plain lines, then the card's own helper scripts.
+  function bridgePart(story) {
+    const on = story.richBridgeEnabled === true;
+    const scripts = list(story.cardHelperScripts).filter((s) => isPlainObject(s) && str(s.id));
+    const summary = objOf(story.helperScriptSummary);
+    const counts = isPlainObject(story.helperScriptSummary)
+      ? `全局 ${intOf(summary.globalCount, 0)} 条、预设 ${intOf(summary.presetCount, 0)} 条、角色卡 ${intOf(summary.cardCount, 0)} 条助手脚本，已启用 ${intOf(summary.enabledCount, 0)} 条。`
+      : '';
+    return h('div', { class: 'ts-subdesk ts-bridge', role: 'group', 'aria-label': '受限卡片交互桥接' },
+      h('div', { class: 'ts-entries' },
+        toggleRow({
+          focus: 'story-rich-bridge', checked: on, title: '启用受限卡片交互桥接（默认关闭）',
+          tags: [on ? '已开启' : null],
+          meta: '让美化面板通过白名单与书房对话；面板仍留在空源沙箱里，断网运行。',
+          onchange: (next) => {
+            if (state.busy) return;
+            story.richBridgeEnabled = next;
+            focusNext = 'story-rich-bridge';
+            configure({ richBridgeEnabled: next }, next
+              ? '已开启受限交互桥接：点按面板后，它可以填写输入框、更新状态与变量。'
+              : '已关闭受限交互桥接，面板恢复为只显示、不交互。');
+          },
+        })),
+      h('dl', { class: 'ts-bridge-terms' },
+        h('dt', { text: '可以' }),
+        h('dd', { text: '读取状态与作用域变量；把建议行动填进输入框；更新状态与变量；在还没有楼层时切换开场白。' }),
+        h('dt', { text: '不能' }),
+        h('dd', { text: '联网，读取书房的其他数据，替你发送或续写，改动以 _ 或 $ 开头的字段。每一次操作都要你先点按面板。' })),
+      scripts.length ? [
+        h('p', { class: 'ts-sub', text: '角色卡内置助手脚本' }),
+        h('div', { class: 'ts-entries' }, scripts.map((script) => toggleRow({
+          focus: `card-helper-${script.id}`, checked: script.enabled === true, title: str(script.name) || '未命名脚本',
+          tags: [kib(Math.max(0, intOf(script.bytes, 0)))],
+          meta: str(script.info) || '没有备注。',
+          onchange: (next) => toggleCardHelper(script, next),
+        }))),
+        h('p', { class: 'ts-hint', text: on ? '启用的脚本会在每个美化面板载入前依次运行，单条出错不影响面板显示。' : '开启受限交互桥接之后，勾选的脚本才会在美化面板里运行。' }),
+      ] : null,
+      counts ? h('p', { class: 'ts-hint', text: counts }) : null);
+  }
+
+  // Flips locally first, like lorebook entries, so the box does not flicker while the call runs.
+  function toggleCardHelper(script, on) {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return;
+    const name = str(script.name) || '未命名脚本';
+    script.enabled = on;
+    focusNext = `card-helper-${script.id}`;
+    void act(async () => {
+      try {
+        const params = { id: story.id, revision: story.revision, scriptId: script.id, enabled: on };
+        const { view: result, seq } = await call('story.toggleCardHelper', params);
+        const view = viewIn(result);
+        if (view) applyView(view, seq);
+        say(on ? `已启用卡片脚本「${name}」。` : `已停用卡片脚本「${name}」。`);
+      } catch (error) {
+        script.enabled = !on;
+        throw error;
+      }
+    }, { refresh: true, scope: 'desk' });
   }
 
   function memoryPart(story) {
@@ -6735,7 +7713,7 @@ export function mount(container, api, context) {
   function tableDbPart(story, config) {
     const toggle = toggleRow({
       focus: 'tabledb-enabled', checked: config.enabled, title: '启用结构化表格数据库（TableDB）',
-      meta: '把人物、物品、地点和大事纪要整理成表格，按需写进上下文；整理由酒馆导演在后台完成。',
+      meta: `把人物、物品、地点和大事纪要整理成表格，按需写进上下文；整理由${usesExternal(story) ? '外部 API' : '酒馆导演'}在后台完成。`,
       onchange: (on) => {
         story.tableDbConfig = { ...objOf(story.tableDbConfig), enabled: on };
         toggleTableDb(on);
@@ -6747,7 +7725,7 @@ export function mount(container, api, context) {
     }
     const ask = state.desk.ask?.id === story.id && (state.desk.ask.kind === 'tdb-import' || state.desk.ask.kind === 'tdb-reset')
       ? state.desk.ask : null;
-    return part('表格数据库', toggle, tdbFacts(story, config), tdbKnobs(story), tdbActions(),
+    return part('表格数据库', toggle, tdbFacts(story, config), tdbKnobs(story), tdbActions(story),
       ask ? overwriteAsk(ask, config) : null);
   }
 
@@ -6809,16 +7787,29 @@ export function mount(container, api, context) {
         meta: '大事纪要按 AM0001、AM0002 依次编号；自动整理不会改号、跳号或重复编号。',
         onchange: (on) => { draft.values.specialIndexLockEnabled = on; sync(); },
       }),
+      modelOverrideRow(story, draft, `ts-tdb-model-${uid}`, 'tdb-model', '整理表格', () => sync()),
       h('div', { class: 'ts-row' }, status, save),
     ];
     sync();
     return nodes;
   }
 
-  function tdbActions() {
+  // Shown only while this story's background work goes to the external API and the backend knows the field.
+  function modelOverrideRow(story, draft, id, focus, what, sync) {
+    if (!usesExternal(story) || !('externalModelOverride' in draft.values)) return null;
+    const fallback = state.lib.externalApi?.settings.model;
+    return fieldRow('外部 API 模型', id, h('input', {
+      id, class: 'ts-field', value: draft.values.externalModelOverride, maxlength: String(EXT_MODEL_CHARS),
+      autocomplete: 'off', spellcheck: 'false', 'data-focus': focus,
+      placeholder: fallback ? `留空沿用默认模型 ${fallback}` : '留空沿用全局默认模型',
+      oninput: (event) => { draft.values.externalModelOverride = event.target.value; sync(); },
+    }), `${what}时改用这个模型；留空就用「外部 API」里设定的默认模型。`);
+  }
+
+  function tdbActions(story) {
     const fileId = `ts-tdb-file-${uid}`;
-    const ready = directorReady();
-    const wait = ready ? null : '酒馆导演就位之后才能整理表格';
+    const ready = bgReady(story);
+    const wait = bgWait(story, '整理表格');
     return h('div', { class: 'ts-db-actions' },
       h('div', { class: 'ts-archive' },
         h('button', {
@@ -6975,8 +7966,8 @@ export function mount(container, api, context) {
       h('div', { class: 'ts-db-bar' },
         h('span', { class: 'ts-hint', text: `${sheet.rows.length} 行${lockedCount ? `，已锁 ${lockedCount} 行` : ''}` }),
         h('button', {
-          class: 'ts-mini', type: 'button', 'data-focus': 'tdb-fill-sheet', disabled: locked || !directorReady(),
-          title: '只为这一张表整理新楼层', onclick: () => fillTables('due', sheet.uid), text: '只整理这张表',
+          class: 'ts-mini', type: 'button', 'data-focus': 'tdb-fill-sheet', disabled: locked || !bgReady(state.story),
+          title: bgWait(state.story, '整理表格') ?? '只为这一张表整理新楼层', onclick: () => fillTables('due', sheet.uid), text: '只整理这张表',
         })),
     ];
     if (sheet.rows.length > ROW_FILTER_AT) {
@@ -7155,15 +8146,262 @@ export function mount(container, api, context) {
     const hasQrf = isPlainObject(story.plotPlannerConfig);
     const hasRuby = isPlainObject(story.analyzerSettings) || isPlainObject(story.analyzerSummary);
     const hasPrep = isPlainObject(story.sensitiveFilterConfig) || isPlainObject(story.promptPaddingConfig);
+    // v0.9: who runs the jobs below sits above them; the shared helper scripts close the tab.
+    const hasExec = typeof story.backgroundExecutor === 'string' || Boolean(state.lib.externalApi);
+    const hasHelpers = Array.isArray(state.lib.helperScripts);
     return h('div', { class: 'ts-panel' },
       lockNote(story, '这里的设定只对本故事生效，从下一轮起用上。'),
+      hasExec ? executorPart(story) : null,
       h('fieldset', { class: 'ts-fields', disabled: locked },
         h('legend', { class: 'ts-sr', text: `《${story.name}》的规划与分析` }),
         hasQrf ? qrfPart(story) : null,
         hasRuby ? rubyPart(story) : null),
       hasRuby && rubySettingsOf(story).enabled ? rubyArchivePart(story, locked) : null,
       hasPrep ? preprocessPart(story, locked) : null,
-      hasQrf || hasRuby || hasPrep ? null : h('p', { class: 'ts-hint', text: '当前后端还没有提供剧情规划与周期分析。' }));
+      hasHelpers ? helpersPart() : null,
+      hasQrf || hasRuby || hasPrep || hasExec || hasHelpers ? null : h('p', { class: 'ts-hint', text: '当前后端还没有提供剧情规划与周期分析。' }));
+  }
+
+  // ----- 规划与分析: who does the background work, and the shared external API it may use.
+  // The executor is this story's and freezes with it; the API settings are shared and only wait on busy.
+
+  function executorPart(story) {
+    const known = typeof story.backgroundExecutor === 'string';
+    const selectId = `ts-executor-${uid}`;
+    let pick = null;
+    if (known) {
+      const select = h('select', {
+        id: selectId, class: 'ts-choice', 'data-focus': 'bg-executor', disabled: held(story) || state.busy,
+        onchange: (event) => pickExecutor(event.target.value),
+      }, EXECUTOR_CHOICES.map(([id, text]) => h('option', { value: id, text })));
+      select.value = usesExternal(story) ? 'external_api' : 'director';
+      pick = [h('label', { class: 'ts-label', for: selectId, text: '本故事的后台执行器' }), select, executorLine(story)];
+    }
+    return h('section', { class: 'ts-part ts-exec' },
+      h('h3', { text: '后台执行器与外部 API' }),
+      h('p', { class: 'ts-hint', text: '表格整理、剧情细纲和周期档案都在后台完成，这里决定交给谁来做。' }),
+      pick,
+      state.lib.externalApi ? externalPanel(story) : null);
+  }
+
+  // Two seals and the rule between them: inked and joined when the work has somewhere to go.
+  function executorLine(story) {
+    const external = usesExternal(story);
+    const ready = bgReady(story);
+    const s = state.lib.externalApi?.settings;
+    let text;
+    if (external) {
+      text = ready ? `交给外部 API：${s.model}，${hostOf(s.url)}`
+        : !s?.enabled ? '外部 API 的总开关还没打开，后台任务暂时不会运行。'
+          : '外部 API 还缺少接口地址或默认模型，后台任务暂时不会运行。';
+    } else {
+      text = ready ? `交给酒馆导演（${handName(state.director.harness)}），沿用当前导演会话。`
+        : '酒馆导演还没有就位。在底栏创建或绑定导演之后，后台任务才会运行。';
+    }
+    return h('p', {
+      class: `ts-exec-line${ready ? ' is-ready' : ''}`, 'data-hand': external ? 'card' : directorHand() ?? 'card', text,
+    });
+  }
+
+  function externalPanel(story) {
+    const ext = state.lib.externalApi;
+    const slot = extSlot();
+    const draft = extDraft();
+    const v = draft.values;
+    const id = (key) => `ts-ext-${uid}-${key}`;
+    const ready = externalReady();
+    const open = slot.open ?? (usesExternal(story) && !ready);
+    const status = h('span', { class: 'ts-size is-over', 'aria-live': 'polite' });
+    const save = h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'extapi-save', onclick: saveExternalApi, text: '保存外部 API 设置' });
+    const test = h('button', {
+      class: 'ts-ghost', type: 'button', 'data-focus': 'extapi-test', onclick: testModels,
+      text: slot.testing ? '正在拉取…' : '拉取模型列表',
+    });
+    const keyNote = h('span', { class: 'ts-hint' });
+    const sync = () => {
+      const problem = extProblem(draft, slot);
+      status.textContent = problem?.text ?? '';
+      save.disabled = state.busy || Boolean(problem) || (!draftDirty(draft) && !slot.key.trim());
+      test.disabled = state.busy || slot.testing || !v.url.trim();
+      // Said before the click: a test against another site goes out without the saved key.
+      const other = ext.hasApiKey && ext.settings.url && v.url.trim() && originOf(v.url.trim()) !== originOf(ext.settings.url);
+      keyNote.textContent = slot.key.trim() ? (ext.hasApiKey ? '保存后会替换已保存的密钥。' : '保存后存进后端的本机文件。')
+        : other ? '接口站点与已保存的不同：拉取模型和保存都需要重新填写密钥。' : '';
+    };
+    const field = (key, attrs) => h('input', {
+      id: id(key), class: 'ts-field', autocomplete: 'off', spellcheck: 'false', 'data-focus': `extapi-${key}`,
+      value: v[key], oninput: (event) => { v[key] = event.target.value; sync(); }, ...attrs,
+    });
+    const asking = state.desk.ask?.kind === 'extapi-clear-key' && state.desk.ask.id === story.id;
+    const models = slot.models.length ? (() => {
+      const select = h('select', {
+        id: id('models'), class: 'ts-choice', 'data-focus': 'extapi-models',
+        onchange: (event) => pickModel(event.target.value),
+      },
+      h('option', { value: '', text: `从拉取到的 ${slot.models.length} 个模型里选一个…` }),
+      slot.models.map((m) => h('option', { value: m, text: m })));
+      select.value = slot.models.includes(v.model.trim()) ? v.model.trim() : '';
+      return [h('label', { class: 'ts-sr', for: id('models'), text: '拉取到的模型' }), select];
+    })() : null;
+    const effort = choice(id('effort'), 'extapi-effort', EFFORTS, v.reasoningEffort, (value) => { v.reasoningEffort = value; sync(); });
+    const body = h('fieldset', { class: 'ts-ext-body', disabled: state.busy },
+      h('legend', { class: 'ts-sr', text: '全局外部 API 设置' }),
+      h('div', { class: 'ts-entries' },
+        toggleRow({
+          focus: 'extapi-enabled', checked: v.enabled, title: '启用外部 OpenAI 兼容 API',
+          meta: '所有故事共用这一套设置；只有把后台执行器设为「外部 API」的故事才会调用它。',
+          onchange: (on) => { v.enabled = on; sync(); },
+        })),
+      fieldRow('接口地址', id('url'), field('url', { type: 'url', inputmode: 'url', placeholder: 'https://api.openai.com/v1' }),
+        '填到 /v1 为止。云服务器元数据地址和链路本地地址会被拒绝。'),
+      h('div', { class: 'ts-slip-field' },
+        h('label', { class: 'ts-label', for: id('key'), text: 'API Key' }),
+        h('input', {
+          id: id('key'), class: 'ts-field', type: 'password', autocomplete: 'new-password', spellcheck: 'false',
+          'data-focus': 'extapi-key', value: slot.key,
+          placeholder: ext.hasApiKey ? '留空则保留已保存的密钥' : '例如 sk-…',
+          oninput: (event) => { slot.key = event.target.value; sync(); },
+        }),
+        h('div', { class: 'ts-key-line' },
+          h('span', { class: 'ts-key-state' }, ext.hasApiKey
+            ? ['已保存：', h('span', { class: 'ts-key-mask', text: ext.apiKeyMask || '••••' }), '（仅存后端 0600 文件）']
+            : '未设置'),
+          ext.hasApiKey && !asking ? h('button', {
+            class: 'ts-mini is-danger', type: 'button', 'data-focus': 'extapi-clear',
+            onclick: () => askDesk({ kind: 'extapi-clear-key', back: 'extapi-clear' }), text: '清除密钥',
+          }) : null),
+        keyNote,
+        asking ? h('div', { class: 'ts-confirm', role: 'group', 'aria-label': '确认清除密钥' },
+          h('p', { text: '清除保存的密钥？之后调用外部 API 前，需要重新填写。' }),
+          h('div', { class: 'ts-row ts-row-end' },
+            h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'desk-ask-cancel', onclick: cancelDeskAsk, text: '保留' }),
+            h('button', { class: 'ts-danger', type: 'button', 'data-focus': 'desk-ask-confirm', onclick: confirmDeskAsk, text: '清除密钥' })))
+          : null),
+      h('div', { class: 'ts-slip-field' },
+        h('label', { class: 'ts-label', for: id('model'), text: '默认模型' }),
+        h('div', { class: 'ts-inline' },
+          field('model', { maxlength: String(EXT_MODEL_CHARS), placeholder: '例如 deepseek-chat' }),
+          test),
+        models,
+        slot.test ? h('p', { class: `ts-notice is-${slot.test.tone}`, text: slot.test.text }) : null),
+      h('div', { class: 'ts-slip-grid' },
+        EXT_NUMBERS.map((n) => fieldCell(n.label, id(n.key), field(n.key, {
+          type: 'number', inputmode: n.int ? 'numeric' : 'decimal', step: n.int ? '1' : 'any',
+          min: String(n.min), max: String(n.max), placeholder: '默认', title: n.title, class: 'ts-field ts-number',
+        }))),
+        fieldCell('推理强度', id('effort'), effort)),
+      h('div', { class: 'ts-entries' },
+        toggleRow({
+          focus: 'extapi-thinking', checked: v.thinkingEnabled, title: 'DeepSeek 思考模式',
+          meta: '向支持思考开关的接口（如 DeepSeek）请求先思考再作答；其他接口通常会忽略。',
+          onchange: (on) => { v.thinkingEnabled = on; sync(); },
+        })),
+      h('div', { class: 'ts-row' }, status, save));
+    sync();
+    const tag = !ext.settings.enabled ? '未启用' : ready ? '已启用' : '缺少地址或模型';
+    return h('details', {
+      class: `ts-ext${ready ? ' is-ready' : ''}`, open,
+      ontoggle: (event) => { slot.open = event.currentTarget.open; },
+    },
+    h('summary', { 'data-focus': 'extapi-fold' },
+      h('span', { class: 'ts-ext-title', text: '全局外部 API 设置' }),
+      h('span', { class: `ts-tag${ready ? ' is-ink' : ''}`, text: tag })),
+    body);
+  }
+
+  // ----- 规划与分析: helper scripts shared by every story; they only run behind the bridge.
+
+  function helpersPart() {
+    const rows = state.lib.helperScripts;
+    const slot = helperSlot();
+    const form = slot.form;
+    const kids = [
+      h('p', {
+        class: 'ts-hint',
+        text: '所有故事共用的 TavernHelper 风格脚本。只在开启「美化卡片沙箱视图」与「受限卡片交互桥接」的故事里，于空源沙箱内运行；不能联网，也不能替你发送。',
+      }),
+      h('div', { class: 'ts-archive' },
+        h('button', {
+          class: 'ts-ghost', type: 'button', 'data-focus': 'helper-new', disabled: state.busy || form?.id === null,
+          onclick: () => void openHelperForm(null), text: '+ 新建助手脚本',
+        })),
+      form?.id === null ? helperFormView(form) : null,
+    ];
+    if (slot.loading) kids.push(h('p', { class: 'ts-hint', text: '正在读取脚本代码…' }));
+    if (!rows.length) {
+      if (form?.id !== null) kids.push(h('p', { class: 'ts-hint', text: '还没有全局助手脚本。' }));
+    } else {
+      kids.push(h('ul', { class: 'ts-helpers', 'aria-label': '全局助手脚本' }, rows.map((row) => helperItem(row, form, slot))));
+    }
+    return part('全局助手脚本', kids);
+  }
+
+  function helperItem(row, form, slot) {
+    const editing = form?.id === row.id;
+    return h('li', { class: `ts-entry-item ts-helper${editing ? ' is-editing' : ''}` },
+      h('div', { class: 'ts-entry-line' },
+        toggleRow({
+          focus: `helper-on-${row.id}`, checked: row.enabled, title: row.name, tags: [kib(row.bytes)],
+          meta: row.info || '没有备注。', onchange: (on) => toggleHelper(row, on),
+        }),
+        h('span', { class: 'ts-entry-tools' },
+          h('button', {
+            class: 'ts-mini', type: 'button', 'data-focus': `helper-edit-${row.id}`, disabled: state.busy || editing || slot.loading,
+            'aria-expanded': String(editing), 'aria-label': `编辑助手脚本「${row.name}」`, onclick: () => void openHelperForm(row), text: '编辑',
+          }),
+          h('button', {
+            class: 'ts-mini is-danger', type: 'button', 'data-focus': `helper-delete-${row.id}`, disabled: state.busy,
+            'aria-label': `删除助手脚本「${row.name}」`, onclick: () => askDelete('helper', row.id), text: '删除',
+          }))),
+      isConfirming('helper', row.id)
+        ? inlineAsk(`删除助手脚本「${row.name}」？删除后无法恢复。`, () => cancelDelete('helper', row.id), () => deleteHelper(row), '删除脚本')
+        : null,
+      editing ? helperFormView(form) : null);
+  }
+
+  function helperFormView(form) {
+    const v = form.values;
+    const id = (key) => `ts-helper-${uid}-${key}`;
+    const size = h('span', { class: 'ts-size' });
+    const sync = () => {
+      const bytes = byteLength(v.content);
+      size.textContent = `${kib(bytes)} / 128 KiB`;
+      size.classList.toggle('is-over', bytes > HELPER_CODE_BYTES);
+    };
+    const saveKey = (event) => {
+      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); saveHelperForm(); }
+    };
+    const node = slip({
+      label: form.id ? '编辑助手脚本' : '新建助手脚本',
+      title: form.id ? `编辑「${form.base.name || '未命名脚本'}」` : '新建助手脚本',
+      kids: [
+        fieldRow('名称', id('name'), h('input', {
+          id: id('name'), class: 'ts-field', value: v.name, maxlength: String(HELPER_NAME_CHARS), autocomplete: 'off',
+          'data-focus': 'helper-f-name', placeholder: '例如：状态栏快捷按钮',
+          oninput: (event) => { v.name = event.target.value; }, onkeydown: saveKey,
+        })),
+        fieldRow('备注', id('info'), h('input', {
+          id: id('info'), class: 'ts-field', value: v.info, autocomplete: 'off', 'data-focus': 'helper-f-info',
+          placeholder: '只给自己看的说明，可以留空',
+          oninput: (event) => { v.info = event.target.value; }, onkeydown: saveKey,
+        })),
+        fieldRow('脚本代码', id('code'), h('textarea', {
+          id: id('code'), class: 'ts-field ts-code ts-helper-code', rows: '10', spellcheck: 'false', autocomplete: 'off',
+          value: v.content, 'data-focus': 'helper-f-code',
+          placeholder: 'TavernBridge.on("statSync", (s) => { … });',
+          oninput: (event) => { v.content = event.target.value; sync(); }, onkeydown: saveKey,
+        }), '在每个美化面板载入前按顺序运行，出错只影响这一条。可以用 TavernBridge 读取状态、填写输入框、更新状态与变量；发送和续写一律被拦截。'),
+        h('div', { class: 'ts-entries' },
+          toggleRow({
+            focus: 'helper-f-enabled', checked: v.enabled, title: '启用这条脚本',
+            meta: '只在开启受限交互桥接的故事里运行。', onchange: (on) => { v.enabled = on; },
+          })),
+      ],
+      status: size, cancel: cancelHelperForm, save: saveHelperForm, saveText: '保存脚本',
+      saveFocus: 'helper-f-save', cancelFocus: 'helper-f-cancel',
+    });
+    sync();
+    return node;
   }
 
   // ----- 规划与分析: what happens to the context just before it is sent. Both are off by default
@@ -7352,7 +8590,7 @@ export function mount(container, api, context) {
     const kids = [toggleRow({
       focus: 'qrf-enabled', checked: config.enabled, disabled: !directed && !config.enabled,
       title: '启用生成前剧情规划（QRF）', tags: directed ? [] : ['需开启导演调度模式'],
-      meta: '每轮续写之前，导演先按近期剧情和你的行动写一份细纲，再让写手照着写。',
+      meta: `每轮续写之前，${usesExternal(story) ? '外部 API' : '导演'}先按近期剧情和你的行动写一份细纲，再让写手照着写。`,
       onchange: (on) => {
         story.plotPlannerConfig = { ...objOf(story.plotPlannerConfig), enabled: on };
         toggleQrf(on);
@@ -7405,6 +8643,7 @@ export function mount(container, api, context) {
         placeholder: '留空使用内置洁净默认提示词。',
         oninput: (event) => { draft.values.customPrompt = event.target.value; sync(); },
       }),
+      modelOverrideRow(story, draft, `ts-qrf-model-${uid}`, 'qrf-model', '规划细纲', () => sync()),
       h('div', { class: 'ts-row ts-row-end' }, save),
     ];
     sync();
@@ -7497,8 +8736,8 @@ export function mount(container, api, context) {
     const preset = data.presets.find((p) => p.id === activeId) ?? data.presets[0];
     if (!preset) return h('p', { class: 'ts-hint', text: '当前配置里还没有可以运行的任务。' });
     const cycle = rubyCycle(preset);
-    const ready = directorReady();
-    const wait = ready ? null : '酒馆导演就位之后才能运行';
+    const ready = bgReady(state.story);
+    const wait = bgWait(state.story, '运行');
     const tasks = [preset.startup, ...preset.tasks].filter(Boolean);
     return [
       h('div', { class: 'ts-row ts-task-head' },
@@ -8141,6 +9380,7 @@ export function mount(container, api, context) {
     const previousTop = scroller.scrollTop;
     renderHeader();
     const rebuilt = renderBody();
+    syncBridges(rebuilt);
     renderDock();
     renderSheet();
     renderDesk();
@@ -8179,6 +9419,7 @@ export function mount(container, api, context) {
     win.clearTimeout(bgTimer);
     win.clearTimeout(upkeepTimer);
     win.clearTimeout(followTimer);
+    win.clearTimeout(fillTimer);
     state.autoSend = null;
     themeObserver.disconnect();
     schemeQuery?.removeEventListener?.('change', syncInk);
@@ -8187,6 +9428,7 @@ export function mount(container, api, context) {
     win.removeEventListener('message', onSandboxMessage);
     root.removeEventListener('pointerenter', onReturn);
     sandboxFrames.clear();
+    bridgeFrames.clear();
     context?.setTitle?.(null);
     root.remove();
   }

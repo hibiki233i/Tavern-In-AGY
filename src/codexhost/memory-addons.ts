@@ -16,7 +16,8 @@ import { exportShujukuTemplateObject, parseShujukuTemplateJson } from '../core/t
 import type { PendingPlotPlan, StoryTableDatabaseState, TableDbRunLogEntry } from '../core/table-db-types.js';
 import { buildShujukuSummaryFromDbState, buildTableDbOverviewForPlanner } from '../core/table-db-worldbook.js';
 import type { CharacterCard, Lorebook, StoryTurn } from '../core/types.js';
-import { readJson, THREAD_ID, writeJson, type DirectorMode, type Story } from './store.js';
+import type { ExternalTask } from './external-api.js';
+import { readJson, THREAD_ID, writeJson, type BackgroundJob, type DirectorMode, type Story } from './store.js';
 
 type Database = StoryTableDatabaseState & {
   lastJob?: { key: string; result: { appliedOps: number; summary: string } };
@@ -163,8 +164,12 @@ export function hasTableDbDataToProtect(db: Database) {
   return !!(stats.totalRows || stats.lockedRows || stats.snapshotCount);
 }
 // The shared core calls both hosted execution modes 'subagent'. Preserve the actual mode for the reader.
+type Executor = DirectorMode | 'external_api';
+function logExecutor(executor: Executor) {
+  return executor === 'external_api' ? { executor } as const : { executor: 'subagent', directorMode: executor } as const;
+}
 function wireLogs<T extends { executor: string; directorMode?: DirectorMode }>(logs: T[]) {
-  return logs.map(log => ({ ...log, executor: log.directorMode ?? log.executor }));
+  return logs.map(log => ({ ...log, executor: log.executor === 'external_api' ? log.executor : log.directorMode ?? log.executor }));
 }
 
 export function tableDbWirePayload(db: Database) {
@@ -242,6 +247,11 @@ export function rollbackTable(db: Database, ordinal: number) {
   return result;
 }
 
+function chatTask({ systemPrompt, userPrompt }: { systemPrompt: string; userPrompt: string }, modelOverride?: string) {
+  const messages: ExternalTask['messages'] = [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }];
+  return { prompt: systemPrompt + '\n\n' + userPrompt, messages, modelOverride };
+}
+
 export function buildTableFillTask(s: Story, db: Database, openingText: string,
   options: { mode?: 'due' | 'full'; sheetUid?: string } = {}) {
   if (!s.tableDbConfig.enabled) return null;
@@ -256,12 +266,12 @@ export function buildTableFillTask(s: Story, db: Database, openingText: string,
     sheetKeys: [...new Set(groups.flatMap(g => g.sheetKeys))] } : groups[0];
   const bundle = buildTableUpdatePrompt({ state: db, group, openingGreeting: openingText, turns,
     charName: s.card.name, userName: s.player, cardSummary: s.card.description });
-  return { prompt: bundle.systemPrompt + '\n\n' + bundle.userPrompt,
+  return { ...chatTask(bundle, s.tableDbConfig.externalModelOverride),
     targetOrdinal: group.endOrdinal, sheetUids: bundle.targetSheetKeys };
 }
 
 export function applyTableFillOutput(db: Database, rawText: string, targetOrdinal: number, sheetUids: string[],
-  executor: DirectorMode, specialIndexLockEnabled = true) {
+  executor: Executor, specialIndexLockEnabled = true) {
   const parsed = parseTableEditResponse(rawText);
   if (!parsed.foundBlock || (!parsed.commands.length && (parsed.warnings.length ||
       !/<tableEdit>\s*(?:<!--\s*-->)?\s*<\/tableEdit>/i.test(rawText)))) throw Error('未取得有效的表格编辑指令。');
@@ -280,8 +290,8 @@ export function applyTableFillOutput(db: Database, rawText: string, targetOrdina
     db.lastProcessedOrdinalBySheet[uid] = targetOrdinal;
   });
   captureTableFloorSnapshot(db, targetOrdinal);
-  const log: TableDbRunLogEntry & { directorMode: DirectorMode } = {
-    at: Date.now(), kind: 'table_db', label: '填表', executor: 'subagent', directorMode: executor, ok: true,
+  const log: TableDbRunLogEntry = {
+    at: Date.now(), kind: 'table_db', label: '填表', ...logExecutor(executor), ok: true,
     floorsRead: '#' + targetOrdinal, appliedOps: result.appliedCount };
   appendTableDbLog(db, log);
   return { appliedOps: result.appliedCount, summary: `已应用 ${result.appliedCount} 项编辑，锁定拦截 ${result.blockedByLockCount} 项。` };
@@ -299,7 +309,7 @@ export function buildQrfTask(s: Story, input: string, db: Database | null, archi
   const bundle = buildPlotPlannerPrompt({ config, userInput: input.trim(), card: coreCard(s), turns,
     userName: s.player, tableDbOverview: overview?.overviewText, hasChronicleCodes: overview?.hasChronicleCodes,
     rubyArchiveLorebook: s.analyzerSettings.enabled ? archive?.chatLorebook : null });
-  return { prompt: bundle.systemPrompt + '\n\n' + bundle.userPrompt, inputHash: hashText(input.trim()) };
+  return { ...chatTask(bundle, config.externalModelOverride), inputHash: hashText(input.trim()) };
 }
 export function finishQrfOutput(s: Story, rawText: string, inputHash: string): PendingPlotPlan {
   const plan = parsePlotPlanOutput(rawText, s.plotPlannerConfig.enableChronicleRecall);
@@ -393,14 +403,15 @@ export function buildRubyTask(s: Story, state: AnalyzerState, db: Database | nul
       chatLorebook: state.chatLorebook, externalLorebooks: books, incremental, userName: s.player,
       respectCardFraming: true, chatVariables: s.floors.at(-1)?.state ?? s.initState });
     if ('error' in bundle) throw Error(bundle.error);
-    return { prompt: bundle.subagentSystemPrompt, taskId: taskKey === 'startup' ? 0 : task.id,
+    return { prompt: bundle.subagentSystemPrompt, messages: bundle.messages, cardGen: config.gen,
+      taskId: taskKey === 'startup' ? 0 : task.id,
       presetId: preset.id, label: task.displayName, targetOrdinal: total };
   }
   return null;
 }
 
 export function applyRubyOutput(s: Story, state: AnalyzerState, task: ReturnType<typeof rubyTask>,
-  rawText: string, floorOrdinal: number) {
+  rawText: string, floorOrdinal: number, executor: Executor = s.directorMode) {
   const clean = sanitizeAnalyzerOutput(rawText);
   const due = dueRuby(s, state, floorOrdinal);
   const result = applyAnalyzerOutputToLorebook({ lorebook: state.chatLorebook, state, task: task.config,
@@ -418,13 +429,28 @@ export function applyRubyOutput(s: Story, state: AnalyzerState, task: ReturnType
     entries: structuredClone(state.chatLorebook.entries), baselineOrdinal: state.baselineOrdinal,
     bookmarks: { ...state.bookmarks }, triggeredKeys: [...state.triggeredKeys] });
   if (state.snapshots.length > 32) state.snapshots.shift();
-  const log: StoryAnalyzerState['logs'][number] & { directorMode: DirectorMode } = {
-    at: Date.now(), taskKey: task.taskKey, displayName: task.config.displayName, directorMode: s.directorMode,
-    ok: true, executor: 'subagent', outputKey: task.config.outputKey, floorsRead: '#' + floorOrdinal,
+  const log: StoryAnalyzerState['logs'][number] = {
+    at: Date.now(), taskKey: task.taskKey, displayName: task.config.displayName, ...logExecutor(executor),
+    ok: true, outputKey: task.config.outputKey, floorsRead: '#' + floorOrdinal,
     sanitizedSummary: formatSanitizeSummary(clean.removed) };
   state.logs.unshift(log);
   state.logs.length = Math.min(state.logs.length, 40);
   return { sanitizedCount: clean.removed.reduce((n, hit) => n + hit.count, 0), summary: '已更新档案「' + task.config.outputKey + '」。' };
+}
+
+export function logExternalFailure(dir: string, s: Story, job: BackgroundJob, reason: string) {
+  const failure = { at: Date.now(), executor: 'external_api', ok: false, reason } as const;
+  if (job.kind === 'table_fill') {
+    const db = readTableDbState(dir, s);
+    appendTableDbLog(db, { ...failure, kind: 'table_db', label: job.label });
+    writeTableDbState(dir, db);
+  } else if (job.kind === 'ruby_analyze') {
+    const state = readAnalyzerState(dir, s);
+    const task = rubyTask(s, job.taskId!, job.presetId!);
+    state.logs.unshift({ ...failure, taskKey: task.taskKey, displayName: job.label, outputKey: task.config.outputKey });
+    state.logs.length = Math.min(state.logs.length, 40);
+    writeAnalyzerState(dir, state);
+  }
 }
 
 export function rollbackAnalyzer(s: Story, state: AnalyzerState, ordinal?: number, index?: number) {
