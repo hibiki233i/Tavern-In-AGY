@@ -43,7 +43,7 @@ git log --left-right --oneline main...origin/main
 
 ## 同步记录
 
-- Gemini App 写作后端阶段 1（`codexhost-gemini-app` 分支，未发布，版本仍为 Host v0.10.2）。导演运行本地 AX 助手，在 Gemini 里后台新建一个 Task 对话，把整轮材料作为消息发出；Gemini 通过本地 MCP `tavern-studio` 把正文交回 handoff 目录。新 RPC 为 gemini.status、gemini.setup、gemini.probe。bridge 和 Swift 源码嵌在 backend.mjs 里，包仍为 6 个文件。设计、联调记录和未完成项见 docs/gemini-app/PLAN.md；验证入口见 tests/codexhost-gemini.test.ts。阶段 2、3（未提交）：bridge 只返回状态码以免触发 Gemini 的 permission_denied；助手 v2 增加 check、stop，停止本轮会停下 Gemini 任务，结束未交稿约一分钟内报错，上一轮酒馆任务在跑时照常新建对话；按天统计任务数；清理孤立交接文件。阅读器底部栏可拖动调整高度（tests/host-browser.mjs）。本次未合并 upstream/main。
+- Host v0.11.0（基于 03eca73，合并了 v0.10.3–v0.10.5）新增 Gemini App 写手：导演运行本地 AX 助手，在 Gemini 里后台新建一个 Task 对话，把整轮材料作为消息发出；Gemini 通过本地 MCP `tavern-studio` 交回正文，bridge 只返回状态码以免被 Gemini 当成注入拦下（permission_denied）。助手 v2 能停止本轮的 Gemini 任务、约一分钟内发现结束未交稿、在上一轮酒馆任务未结束时照常新建对话；另有按天任务计数和孤立交接文件清理。新 RPC 为 gemini.status、gemini.setup、gemini.probe，bridge 和 Swift 源码嵌在 backend.mjs 里，包仍为 6 个文件。阅读器底部栏可拖动调整高度；手机上执笔者排成一行、输入框 16px、新增「全屏」（无元素全屏时用覆盖层并跟随软键盘）。设计与联调记录见 docs/gemini-app/PLAN.md，验证入口见 tests/codexhost-gemini.test.ts 和 tests/host-browser.mjs。AGY 保持 v0.10.0，本次未合并 upstream/main。
 - Host v0.10.5（基于 582b5b2）修复助手写入请求携带未定义的可选字段导致 MVU 全局变量初始化失败。tests/host-browser.mjs 检查传输前的未定义字段，并验证全局变量重启后仍可读取。AGY 保持 v0.10.0，本次未合并 upstream/main 或 Gemini 分支。
 - Host v0.10.4（基于 918926e）在助手沙箱加载外部模块前提供 Vue 3 运行时与 YAML，通过现有写入队列支持 SillyTavern.saveChat，修复 MVU 启动报错。浏览器回归见 tests/host-browser.mjs。AGY 保持 v0.10.0，本次未合并 upstream/main。
 - Host v0.10.3（基于 c28f902）支持按周目单独授权 HTTPS 图片域名，修复单独头像标签和同一行多条模块导入的兼容性，区分资源拦截和加载失败。验证入口见 tests/host-browser.mjs、tests/codexhost-helper-page.test.ts 和 tests/codexhost-helper-runtime.test.ts。AGY 保持 v0.10.0，本次未合并 upstream/main。
