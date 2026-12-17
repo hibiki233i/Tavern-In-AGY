@@ -414,6 +414,11 @@ export function renderDisplayText(text: string, scripts: RegexScript[], macroCtx
   const cleaned = applyRegexScripts(body, scripts, { placement: 2, target: 'display', depth: options.depth ?? 0,
     macroCtx, supplyMissingStatusPlaceholder: options.supplyStatusPlaceholder ?? true });
   const segments = splitFloorSegments(foldUnknownCustomTags(cleaned, options.unknownTagMode ?? 'fold', false));
+  // A bare portrait has no enclosing div to mark it as a rich segment.
+  for (const [index, seg] of segments.entries()) {
+    if (seg.kind === 'text' && /^<img\s+[^<>]*>$/i.test(seg.content.trim()))
+      segments[index] = { kind: 'html', html: seg.content.trim() }; // sanitized by boundedSegments
+  }
   const rich = segments.some(seg => seg.kind !== 'text');
   return { displayText: cleaned.trim() || body || text, ...(thinking ? { thinking } : {}),
     ...(rich ? { hasRichBlocks: true as const } : {}),

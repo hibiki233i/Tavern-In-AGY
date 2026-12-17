@@ -602,3 +602,68 @@ it('rejects an async message updater that resumes after an identical-text rotati
   await vi.advanceTimersByTimeAsync(300);
   expect(rpcs()).toEqual([]);
 });
+
+it('diagnoses MVU module failures without showing signed paths or granting extra network access', () => {
+  const error = new TypeError('Failed to fetch dynamically imported module: https://testingcf.jsdelivr.net/gh/example/bundle.js?key=PRIVATE');
+  const explain = (network:boolean, networkHosts:string[]) => opened({network,networkHosts}).child.__tsErrorText(error);
+  expect(explain(false,[])).toMatch(/testingcf\.jsdelivr\.net.*联网开关未开启/);
+  expect(explain(true,['cdn.jsdelivr.net'])).toContain('不在酒馆助手允许的网址中');
+  for (const host of ['testingcf.jsdelivr.net','*.jsdelivr.net']) {
+    const text = explain(true,[host]);
+    expect(text).toContain('依赖模块');
+    expect(text).not.toMatch(/bundle|PRIVATE|example/);
+  }
+});
+
+it('supports MVU saveChat as an unbound callback and flushes direct variable writes only once', async () => {
+  vi.useFakeTimers();
+  const { api, child, answer, rpcs } = opened({ directWrite: true });
+  const { saveChat } = child.SillyTavern;
+  const saved = vi.fn();
+  api.replaceVariables({ n: 7 }, { type: 'chat' });
+  const first = saveChat().then(saved);
+  const second = saveChat().then(saved);
+  await vi.advanceTimersByTimeAsync(300);
+  expect(rpcs()).toHaveLength(1);
+  expect(rpcs()[0].params).toMatchObject({ scope: 'chat', value: { n: 7 } });
+  expect(saved).not.toHaveBeenCalled();
+  answer(1, { revision: 3 });
+  await Promise.all([first, second]);
+  expect(saved).toHaveBeenCalledTimes(2);
+});
+
+it('waits for message review and propagates rejection without persisting snapshots or MVU state', async () => {
+  vi.useFakeTimers();
+  const { api, child, answer, rpcs } = opened({});
+  const { saveChat } = child.SillyTavern;
+  child.SillyTavern.chat[0].mes = 'ignore raw edits';
+  api.replaceVariables({ local: true }, { type: 'chat' });
+  api.replaceVariables({ stat_data: { score: 0 } }, { type: 'message' });
+  await saveChat();
+  expect(rpcs()).toEqual([]);
+  api.replaceVariables({ n: 2, stat_data: { score: 1 } }, { type: 'message' });
+  api.replaceVariables({ n: 3 }, { type: 'message', message_id: 3 });
+  const saved = saveChat();
+  expect(rpcs()).toHaveLength(1);
+  expect(rpcs()[0].params).toEqual({ scope: 'message', messageId: 4, value: { n: 2 }, revision: 2 });
+  answer(1, { revision: 3 });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(rpcs()[1].params).toMatchObject({ messageId: 3, revision: 3 });
+  answer(2, undefined, '拒绝');
+  await expect(saved).rejects.toThrow(/拒绝/);
+  await vi.advanceTimersByTimeAsync(300);
+  expect(rpcs()).toHaveLength(2);
+});
+
+it('rejects a waiting saveChat when the message snapshot becomes stale', async () => {
+  vi.useFakeTimers();
+  const { api, child, answer, rpcs, receive } = opened({});
+  api.replaceVariables({ n: 1 }, { type: 'message' });
+  api.replaceVariables({ n: 2 }, { type: 'message', message_id: 3 });
+  const saved = child.SillyTavern.saveChat();
+  receive({ type: 'ts:vars', payload: { resetMessages: true } });
+  await expect(saved).rejects.toThrow(/取消/);
+  answer(1, { revision: 3 });
+  await vi.advanceTimersByTimeAsync(300);
+  expect(rpcs()).toHaveLength(1);
+});

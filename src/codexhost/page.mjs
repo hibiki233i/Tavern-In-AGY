@@ -1,4 +1,5 @@
 import { str, isPlainObject, objOf, frameFields, resourceWrite } from './helper-protocol.mjs';
+import { stripLiteral } from 'strip-literal';
 export { frameFields, resourceWrite };
 
 // Tavern Studio reader for the CodexHost page and Web right sidebar.
@@ -7,7 +8,7 @@ export { frameFields, resourceWrite };
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
-export const READER_VERSION = '0.10.2';
+export const READER_VERSION = '0.10.5';
 export function versionWarning(versions) {
   if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
   if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
@@ -1103,11 +1104,14 @@ export function scriptReview(items) {
   return out.length ? out.join('\n\n') : '（清空脚本）';
 }
 
-export function sandboxPolicy(scripts, hosts = []) {
+export function sandboxPolicy(scripts, hosts = [], imageHosts = []) {
   // Opt-in per story: https hosts the story listed may serve scripts, styles, fonts, pictures and fetches.
   const net = hosts.map((host) => ` https://${host}`).join('');
+  const images = list(imageHosts).slice(0, 32).filter((host) => typeof host === 'string' && host.length <= 253 &&
+    /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(host))
+    .map((host) => ` https://${host}`).join('');
   return `default-src 'none'; style-src 'unsafe-inline'${net}; `
-    + `script-src ${scripts}${net}; img-src data:${net}; media-src data: blob:${net}; font-src data:${net}; connect-src ${net ? net.trim() : "'none'"}; `
+    + `script-src ${scripts}${net}; img-src data:${net}${images}; media-src data: blob:${net}; font-src data:${net}; connect-src ${net ? net.trim() : "'none'"}; `
     + "frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
 }
 
@@ -1148,6 +1152,51 @@ function sandboxShellStyle(tone) {
     + 'iframe{display:block;width:100%;height:100%;border:0;background:transparent}'
     + `p{margin:0;padding:2px 0 2px 10px;color:${c.ink};border-left:2px solid ${c.stop};`
     + 'font:12.5px/1.6 "PingFang SC","Hiragino Sans GB","Noto Sans SC","Microsoft YaHei",system-ui,sans-serif}';
+}
+
+// This function runs entirely in the opaque frame. Never forward card URLs to the reader.
+// The browser can report both a generic load error and a policy violation for one request.
+function sandboxDiagnostics() {
+  const issues = new Map();
+  let box;
+  function show(key, message, blocked = false) {
+    if (issues.has(key) ? !blocked || issues.get(key) === message : issues.size >= 6) return;
+    issues.set(key, message);
+    draw();
+  }
+  function draw() {
+    if (!document.body || !issues.size) return;
+    if (!box) {
+      box = document.createElement('aside');
+      box.setAttribute('data-ts-diagnostics', '');
+      box.style.cssText = 'position:static;font:12px/1.6 system-ui;white-space:pre-line;overflow-wrap:anywhere;padding:4px';
+      document.body.prepend(box);
+    }
+    box.textContent = [...issues.values()].join('\n');
+  }
+  function resource(kind, raw, blocked) {
+    let url;
+    try { url = new URL(raw); } catch { return; }
+    if (!/^https?:$/.test(url.protocol)) return;
+    const host = url.hostname.slice(0, 253);
+    const why = url.protocol !== 'https:' ? '仅支持 HTTPS'
+      : blocked ? (kind === '图片' ? '安全策略拦截，请核对「本故事 → 图片域名」及宿主限制'
+        : '安全策略拦截，请核对酒馆助手联网权限、允许的网址及宿主限制')
+      : kind === '图片' ? '加载失败，请检查链接有效期、防盗链或网络'
+      : '加载失败，请检查模块地址、跨域许可或网络';
+    show(kind + host, kind + ' · ' + host + ' · ' + why, blocked);
+  }
+  addEventListener('securitypolicyviolation', event => {
+    const rule = event.effectiveDirective;
+    if (rule === 'img-src') resource('图片', event.blockedURI, true);
+    if (rule === 'script-src' || rule === 'script-src-elem') resource('脚本', event.blockedURI, true);
+  });
+  addEventListener('error', event => {
+    const el = event.target;
+    if (el?.tagName === 'IMG') resource('图片', el.currentSrc || el.src, false);
+    if (el?.tagName === 'SCRIPT') resource('脚本', el.src, false);
+  }, true);
+  document.addEventListener('DOMContentLoaded', draw, { once: true });
 }
 
 // Runs in the card frame before any card markup, so an unclosed tag in the card can neither
@@ -1297,20 +1346,36 @@ function sandboxBridgeShim(snapshot) {
 // syntax error. Each top-level import of an absolute https URL becomes the same binding from await import().
 // Whether the URL loads depends on the story's network switch (and on the page hosting the reader).
 export function dynamicImports(code) {
-  const url = '[\'"](https:\\/\\/[^\'"\\s]+)[\'"]';
-  const binds = (spec) => spec.trim().replace(/\s+as\s+/g, ': ');
-  let n = 0;
-  return code.replace(new RegExp(`^[ \\t]*import\\s+([^'";]+?)\\s+from\\s+${url}[ \\t]*;?`, 'gm'), (all, clause, href) => {
-    const m = /^(?:([\w$]+)\s*,?\s*)?(?:\*\s+as\s+([\w$]+)|\{([^}]*)\})?$/.exec(clause.trim());
-    if (!m) return all;
-    const mod = `(await import(${JSON.stringify(href)}))`;
+  if (!/\bimport\b/.test(code)) return code;
+  // Mask literals like the AGY inline stage. The offsets still refer to the original source.
+  let masked;
+  try { masked = stripLiteral(code, { fillChar: '_' }); } catch { return code; }
+  const declaration = /import\s*(?:(?:([\w$]+)(?:\s*,)?\s*)?(?:(?:\*\s+as\s+([\w$]+)|\{([^}]*)\})\s*)?from\s*)?(['"])([^'"\r\n]*)\4[ \t]*;?/y;
+  let n = 0, cursor = 0, depth = 0, result = '';
+  for (const match of masked.matchAll(/(?<![\w$.])import\b|[()[\]{}]/g)) {
+    if (match.index < cursor) continue;
+    if (match[0] !== 'import') {
+      depth += '([{'.includes(match[0]) ? 1 : -1;
+      continue;
+    }
+    if (depth !== 0) continue;
+    declaration.lastIndex = match.index;
+    const m = declaration.exec(masked);
+    if (!m) continue;
+    const start = match.index + m[0].indexOf(m[4]) + 1;
+    const href = code.slice(start, start + m[5].length);
+    if (!/^https:\/\/[^'"\s\\]+$/i.test(href)) continue;
+    result += code.slice(cursor, match.index);
+    cursor = declaration.lastIndex;
+    const load = `await import(${JSON.stringify(href)})`;
+    if (!m[1] && !m[2] && !m[3]) { result += load + ';'; continue; }
     const ref = `__tsImport${n++}`;
-    const parts = [`const ${ref}=${mod};`];
-    if (m[1]) parts.push(`const ${m[1]}=${ref}.default;`);
-    if (m[2]) parts.push(`const ${m[2]}=${ref};`);
-    if (m[3] && m[3].trim()) parts.push(`const {${binds(m[3])}}=${ref};`);
-    return parts.join('');
-  }).replace(new RegExp(`^[ \\t]*import\\s*${url}[ \\t]*;?`, 'gm'), (_all, href) => `await import(${JSON.stringify(href)});`);
+    result += `const ${ref}=(${load});`;
+    if (m[1]) result += `const ${m[1]}=${ref}.default;`;
+    if (m[2]) result += `const ${m[2]}=${ref};`;
+    if (m[3]?.trim()) result += `const {${m[3].trim().replace(/\s+as\s+/g, ': ')}}=${ref};`;
+  }
+  return result + code.slice(cursor);
 }
 
 function helperScriptTag(script, nonceAttr, index) {
@@ -1321,8 +1386,9 @@ function helperScriptTag(script, nonceAttr, index) {
     eventOnButton,getScriptButtons,replaceScriptButtons,appendInexistentScriptButtons,updateScriptButtonsWith,getIframeName,
     getVariables,getAllVariables,getVariable,replaceVariables,insertVariables,insertOrAssignVariables,updateVariablesWith,deleteVariable}
     =window.__tsScope(${index});` : '';
-  return `<script${nonceAttr}>(function(){var n=${label};function r(e){console.error("[助手脚本] "+n,e);
-    var o=document.getElementById("ts-log");if(o)o.textContent=n+" · "+String(e).slice(0,300);}
+  return `<script${nonceAttr}>(function(){var n=${label};function r(e){
+    var msg=window.__tsErrorText?window.__tsErrorText(e):"脚本运行失败";
+    var o=document.getElementById("ts-log");if(o)o.textContent=n+" · "+msg;else console.warn("[助手脚本] "+n,msg);}
     ${scope}
     (async function(){\n${code}\n}).call(window).catch(r);})();</script>`;
 }
@@ -1344,13 +1410,13 @@ function helperRuntimeTag(bridge) {
 // Widgets and the resident assistant receive a bridge. Their script-src is
 // 'unsafe-inline' and must stay so (CSP ignores 'unsafe-inline' once any nonce is listed), so the
 // shim and helper scripts share the probe's nonce slot — a nonce on a static plate, none on a widget.
-function buildSandboxDoc(rawHtml, { token, allowCardScripts, ink, bridge = null }) {
+function buildSandboxDoc(rawHtml, { token, allowCardScripts, ink, bridge = null, imageHosts = [] }) {
   const tone = ink === 'light' ? 'light' : 'dark';
   const markup = String(rawHtml ?? '').replace(/<base\b[^>]*>/gi, '');
   const nonce = allowCardScripts ? '' : randomToken();
-  // Only frames that run scripts with the bridge on may reach the hosts a story allowed.
+  // Script hosts require the bridge. Image grants are independent and apply only to img-src.
   const hosts = allowCardScripts && bridge ? networkHosts(bridge.snapshot) : [];
-  const policy = sandboxPolicy(allowCardScripts ? "'unsafe-inline'" : `'nonce-${nonce}'`, hosts);
+  const policy = sandboxPolicy(allowCardScripts ? "'unsafe-inline'" : `'nonce-${nonce}'`, hosts, imageHosts);
   const nonceAttr = nonce ? ` nonce="${nonce}"` : '';
   const helpers = bridge
     ? `<script${nonceAttr}>${sandboxBridgeShim(bridge.snapshot)}</script>`
@@ -1358,7 +1424,7 @@ function buildSandboxDoc(rawHtml, { token, allowCardScripts, ink, bridge = null 
       + list(bridge.scripts).map((script, i) => helperScriptTag(script, nonceAttr, i)).join('')
     : '';
   const card = sandboxHead(policy, tone, sandboxBase(tone))
-    + `<script${nonceAttr}>${sandboxProbe()}</script>`
+    + `<script${nonceAttr}>${sandboxProbe()}(${sandboxDiagnostics.toString()})();</script>`
     + (bridge?.resident ? '</head><body><div id="ts-buttons"></div><output id="ts-log"></output>' : '')
     + helpers
     + markup;
@@ -2011,12 +2077,15 @@ export function mount(container, api, context) {
   // Runs one user action at a time. Mutating actions re-read the story on failure,
   // because the backend may have reserved a pending turn before the error.
   // Controls are disabled while busy, so focus returns to the same control afterwards.
-  async function act(fn, { refresh = false, scope = 'main' } = {}) {
+  async function act(fn, { refresh = false, scope = 'main', savingPermissions = false } = {}) {
     if (state.busy || disposed) return;
     const keep = activeElement()?.getAttribute('data-focus') ?? null;
     state.busy = true;
     setNotice(scope, null);
-    render();
+    // The desk already makes the reader inert. Rebuilding a plate here would issue
+    // another request with the old policy just as its permission is being revoked.
+    if (savingPermissions && state.desk.open) renderDesk();
+    else render();
     try {
       await fn();
     } catch (error) {
@@ -2365,7 +2434,7 @@ export function mount(container, api, context) {
 
   function variableKey(story) {
     return JSON.stringify([story.id, story.cardId, story.helperKey, story.helperScriptSummary?.enabledCount,
-      story.helperAccess, story.presetId, story.personaId]);
+      story.helperAccess, story.imageHosts, story.presetId, story.personaId]);
   }
 
   function floorVariables(story) {
@@ -2495,7 +2564,7 @@ export function mount(container, api, context) {
     const snapshot = { ...bridgeBase(state.story).base, floorIndex };
     const frame = h('iframe', { class: 'ts-sandbox-frame', title: '酒馆助手脚本', sandbox: 'allow-scripts',
       referrerpolicy: 'no-referrer', srcdoc: buildSandboxDoc('', { token, allowCardScripts: true, ink: root.dataset.ink,
-        bridge: { snapshot, scripts, resources, resident: true } }) });
+        imageHosts: state.story.imageHosts, bridge: { snapshot, scripts, resources, resident: true } }) });
     slot.sent = bridgeBase(state.story).key;
     slot.frame = frame;
     sandboxFrames.set(token, frame);
@@ -2883,7 +2952,13 @@ export function mount(container, api, context) {
       const before = displayKey(story);
       bridgeBusy = true;
       try {
-        let { view: result, seq } = await call(method, { ...extra, id: story.id, revision: story.revision });
+        // Host validates before serialization. Omit only absent helper metadata,
+        // preserving message 0, actual baselines and the payload as supplied.
+        const params = { ...extra, id: story.id, revision: story.revision };
+        for (const key of ['scopeId', 'messageId', 'baseline']) {
+          if (params[key] === undefined) delete params[key];
+        }
+        let { view: result, seq } = await call(method, params);
         // Older backends only returned the persona id, even when a binding changed.
         if (method === 'helper.library' && extra.op === 'persona' && result?.stored && !result.view) {
           const fresh = await call('get', { id: story.id });
@@ -4352,7 +4427,7 @@ export function mount(container, api, context) {
       const { view, seq } = await call('story.configure', { id: story.id, revision: story.revision, ...patch });
       applyView(view, seq);
       if (message) say(message);
-    }, { refresh: true, scope: 'desk' });
+    }, { refresh: true, scope: 'desk', savingPermissions: 'imageHosts' in patch || 'helperAccess' in patch });
   }
 
   function choosePersona(value) {
@@ -6353,8 +6428,8 @@ export function mount(container, api, context) {
     const title = (typeof seg.title === 'string' && seg.title.trim()) || (widget ? '美化面板' : '排版块');
     const seal = bridged ? '交互沙箱' : widget ? '空源沙箱' : '静态沙箱';
     const sealTip = bridged
-      ? '面板脚本在空源沙箱里运行，不能联网。点按面板后，它可以把建议填进输入框、更新状态与变量；发送仍由你决定。'
-      : widget ? '面板脚本只在空源沙箱里运行，不能联网，也读不到书房的任何数据。' : '只显示排版，卡片里的脚本一律不运行。';
+      ? '面板脚本在空源沙箱里运行，只能访问已授权的网络资源。点按面板后，它可以把建议填进输入框、更新状态与变量。'
+      : widget ? '面板只能加载已授权的外部图片，读不到书房数据。' : '只显示排版和许可的图片，卡片里的脚本一律不运行。';
     const plate = h('figure', {
       class: `ts-sandbox${widget ? ' is-widget' : ''}${bridged ? ' is-bridge' : ''}`, 'aria-label': `${title}，${seal}`,
     });
@@ -6384,7 +6459,7 @@ export function mount(container, api, context) {
         token = randomToken();
         // A plate redrawn alone after a quiet revision bakes in the story as it is now.
         const now = state.story?.id === story.id ? state.story : story;
-        body = sandboxFrame(token, seg.html, widget, `${title}（${seal}）`, sizeKey, bridged ? { story: now, place } : null);
+        body = sandboxFrame(token, seg.html, widget, `${title}（${seal}）`, sizeKey, bridged ? { story: now, place } : null, now.imageHosts);
       }
       plate.replaceChildren(
         h('figcaption', { class: 'ts-sandbox-head' },
@@ -6406,13 +6481,13 @@ export function mount(container, api, context) {
   // or top navigation. The shell inside holds no card markup, so this frame never navigates.
   // `bridge` bakes in the current snapshot and a fallback for older backends. The
   // opening is floor 0, like SillyTavern's first message.
-  function sandboxFrame(token, html, widget, label, sizeKey, bridge = null) {
+  function sandboxFrame(token, html, widget, label, sizeKey, bridge = null, imageHosts = []) {
     const floorIndex = bridge ? (bridge.place === 'open' ? 0 : Math.max(0, intOf(bridge.place, 0))) : 0;
     const frame = h('iframe', {
       class: 'ts-sandbox-frame', sandbox: 'allow-scripts', referrerpolicy: 'no-referrer', loading: 'lazy',
       title: label, 'data-sandbox': sizeKey,
       srcdoc: buildSandboxDoc(html, {
-        token, allowCardScripts: widget, ink: root.dataset.ink,
+        token, allowCardScripts: widget, ink: root.dataset.ink, imageHosts,
         bridge: bridge ? {
           snapshot: { ...bridgeBase(bridge.story).base, floorIndex },
           scripts: bridge.story.helperKey ? [] : activeHelpers(bridge.story),
@@ -7501,7 +7576,7 @@ export function mount(container, api, context) {
       // v0.9: the bridge switch and the helper scripts are baked into srcdoc too. The snapshot is
       // not: it reaches standing plates as a statSync message instead of a redraw.
       richOn(s) ? [root.dataset.ink, [...state.sandboxSource].filter((k) => k.startsWith(`${s.id}:`)).sort(),
-        bridgeOn(s), bridgeOn(s) ? [helperSignature(s), variableKey(s)] : null] : null]);
+        s.imageHosts, bridgeOn(s), bridgeOn(s) ? [helperSignature(s), variableKey(s)] : null] : null]);
   }
 
   // A quiet revision (writer choices, a card's own state or variable write) leaves the manuscript
@@ -8939,15 +9014,30 @@ export function mount(container, api, context) {
       richKnown ? toggleRow({
         focus: 'story-rich', checked: rich, title: '美化卡片沙箱视图',
         tags: [rich ? null : '默认关闭', story.hasRichDisplay ? '检测到美化内容' : null],
-        meta: '仅在独立空源沙箱内渲染美化排版与面板；禁止联网、访问宿主数据或触发写作。',
+        meta: '在独立空源沙箱内渲染美化排版与面板。默认断网，可单独指定图片域名。',
         onchange: (on) => {
           if (state.busy) return;
           story.richDisplayEnabled = on;
           configure({ richDisplayEnabled: on }, on ? '已开启美化卡片沙箱视图。' : '已关闭美化卡片沙箱视图，恢复纯文本显示。');
         },
       }) : null),
-      // v0.9: the bridge hangs under the sandbox switch it depends on, and only a backend that knows it shows it.
+      rich && Array.isArray(story.imageHosts) ? imageHostsPart(story) : null,
       rich && typeof story.richBridgeEnabled === 'boolean' ? bridgePart(story) : null);
+  }
+
+  function imageHostsPart(story) {
+    const input = h('input', { type: 'text', class: 'ts-field', maxlength: '8192', 'data-focus': 'image-hosts',
+      'aria-label': '图片域名', placeholder: 'img.example.com', value: story.imageHosts.join(', ') });
+    return h('div', { class: 'ts-subdesk' },
+      h('p', { class: 'ts-sub', text: '图片域名（仅本周目）' }),
+      h('p', { class: 'ts-hint', text: '只允许从这些 HTTPS 域名加载图片，无需开启交互桥接。图片请求可携带数据，请只填写信任的域名。最多 32 个，用逗号分隔，清空后保存可撤销。' }),
+      h('div', { class: 'ts-row' }, input,
+        h('button', { type: 'button', class: 'ts-mini', text: '保存图片域名', onclick: () => {
+          if (state.busy || story !== state.story) return;
+          const imageHosts = input.value.split(/[\s,，]+/).filter(Boolean);
+          focusNext = 'image-hosts';
+          configure({ imageHosts }, imageHosts.length ? '已更新图片域名。' : '已清空图片域名。');
+        } })));
   }
 
   // The second switch, its terms in two plain lines, then the card's own helper scripts.
@@ -8963,7 +9053,7 @@ export function mount(container, api, context) {
         toggleRow({
           focus: 'story-rich-bridge', checked: on, title: '启用受限卡片交互桥接（默认关闭）',
           tags: [on ? '已开启' : null],
-          meta: '让美化面板通过白名单与书房对话；面板仍留在空源沙箱里，断网运行。',
+          meta: '让美化面板通过白名单与书房对话。面板仍在空源沙箱里运行，联网权限另行设置。',
           onchange: (next) => {
             if (state.busy) return;
             story.richBridgeEnabled = next;
@@ -8977,7 +9067,7 @@ export function mount(container, api, context) {
         h('dt', { text: '可以' }),
         h('dd', { text: '读取当前已载入的对话、状态与变量。助手脚本在独立面板运行，可申请修改最新正文。点击面板可填写输入框、更新状态与变量或切换开场白。' }),
         h('dt', { text: '不能' }),
-        h('dd', { text: '联网、读取其他周目、自动发送或续写。读取当前预设、人设、角色资料、正则和世界书需要另行授权。' })),
+        h('dd', { text: '读取其他周目、自动发送或续写。联网和读取当前预设、人设、角色资料、正则与世界书需要另行授权。' })),
       scripts.length ? [
         h('p', { class: 'ts-sub', text: '角色卡内置助手脚本' }),
         h('div', { class: 'ts-entries' }, scripts.map((script) => toggleRow({
@@ -10348,7 +10438,7 @@ export function mount(container, api, context) {
     const kids = [
       h('p', {
         class: 'ts-hint',
-        text: '所有故事共用的 TavernHelper 风格脚本。只在开启「美化卡片沙箱视图」与「受限卡片交互桥接」的故事里，于空源沙箱内运行；不能联网，也不能替你发送。',
+        text: '所有故事共用的 TavernHelper 风格脚本。只在开启「美化卡片沙箱视图」与「受限卡片交互桥接」的故事里，于空源沙箱内运行。联网需另行授权，脚本不能替你发送。',
       }),
       h('div', { class: 'ts-archive' },
         h('button', {

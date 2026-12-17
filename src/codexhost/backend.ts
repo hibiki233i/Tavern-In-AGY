@@ -37,12 +37,12 @@ import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrar
   BACKGROUND_DEFAULTS, BACKGROUND_TIER_DEFAULT, GEMINI_APP, THREAD_HARNESSES, isThreadHarness, type ThreadHarness } from './store.js';
 import { armRequest, axFailure, GEMINI_FILES, GEMINI_MESSAGE_RESERVE, GEMINI_REQUEST, GeminiApp, geminiMessage,
   geminiOutcome, geminiTitle, newNonce, SENT_STAGES } from './gemini.js';
-import { applyMessageOp, chatParts, chatVariablesFrom, generationTask, helperAccessOf, loreEntryFrom, messageRefs,
+import { applyMessageOp, chatParts, chatVariablesFrom, generationTask, helperAccessOf, imageHostsOf, loreEntryFrom, messageRefs,
   plainVariables, presetPromptFrom, protectedChat, storeLibraryVariables, type ChatPart, type MessageOp } from './helper-host.js';
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
   readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
-export const HOST_VERSION = '0.10.2';
+export const HOST_VERSION = '0.10.5';
 function hostVersions() {
   try {
     const { version } = JSON.parse(readFileSync(new URL('./manifest.json', import.meta.url), 'utf8'));
@@ -129,7 +129,7 @@ type Configuration = Revision & AddonConfig & Partial<Pick<Story,
   'memoryLongTermMode' | 'memoryEnabled' | 'recentFullFloors' | 'playthroughName' | 'preferredHarness' |
   'presetId' | 'lorebookIds' | 'embeddedLorebookEnabled' | 'personaId' | 'player' |
   'authorsNote' | 'authorsNoteEnabled' | 'authorsNoteDepth' | 'authorsNoteRole' | 'authorsNoteInterval' |
-  'greetingIndex' | 'ejsEnabled' | 'richDisplayEnabled' |
+  'greetingIndex' | 'ejsEnabled' | 'richDisplayEnabled' | 'imageHosts' |
   'backgroundExecutor' | 'richBridgeEnabled' | 'helperAccess' |
   'historyFloors' | 'summaryFloors' | 'summaryLength' | 'summaryPrompt' |
   'loreRecursion' | 'loreWholeWords' | 'unknownTagMode'>>;
@@ -1267,6 +1267,7 @@ export class Studio {
     if (p.promptPaddingConfig !== undefined) next.promptPaddingConfig = editors.paddingConfig(s, p.promptPaddingConfig);
     if (p.ejsEnabled !== undefined) next.ejsEnabled = flag(p.ejsEnabled);
     if (p.richDisplayEnabled !== undefined) next.richDisplayEnabled = flag(p.richDisplayEnabled);
+    if (p.imageHosts !== undefined) next.imageHosts = imageHostsOf(p.imageHosts, true);
     if (p.richBridgeEnabled !== undefined) next.richBridgeEnabled = flag(p.richBridgeEnabled);
     if (p.helperAccess !== undefined) next.helperAccess = helperAccessOf(p.helperAccess, true);
     if (p.backgroundExecutor !== undefined) {
@@ -1929,7 +1930,7 @@ export class Studio {
     for (let n = 2; used.has(label); n++) label = '周目 ' + n;
     const floors = s.floors.slice(0, count);
     const lorebookIds = s.lorebookIds.flatMap(id => id !== s.helperChatLorebookId ? [id] : clone ? [clone.id] : []);
-    const copy = structuredClone({ ...s, floors, bindings: {}, pending: undefined, lorebookIds,
+    const copy = structuredClone({ ...s, floors, bindings: {}, pending: undefined, lorebookIds, imageHosts: [],
       helperChatLorebookId: clone?.id, helperMessageVars: count ? retainedMessageVars(s, floors) : {} });
     return this.prepare({ ...copy, id: randomUUID(), revision: 0, greetingIndex, pendingPlotPlan: undefined,
       playthroughName: name === undefined ? label : playthroughName(name) },
@@ -3170,6 +3171,7 @@ function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbS
     sensitiveFilterConfig: s.sensitiveFilterConfig, promptPaddingConfig: s.promptPaddingConfig,
     chatVariables: s.chatVariables,
     ejsEnabled: s.ejsEnabled, richDisplayEnabled: s.richDisplayEnabled, hasRichDisplay,
+    imageHosts: s.imageHosts ?? [],
     backgroundExecutor: s.backgroundExecutor, richBridgeEnabled: s.richBridgeEnabled, ...helperView(s, data, preset),
     ...(openingDisplay.displaySegments ? { openingSegments: openingDisplay.displaySegments } : {}),
     cardId: s.cardId, playthroughName: s.playthroughName, preferredHarness: s.preferredHarness,

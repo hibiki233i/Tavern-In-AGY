@@ -11,7 +11,7 @@ import { withHelperScriptIds } from '../core/helper-scripts.js';
 import { DEFAULT_EXTERNAL_API, normalizeExternalApi, type BackgroundExecutor, type ExternalApiSettings } from './external-api.js';
 import { ROLE_SLUG, SUBAGENT_TIERS, type SubagentTier } from './roles.js';
 import { IMAGE_ID } from './images.js';
-import { helperAccessOf, type HelperAccess, type HelperVariableStore } from './helper-host.js';
+import { helperAccessOf, imageHostsOf, type HelperAccess, type HelperVariableStore } from './helper-host.js';
 
 /** Engines that run as CodexHost threads: they can be bound, direct a story or take delegated work. */
 export const THREAD_HARNESSES = ['claude-code', 'antigravity', 'codex'] as const;
@@ -150,6 +150,7 @@ export type Story = {
   promptPaddingConfig: PromptPaddingConfig;
   chatVariables: Record<string, string>;
   ejsEnabled: boolean; richDisplayEnabled: boolean; richBridgeEnabled: boolean;
+  imageHosts?: string[];
   /** What the Tavern Helper may do beyond the reviewed bridge. Absent means every switch is off. */
   helperAccess?: HelperAccess;
   /** Chat variables a helper stored as JSON (objects, numbers, booleans) rather than text. */
@@ -404,6 +405,7 @@ export function readStories(file: string, warnings: string[] = []): Story[] {
     ...storyDefaults(), ...s, cardId: s.cardId || s.id,
     backgroundExecutor: s.backgroundExecutor === 'external_api' ? 'external_api' : 'director',
     richDisplayEnabled: s.richDisplayEnabled === true, richBridgeEnabled: s.richBridgeEnabled === true,
+    imageHosts: imageHostsOf(s.imageHosts),
     ...(s.helperAccess !== undefined && { helperAccess: helperAccessOf(s.helperAccess) }),
     sensitiveFilterConfig: resolveSensitiveWordFilterConfig(s.sensitiveFilterConfig),
     promptPaddingConfig: resolvePromptPaddingConfig(s.promptPaddingConfig),
