@@ -82,3 +82,26 @@ node scripts/audit-host-helpers.mjs /path/to/JS-Slash-Runner/@types preset.json 
 聊天、状态和脚本写入共用一个确认面板，最多另有 12 项等待。阅读器收到请求后开始计算 110 秒确认期限，排队也计时。拒绝或过期后会处理下一项。重排、回滚或切换脚本后，过期的消息修改需要重新读取再提交。连续直接保存只沿用同一帧已成功保存的聊天和消息变量版本。脚本自行保存的旧消息编号没有身份信息，脚本在重排后新发起的调用仍按当时的编号解释。
 
 关闭面板所在的助手可以取消尚未发送的修改。已经交给后端的保存无法撤回，连接中断或请求超时时请重新读取后核实结果，再决定是否重试。
+
+## 浏览器回归与接口行为契约
+
+在仓库根目录安装锁定的开发依赖后运行以下命令。普通 `npm test` 无需浏览器。独立脚本先执行 `npm run build:host`，默认使用 macOS 的 Google Chrome。其他位置可设置 `CHROME_PATH` 指向 Chrome 可执行文件。需要允许回环监听和浏览器沙箱。
+
+```sh
+npm ci
+npm run test:host:browser
+npx vitest run tests/codexhost-helper-{protocol,page,runtime}.test.ts tests/codexhost-build.test.ts tests/codexhost.test.ts
+```
+
+[浏览器用例](../tests/host-browser.mjs)在临时目录中为每例创建独立数据，用后端 RPC 导入合成卡、开启桥接并准备存档。Playwright 打开构建后的主页面或 410 像素侧栏，通过两层沙箱 iframe 内的脚本按钮和阅读器确认面板操作。页面、样式、助手运行时和后端均来自同一次构建，保留真实 DOM、postMessage 和 CSP。回环服务模拟 Host 注册和 RPC 传输，提供空模型目录，只放行测试所需的方法。生成任务及其轮询和停止使用模拟响应。
+
+| 接口 | Chrome 中验证的行为 | 限制和未覆盖项 |
+| --- | --- | --- |
+| replaceVariables、getVariables | 聊天变量拒绝后为空，确认后重新实例化后端并刷新页面，数组中的数字和布尔值保留 | 同一 Node 进程内重建后端。未模拟系统崩溃。消息变量防抖另有运行时测试 |
+| createPersona、getPersonaNames | 确认新建人设，刷新并重新授权后能读到名字 | 同名编号、说明隔离和异常回执另有单元测试。未测头像 UI |
+| createWorldbookEntries、replaceWorldbook、getWorldbook | 两本书并发提交，逐次拒绝和确认。侧栏追加后，主页面旧快照覆盖失败，重新读取保留追加内容 | 两个阅读器共用一个后端。未测多进程同时写文件 |
+| replaceTavernRegexes、getTavernRegexes | 确认替换全局规则，刷新授权后读取规则名 | 未在 Chrome 遍历所有正则选项或预设操作 |
+| rotateChatMessages、getChatMessages | 移动两组问答，刷新后按新编号读回。另测同卡新周目、跨卡切换丢弃待确认聊天变量 | 新周目由 story.branch 准备，未点击分支创建界面。未测完整存档导入导出 |
+| generateRaw、stopGenerationById | 无权限时不派发，授权后按请求编号停止模拟任务，原脚本收到停止错误 | 未连接真实模型、CLI、原生宿主或 AGY |
+
+[协议测试](../tests/codexhost-helper-protocol.test.ts)可单独验证帧字段过滤、版本基线和写入回执。新增接口时请分别记录运行时、阅读器和后端的验证范围。155 个名称的静态清单不能证明每个参数、返回值和事件时序都兼容。

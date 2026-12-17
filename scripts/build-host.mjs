@@ -163,7 +163,9 @@ export async function buildHostExtension({
         const runtime = await build({ entryPoints: [requireFile(sourceDir, 'helper-runtime.mjs')],
           bundle: true, platform: 'browser', target: 'es2022', format: 'iife', minify: true, write: false });
         const source = JSON.stringify(runtime.outputFiles[0].text);
-        fs.writeFileSync(dest, fs.readFileSync(file, 'utf8').replace(marker, () => source), { flag: 'wx' });
+        const contents = fs.readFileSync(file, 'utf8').replace(marker, () => source);
+        await build({ stdin: { contents, resolveDir: sourceDir, sourcefile: name },
+          bundle: true, platform: 'browser', target: 'es2022', format: 'esm', outfile: dest });
       } else fs.copyFileSync(file, dest, fs.constants.COPYFILE_EXCL);
     }
     const files = validateHostPackage(staging);

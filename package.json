@@ -15,7 +15,8 @@
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "install:plugin": "node scripts/install-plugin.mjs",
-    "update": "git pull && npm install && npm run build && npm run install:plugin"
+    "update": "git pull && npm install && npm run build && npm run install:plugin",
+    "test:host:browser": "npm run build:host && node --test tests/host-browser.mjs"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.77.0",
@@ -40,6 +41,7 @@
     "@vitejs/plugin-react": "^4.4.1",
     "esbuild": "0.25.12",
     "jquery": "3.7.1",
+    "playwright-core": "^1.66.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "strip-literal": "^3.1.0",
