@@ -25,7 +25,7 @@ import ApplicationServices
 import Darwin
 import Foundation
 
-let helperVersion = 2
+let helperVersion = 3
 let bundle = "com.google.GeminiMacOS"
 let keyPattern = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 let marker = "酒馆写作请求 "
@@ -158,18 +158,26 @@ out["foreground"] = frontmost() == bundle
 let originalFront = frontmost()
 let clipboard = NSPasteboard.general.changeCount
 
-// A hidden app often shows no windows to a new process. Only then unhide it, without activating, and
+/** Hides Gemini again once an unhide has landed. hide() and unhide() answer false on recent macOS even
+ *  when they work, so only the state they leave counts. */
+func restoreHidden() {
+  _ = waitFor(2) { !gemini.isHidden }
+  for _ in 0..<2 where !gemini.isHidden {
+    _ = gemini.hide()
+    if waitFor(2, { gemini.isHidden }) { break }
+  }
+  out["rehide"] = gemini.isHidden
+}
+// A hidden app sometimes shows no windows to a new process. Only then unhide it, without activating, and
 // hide it again after: once the unhide has landed, or a quick command would hide it too early.
 if gemini.isHidden && acting && windows().isEmpty {
-  out["unhide"] = gemini.unhide()
-  cleanup = {
-    _ = waitFor(2) { !gemini.isHidden }
-    out["rehide"] = gemini.hide()
-    if !waitFor(2, { gemini.isHidden }) { out["rehide"] = gemini.hide() && waitFor(1) { gemini.isHidden } }
-  }
-  _ = waitFor(3) { !windows().isEmpty }
+  _ = gemini.unhide()
+  cleanup = restoreHidden
+  out["unhide"] = waitFor(2) { !windows().isEmpty }
 }
-// A closed window: the reopen event a Dock click sends brings one back, here without activating.
+// A closed window, which Gemini also reports as hidden: the reopen event a Dock click sends brings one back.
+// Gemini answers it by activating itself whatever the request says, so the focus goes straight back to
+// the app that had it, and Gemini is hidden again after, as a closed window left it.
 if windows().isEmpty && acting, let url = gemini.bundleURL {
   let config = NSWorkspace.OpenConfiguration()
   config.activates = false
@@ -179,7 +187,13 @@ if windows().isEmpty && acting, let url = gemini.bundleURL {
     out["reopen"] = error == nil
     opened = true
   }
+  cleanup = restoreHidden
   _ = waitFor(5) { opened && !windows().isEmpty }
+  if originalFront != bundle && (gemini.isActive || frontmost() == bundle),
+     let previous = NSRunningApplication.runningApplications(withBundleIdentifier: originalFront).first {
+    _ = previous.activate(options: [])
+    out["refocus"] = waitFor(2) { !gemini.isActive && frontmost() == originalFront }
+  }
 }
 let all = windows()
 out["windows"] = all.count
