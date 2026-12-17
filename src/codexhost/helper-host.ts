@@ -37,6 +37,21 @@ export function networkHost(raw: unknown) {
   return text;
 }
 
+// Kept separate from helper permissions so static plates never need a bridge.
+export function imageHostsOf(raw: unknown, strict = false): string[] {
+  const hosts = new Set<string>();
+  if (Array.isArray(raw) && raw.length <= 32) {
+    for (const item of raw) {
+      try {
+        const host = networkHost(item);
+        if (!host.startsWith('*.')) { hosts.add(host); continue; }
+      } catch { /* Do not echo a pasted signed URL. */ }
+      if (strict) throw Error('请只填写图片的 HTTPS 域名，不含通配符、路径或参数。');
+    }
+  } else if (strict) throw Error('图片域名须为列表，最多 32 个。');
+  return [...hosts];
+}
+
 export function helperAccessOf(raw: unknown, strict = false): HelperAccess {
   if (raw === undefined || raw === null) return { ...HELPER_ACCESS_DEFAULT, networkHosts: [] };
   if (typeof raw !== 'object' || Array.isArray(raw)) {

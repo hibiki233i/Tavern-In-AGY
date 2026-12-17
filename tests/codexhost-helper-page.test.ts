@@ -68,3 +68,14 @@ describe('CodexHost helper page sandbox options', () => {
     expect(scriptReview([])).toBe('（清空脚本）');
   });
 });
+
+it('keeps compact imports separate from comments, example strings, templates and dynamic imports', () => {
+  const example = "// import 'https://example.org/a'\nconst ex = `\nimport 'https://example.org/b'\n`;import('https://example.org/c');";
+  expect(dynamicImports(example + "import{v as w}from'https://example.org/d';import'https://example.org/e'"))
+    .toBe(example + 'const __tsImport0=(await import("https://example.org/d"));const {v: w}=__tsImport0;await import("https://example.org/e");');
+});
+
+it('scopes exact image hosts to img-src, including when the bridge is off', () => {
+  const policy = sandboxPolicy("'nonce-abc'", [], ['pic.example','*.example.org','img.example; script-src *','bad:443']);
+  expect(policy).toBe(sandboxPolicy("'nonce-abc'").replace('img-src data:;', 'img-src data: https://pic.example;'));
+});

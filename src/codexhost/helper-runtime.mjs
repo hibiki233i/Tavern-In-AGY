@@ -1426,8 +1426,31 @@ export function startHelper(initial, resources, scripts, resident = true) {
     notify(ST_EVENT_TYPES.APP_READY);
     notify(ST_EVENT_TYPES.CHAT_CHANGED, s.storyId);
   }, { once: true });
-  addEventListener('error', e => report(e.message));
-  addEventListener('unhandledrejection', e => report(e.reason));
+  window.__tsErrorText = error => {
+    const raw = String(error?.message ?? error);
+    let moduleURL;
+    const message = raw.replace(/https?:\/\/[^\s"'<>]+/gi, text => {
+      try {
+        const url = new URL(text);
+        moduleURL ??= url;
+        return url.hostname;
+      } catch { return '[网址]'; }
+    }).slice(0, 300);
+    if (!/failed to fetch dynamically imported module|importing a module script failed|error loading dynamically imported module/i.test(raw))
+      return message;
+    const host = moduleURL?.hostname;
+    const prefix = '模块加载失败' + (host ? '（' + host.slice(0, 253) + '）' : '') + '。';
+    if (moduleURL && (moduleURL.protocol !== 'https:' || moduleURL.port))
+      return prefix + '仅支持使用默认端口的 HTTPS 地址。';
+    if (access().network !== true) return prefix + '「本故事 → 酒馆助手权限」的联网开关未开启。';
+    const hosts = access().networkHosts;
+    if (host && !(Array.isArray(hosts) && hosts.some(h => typeof h === 'string' &&
+      (h === host || (h.startsWith('*.') && host.endsWith(h.slice(1)))))))
+      return prefix + '此域名不在酒馆助手允许的网址中。';
+    return prefix + '请检查依赖模块、跨域许可、网络或宿主安全策略。';
+  };
+  addEventListener('error', e => report(window.__tsErrorText(e.message)));
+  addEventListener('unhandledrejection', e => report(window.__tsErrorText(e.reason)));
 }
 
 if (typeof window !== 'undefined') window.__tsStart = startHelper;

@@ -38,7 +38,7 @@ async function jobReply(method, params) {
   if (method === 'bg.stop' && key === jobs.get(id)?.key) jobs.delete(id);
   return {...story,backgroundJob:jobs.get(id) ?? null};
 }
-const allowed = new Set(['library','get','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
+const allowed = new Set(['library','get','story.configure','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
 const server = createServer(async (req, res) => {
   if (req.headers.host === new URL(origin).host) {
     if (req.url === '/' || req.url === '/?sidebar') return res.end(html);
@@ -138,7 +138,7 @@ async function card(name, lorebookIds = []) {
     richDisplayEnabled:true,richBridgeEnabled:true});
 }
 
-async function reader(t, story, sidebar=false) {
+async function reader(t, story, sidebar=false, intercept) {
   const page = await browser.newPage({viewport:{width:sidebar?410:1100,height:900}});
   const errors = [];
   t.after(async () => {
@@ -148,6 +148,7 @@ async function reader(t, story, sidebar=false) {
   page.setDefaultTimeout(8000);
   page.on('pageerror', error=>errors.push(error.message));
   await page.route('**/*', route => route.request().url().startsWith(origin+'/') ? route.continue() : route.abort());
+  if(intercept) await page.route('https://assets.example/**',intercept);
   await page.addInitScript(id=>{if(window===top)localStorage.setItem('tavern-studio:last-story',id)},story.id);
   await page.goto(origin+(sidebar?'/?sidebar':'/'));
   const panel = page.locator('.ts-helper-panel');
@@ -290,4 +291,82 @@ test('generation requires permission and the initiating script can cancel a simu
   await r.result('生成已停止');
   assert(!jobs.has(story.id));
   assert.deepEqual(calls.filter(c=>c.method==='bg.stop').map(c=>c.params.key),['fake-job']);
+});
+
+test('a static portrait needs only image permission, revocation rebuilds both CSPs', async t=>{
+  const img = '<img src="https://assets.example/private.png?sig=SECRET">';
+  const story = await rpc['story.configure']({...await rpc.create({json:JSON.stringify({name:'画',first_mes:img})}),
+    richDisplayEnabled:true});
+  const requests = [];
+  const {page} = await reader(t,story,false,route=>{
+    requests.push(route.request().resourceType());
+    return route.fulfill({contentType:'image/png',
+      body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')});
+  });
+  const inner = page.frameLocator('.ts-sandbox iframe').frameLocator('iframe');
+  const diagnostic = inner.locator('[data-ts-diagnostics]');
+  await diagnostic.filter({hasText:'assets.example'}).waitFor();
+  assert.doesNotMatch(await diagnostic.textContent(), /SECRET|private.png/);
+  assert.deepEqual(requests,[]);
+  async function save(value) {
+    await page.locator('[data-focus="desk-open"]').click();
+    await page.getByRole('tab',{name:'本故事'}).click();
+    await page.getByLabel('图片域名',{exact:true}).fill(value);
+    await page.getByRole('button',{name:'保存图片域名'}).click();
+    await page.getByText(value?'已更新图片域名。':'已清空图片域名。',{exact:true}).first().waitFor();
+    await page.locator('[data-focus="desk-close"]').click();
+  }
+  await save('assets.example');
+  await inner.locator('meta[content*="img-src data: https://assets.example"]').waitFor({state:'attached'});
+  const width = await inner.locator('img').evaluate(el=>new Promise((resolve,reject)=>{
+    const deadline = performance.now()+4000;
+    const check = ()=>{
+      if(el.naturalWidth) resolve(el.naturalWidth);
+      else if(performance.now()>deadline) reject(Error(document.body.innerText || 'portrait did not load'));
+      else requestAnimationFrame(check);
+    };
+    check();
+  }));
+  assert.equal(width,1);
+  assert.deepEqual(requests,['image']);
+  assert.equal(await diagnostic.count(),0);
+  await save('');
+  await diagnostic.filter({hasText:'安全策略拦截'}).waitFor();
+  assert.deepEqual(requests,['image']);
+});
+
+test('image grants cannot load modules, explicit script grants handle compact imports', async t=>{
+  const scripts = [{id:'a',name:'模块测试',enabled:true,content:
+    "import 'https://assets.example/start.js?sig=PRIVATE';import{x}from'https://assets.example/mod.js';document.querySelector('output').textContent=x;"}];
+  const data = {name:'脚本',first_mes:'hi',extensions:{tavern_helper:{scripts}}};
+  const story = await rpc['story.configure']({...await rpc.create({json:JSON.stringify({data})}),
+    richDisplayEnabled:true, richBridgeEnabled:true, imageHosts:['assets.example']});
+  const requests = [];
+  const r = await reader(t,story,true,route=>{
+    requests.push(route.request().resourceType());
+    return route.fulfill({contentType:'text/javascript',headers:{'Access-Control-Allow-Origin':'*'},body:'export const x="loaded"'});
+  });
+  const show = ()=>r.panel.locator('summary').filter({hasText:'已载入'}).click();
+  await show();
+  await r.result('联网开关未开启');
+  const inner = r.panel.frameLocator('iframe').frameLocator('iframe');
+  await inner.locator('[data-ts-diagnostics]').filter({hasText:'酒馆助手联网权限'}).waitFor();
+  assert.doesNotMatch(await inner.locator('body').innerText(), /PRIVATE|start\.js/);
+  assert.deepEqual(requests,[]);
+  await rpc['story.configure']({id:story.id,revision:story.revision,helperAccess:{network:true,networkHosts:['assets.example']}});
+  await r.page.reload();
+  await show();
+  await r.result('loaded');
+  assert.deepEqual(requests,['script','script']);
+});
+
+test('a failed request to an allowed image host is distinct from CSP denial',async t=>{
+  const data = {name:'缺失图片',first_mes:'<div><img src="https://assets.example/missing.png?sig=SECRET"></div>'};
+  const story = await rpc['story.configure']({...await rpc.create({json:JSON.stringify({data})}),
+    richDisplayEnabled:true,imageHosts:['assets.example']});
+  const {page} = await reader(t,story,true,route=>route.fulfill({status:403,body:'denied'}));
+  const inner = page.frameLocator('.ts-sandbox iframe').frameLocator('iframe');
+  const notice = inner.locator('[data-ts-diagnostics]');
+  await notice.filter({hasText:'加载失败'}).waitFor();
+  assert.doesNotMatch(await notice.innerText(), /安全策略拦截|SECRET|missing/);
 });

@@ -4542,3 +4542,21 @@ it('indexes long chats once for message storage and prunes deleted and rolled ba
   studio.rollback({ ...deleted, keepFloors: 1 });
   expect(studio.get(ref).helperMessageVars).toEqual({ 'floor-0:a': { n: 1 } });
 });
+
+it('keeps image permissions independent of the helper bridge, validates, persists and revokes per story', async () => {
+  const { studio, cc, dir } = fixture();
+  expect(studio.view(studio.get(cc)).imageHosts).toEqual([]);
+  for (const imageHosts of [['*.example.com'],['http://pic.example'],['https://pic.example/path?token=private'],
+    ['127.0.0.1'],Array(33).fill('img.example')]) {
+    expect(() => studio.configure({ ...cc, imageHosts })).toThrow(/图片/);
+  }
+  const story = studio.configure({ ...cc, richDisplayEnabled: true, imageHosts: ['https://IMG.example/', 'img.example'] });
+  const {call} = api(dir);
+  const view = await call('get', {id:story.id});
+  expect(view).toMatchObject({ richBridgeEnabled:false, imageHosts:['img.example'] });
+  expect(view).not.toHaveProperty('helperAccess');
+  const ref = {id:story.id,revision:story.revision};
+  expect((await call('story.branch',ref)).story.imageHosts).toEqual([]);
+  await call('story.configure',{...ref,imageHosts:[]});
+  expect((await api(dir).call('get',ref)).imageHosts).toEqual([]);
+});

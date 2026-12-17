@@ -602,3 +602,15 @@ it('rejects an async message updater that resumes after an identical-text rotati
   await vi.advanceTimersByTimeAsync(300);
   expect(rpcs()).toEqual([]);
 });
+
+it('diagnoses MVU module failures without showing signed paths or granting extra network access', () => {
+  const error = new TypeError('Failed to fetch dynamically imported module: https://testingcf.jsdelivr.net/gh/example/bundle.js?key=PRIVATE');
+  const explain = (network:boolean, networkHosts:string[]) => opened({network,networkHosts}).child.__tsErrorText(error);
+  expect(explain(false,[])).toMatch(/testingcf\.jsdelivr\.net.*联网开关未开启/);
+  expect(explain(true,['cdn.jsdelivr.net'])).toContain('不在酒馆助手允许的网址中');
+  for (const host of ['testingcf.jsdelivr.net','*.jsdelivr.net']) {
+    const text = explain(true,[host]);
+    expect(text).toContain('依赖模块');
+    expect(text).not.toMatch(/bundle|PRIVATE|example/);
+  }
+});
