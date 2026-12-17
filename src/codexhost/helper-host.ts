@@ -105,6 +105,8 @@ export function storeLibraryVariables(store: HelperVariableStore | undefined, sc
   if (scope === 'global') next.global = data;
   else if (scope === 'character' || scope === 'script' || scope === 'extension') {
     const key = scopeId(id, scope === 'character' ? '角色编号' : scope === 'script' ? '脚本编号' : '扩展编号');
+    // These keys name a table's own object machinery, not a group of variables.
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') throw Error('变量分组名无效。');
     const table = { ...next[scope] };
     if (Object.keys(data).length) table[key] = data;
     else delete table[key];
@@ -308,14 +310,15 @@ export function loreEntryFrom(raw: unknown, old?: LorebookEntry): LorebookEntry 
   const secondary = strategy?.keys_secondary ? strings(strategy.keys_secondary.keys)
     : v.secondary_keys !== undefined ? strings(v.secondary_keys) : v.secondaryKeys !== undefined ? strings(v.secondaryKeys) : old?.secondaryKeys ?? [];
   const logicName = strategy?.keys_secondary?.logic;
-  const selectiveLogic = (typeof logicName === 'string' && logicName in LOGIC ? LOGIC[logicName as keyof typeof LOGIC]
+  const selectiveLogic = (typeof logicName === 'string' && Object.hasOwn(LOGIC, logicName) ? LOGIC[logicName as keyof typeof LOGIC]
     : int(v.selectiveLogic, old?.selectiveLogic ?? 0, 0, 3)) as LorebookEntry['selectiveLogic'];
   const constant = strategy ? strategy.type === 'constant' : typeof v.constant === 'boolean' ? v.constant : old?.constant ?? false;
   const type = position ? position.type : typeof v.position === 'string' ? v.position : old?.stPosition ?? old?.position ?? 'before_char';
   const main = type === 'before_character_definition' || type === 'before_char' ? 'before_char'
     : type === 'at_depth' || type === 'in_chat' ? 'in_chat' : 'after_char';
-  const stPosition = ST_POSITIONS.find(p => p === type) ?? ({ before_author_note: 'an_top', after_author_note: 'an_bottom',
-    before_example_messages: 'em_top', after_example_messages: 'em_bottom' } as Record<string, LorebookEntry['stPosition']>)[type];
+  const named: Record<string, LorebookEntry['stPosition']> = { before_author_note: 'an_top', after_author_note: 'an_bottom',
+    before_example_messages: 'em_top', after_example_messages: 'em_bottom' };
+  const stPosition = ST_POSITIONS.find(p => p === type) ?? (typeof type === 'string' && Object.hasOwn(named, type) ? named[type] : undefined);
   const role = position?.role ?? v.role ?? old?.role;
   const enabled = typeof v.enabled === 'boolean' ? v.enabled : typeof v.disable === 'boolean' ? !v.disable : old?.enabled ?? true;
   const comment = typeof v.name === 'string' ? v.name : typeof v.comment === 'string' ? v.comment : old?.comment ?? '';

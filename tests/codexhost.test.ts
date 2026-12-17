@@ -7,6 +7,7 @@ import { crc32, deflateSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isHostEjsLoaded, renderDisplayText } from '../src/codexhost/composer.js';
+import { loreEntryFrom, storeLibraryVariables } from '../src/codexhost/helper-host.js';
 import { ExternalRuns, maskApiKey, type ProxyFn } from '../src/codexhost/external-api.js';
 import { activate, Studio, SETUP, cli, type Runner } from '../src/codexhost/backend.js';
 import { parseLorebookJson } from '../src/core/lorebook-engine.js';
@@ -4037,6 +4038,47 @@ it('imports raw files, renames presets and renders EJS for helper scripts', asyn
   await expect(studio.helperLibrary({ ...studio.get(ref), op: 'unknown' })).rejects.toThrow(/无效/);
   const ejs = await studio.helperEjs({ id: ref.id, template: '<%= getvar("a") %>-<%= 1 + 1 %>', context: { a: 'x' } });
   expect(ejs.text).toBe('x-2');
+});
+
+it('leaves scripts out of helper imports, keeps the chat book on rebind and rolls back a chat book it could not bind', async () => {
+  const { studio, ref } = await helperStory({ directWrite: true });
+  const scripts = [{ id: 's', name: '自带脚本', content: 'alert(1)', enabled: true }];
+  await studio.helperLibrary({ ...studio.get(ref), op: 'import', kind: 'preset', name: '带脚本预设',
+    content: JSON.stringify({ main_prompt: '提示', extensions: { tavern_helper: { scripts } } }) });
+  expect(studio.data.presets.find(x => x.name === '带脚本预设')?.tavernHelperScripts).toBeUndefined();
+  const before = studio.stories.length;
+  await studio.helperLibrary({ ...studio.get(ref), op: 'createCharacter',
+    json: JSON.stringify({ data: { ...card.data, name: '新角色', extensions: { tavern_helper: { scripts } } } }) });
+  expect(studio.stories.length).toBe(before + 1);
+  const made = studio.stories.find(x => x.card.name === '新角色')!;
+  expect(made.card.tavernHelperScripts).toBeUndefined();
+  // The player's own import still keeps a preset's scripts.
+  expect(studio.importPreset({ json: JSON.stringify({ name: '手动', main_prompt: 'p',
+    extensions: { tavern_helper: { scripts } } }) }).tavernHelperScripts).toHaveLength(1);
+
+  const chat = await studio.helperLibrary({ ...studio.get(ref), op: 'chatBook', create: true }) as any;
+  const chatId = studio.data.lorebooks.find(b => b.name === chat.name)!.id;
+  studio.importLorebook({ json: JSON.stringify({ entries: { 0: { uid: 0, key: ['k'], content: 'c' } } }), name: '另一本' });
+  await studio.helperWorldbook({ ...studio.get(ref), op: 'bind', additional: ['另一本'] });
+  expect(studio.get(ref).lorebookIds).toContain(chatId);
+  await studio.helperLibrary({ ...studio.get(ref), op: 'chatBook', name: null });
+
+  const books = studio.data.lorebooks.length;
+  const spy = vi.spyOn(studio, 'configure').mockImplementationOnce(() => { throw Error('配置失败'); });
+  await expect(studio.helperLibrary({ ...studio.get(ref), op: 'chatBook', create: true })).rejects.toThrow(/配置失败/);
+  spy.mockRestore();
+  expect(studio.data.lorebooks.length).toBe(books);
+  expect((studio.get(ref) as any).helperChatLorebookId).toBeUndefined();
+});
+
+it('refuses object machinery names as variable groups and worldbook settings', () => {
+  for (const id of ['__proto__', 'constructor', 'prototype'])
+    expect(() => storeLibraryVariables({}, 'script', id, { a: 1 })).toThrow(/分组名/);
+  const entry = loreEntryFrom({ content: 'x', strategy: { type: 'selective', keys: ['k'], keys_secondary: { logic: 'toString', keys: [] } },
+    position: { type: 'constructor', order: 1 } });
+  expect(entry.selectiveLogic).toBe(0);
+  expect(entry.stPosition).toBeUndefined();
+  expect(entry.position).toBe('after_char');
 });
 
 it('keeps library writes behind the review unless the story allows direct writes', async () => {

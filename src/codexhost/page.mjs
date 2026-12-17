@@ -1042,6 +1042,7 @@ const BRIDGE_ACTIONS = new Set(['setInput', 'selectGreeting', 'updateStat', 'set
 // A helper's call to the reader (generation, persisted variables, messages, worldbooks, presets, events).
 // No user activation: the reader checks each call against the story's own helper switches.
 const BRIDGE_RPC_CHARS = 1024 * 1024;
+const REVIEW_CHARS = 200000; // what a review panel shows in full
 const BRIDGE_DOWN = ['ts:rpc-result', 'ts:call', 'ts:event', 'ts:gen-result', 'ts:vars'];
 const BRIDGE_INPUT_CHARS = 4000;
 const BRIDGE_VALUE_CHARS = 64 * 1024; // one action's JSON, checked in the shell and again in the reader
@@ -1071,6 +1072,30 @@ function randomToken() {
   if (typeof globalThis.crypto?.getRandomValues === 'function') globalThis.crypto.getRandomValues(bytes);
   else for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// The frame's own fields never reach the backend as the story's id, revision or review mark.
+export const frameFields = (p) => { const { id, revision, reviewed, ...rest } = objOf(p); return rest; };
+
+// The script library as the backend will store it: folders flattened, every script in full.
+export function scriptReview(items) {
+  const out = [];
+  const walk = (nodes, path, depth) => {
+    for (const node of list(nodes)) {
+      const x = objOf(node);
+      if (x.type === 'folder') {
+        if (depth < 4) walk(x.scripts, [...path, str(x.name)], depth + 1);
+        continue;
+      }
+      const buttons = list(objOf(x.button).buttons).map((b) => str(objOf(b).name)).filter(Boolean);
+      const data = Object.keys(objOf(x.data));
+      const content = typeof x.content === 'string' ? x.content : '';
+      out.push([`${x.enabled === true ? '启用' : '停用'} · ${[...path, str(x.name)].filter(Boolean).join(' / ')} · ${byteLength(content)} 字节`,
+        buttons.length ? `按钮：${buttons.join('、')}` : '', data.length ? `数据键：${data.join('、')}` : '', content].filter(Boolean).join('\n'));
+    }
+  };
+  walk(items, [], 0);
+  return out.length ? out.join('\n\n') : '（清空脚本）';
 }
 
 export function sandboxPolicy(scripts, hosts = []) {
@@ -2656,7 +2681,7 @@ export function mount(container, api, context) {
     const base = quietRevision?.id === story.id && quietRevision.to === story.revision ? quietRevision.from : story.revision;
     const before = displayKey(story);
     try {
-      const { view: result, seq } = await call(method, { id: story.id, revision: story.revision, ...extra });
+      const { view: result, seq } = await call(method, { ...extra, id: story.id, revision: story.revision });
       if (disposed || state.story?.id !== story.id) return;
       const view = viewIn(result);
       if (!view) return;
@@ -2710,16 +2735,18 @@ export function mount(container, api, context) {
     return run;
   }
 
-  function helperSave(method, extra) {
+
+  function helperSave(method, extra, slot) {
     return helperSerial(async () => {
       const story = state.story;
       if (!story || !bridgeOn(story)) throw Error('本故事没有启用酒馆助手。');
+      if (slot && slot.storyId !== story.id) throw Error('这个脚本属于另一个故事，改动没有保存。');
       if (held(story) || state.busy || state.stateEdit) throw Error('书房正忙，脚本的改动没有保存。');
       const base = quietRevision?.id === story.id && quietRevision.to === story.revision ? quietRevision.from : story.revision;
       const before = displayKey(story);
       bridgeBusy = true;
       try {
-        const { view: result, seq } = await call(method, { id: story.id, revision: story.revision, ...extra });
+        const { view: result, seq } = await call(method, { ...extra, id: story.id, revision: story.revision });
         const view = viewIn(result);
         if (view && !disposed && state.story?.id === story.id) {
           const quiet = displayKey(view) === before;
@@ -2751,7 +2778,7 @@ export function mount(container, api, context) {
       item.timer = win.setTimeout(() => item.finish('修改已过期。'), 110000);
       helperTitle.textContent = '酒馆助手 · 待确认 · ' + title;
       helperPanel.open = true;
-      helperReview.replaceChildren(h('strong', { text: title }), h('pre', { text: [...detail].slice(0, 20000).join('') }),
+      helperReview.replaceChildren(h('strong', { text: title }), h('pre', { text: [...detail].slice(0, REVIEW_CHARS).join('') }),
         h('button', { type: 'button', class: 'ts-mini', text: '拒绝修改', onclick: () => item.finish('已拒绝修改。') }),
         h('button', { type: 'button', class: 'ts-mini', text: '确认写入', onclick: () => item.finish() }));
     });
@@ -2815,7 +2842,7 @@ export function mount(container, api, context) {
         if (!access.generate) throw Error('本故事没有允许脚本发起生成。');
         if (held(story) || state.busy) throw Error('书房正忙，稍后再试。');
         if (jobOf(story)) throw Error('已有后台任务在运行，稍后再试。');
-        const result = await helperSave('helper.generate', { messages: p.messages, request: str(p.request) });
+        const result = await helperSave('helper.generate', { messages: p.messages, request: str(p.request) }, slot);
         const job = jobOf(viewIn(result));
         if (job) {
           helperGens.set(job.key, { token, request: str(p.request) });
@@ -2837,7 +2864,7 @@ export function mount(container, api, context) {
         const library = ['global', 'character', 'script', 'extension'].includes(scope);
         if (!library && !SCOPE_NAMES[scope]) throw Error('变量作用域无效。');
         const extra = library ? {} : await reviewedUnless(token, `写入${SCOPE_NAMES[scope]}变量`, JSON.stringify(p.value, null, 2));
-        await helperSave('helper.store', { scope, scopeId: p.scopeId, messageId: p.messageId, value: p.value, ...extra });
+        await helperSave('helper.store', { scope, scopeId: p.scopeId, messageId: p.messageId, value: p.value, ...extra }, slot);
         const key = scope === 'message' ? `message:${intOf(p.messageId, -1)}`
           : scope === 'script' || scope === 'extension' ? `${scope}:${str(p.scopeId)}` : scope;
         if (library || scope === 'message') {
@@ -2854,7 +2881,7 @@ export function mount(container, api, context) {
       }
       case 'messages': {
         const extra = await reviewedUnless(token, messageTitle(p.change), JSON.stringify(p.change, null, 2));
-        await helperSave('helper.messages', { change: p.change, ...extra });
+        await helperSave('helper.messages', { change: p.change, ...extra }, slot);
         return true;
       }
       case 'worldbook': {
@@ -2862,8 +2889,12 @@ export function mount(container, api, context) {
         const title = op === 'bind' ? '更换本故事绑定的世界书' : op === 'delete' ? `删除世界书「${str(p.name)}」`
           : `${op === 'create' ? '新建' : '改写'}世界书「${str(p.name)}」`;
         const extra = await reviewedUnless(token, title, JSON.stringify(op === 'bind' ? { primary: p.primary, additional: p.additional }
-          : list(p.entries).map((e) => ({ name: objOf(e).name, keys: objOf(objOf(e).strategy).keys, content: objOf(e).content })), null, 2));
-        await helperSave('helper.worldbook', { ...p, ...extra });
+          : list(p.entries).map((e) => {
+            const entry = objOf(e), strategy = objOf(entry.strategy);
+            return { name: entry.name, enabled: entry.enabled, strategy: { type: strategy.type, keys: strategy.keys, keys_secondary: strategy.keys_secondary },
+              position: entry.position, content: entry.content };
+          }), null, 2));
+        await helperSave('helper.worldbook', { ...frameFields(p), ...extra }, slot);
         return true;
       }
       case 'preset': {
@@ -2872,7 +2903,7 @@ export function mount(container, api, context) {
           : op === 'rename' ? `把预设「${str(p.name)}」改名为「${str(p.newName)}」`
           : `${op === 'create' ? '新建' : '改写'}预设「${str(p.name)}」`;
         const extra = await reviewedUnless(token, title, JSON.stringify(p.preset ?? { name: p.name }, null, 2));
-        await helperSave('helper.preset', { ...p, ...extra });
+        await helperSave('helper.preset', { ...frameFields(p), ...extra }, slot);
         return true;
       }
       case 'library': {
@@ -2887,16 +2918,22 @@ export function mount(container, api, context) {
           import: `导入${{ preset: '预设', worldbook: '世界书', regex: '正则', chat: '聊天记录（会新建一个周目）' }[str(p.kind)] ?? ''}`,
         };
         if (!titles[op]) throw Error('助手操作无效。');
-        const detail = op === 'scripts'
-          ? list(p.scripts).map((x) => `${objOf(x).enabled === true ? '启用' : '停用'} · ${str(objOf(x).name)}\n${str(objOf(x).content).slice(0, 4000)}`).join('\n\n')
+        const fields = frameFields(p);
+        const detail = op === 'scripts' ? scriptReview(fields.scripts)
           : JSON.stringify(op === 'import' || op === 'createCharacter'
-            ? { name: p.name, bytes: byteLength(str(p.content ?? p.json ?? p.png)) } : p, null, 2);
-        // A script that rewrites the script library could widen its own reach: always the player's call.
+            ? { name: p.name, bytes: byteLength(str(p.content ?? p.json ?? p.png)),
+              note: op === 'createCharacter' || p.kind === 'preset' ? '卡片或预设里自带的助手脚本不会导入。' : undefined }
+            : fields, null, 2);
+        // A script that rewrites the script library could widen its own reach: always the player's call,
+        // and only when the whole of what it writes fits on the review panel.
+        if (op === 'scripts' && [...detail].length > REVIEW_CHARS) throw Error('脚本内容太长，无法完整显示供确认，改动没有保存。');
         const extra = op === 'scripts' ? (await helperConfirm(token, titles[op], detail), { reviewed: true })
           : await reviewedUnless(token, titles[op], detail);
-        return helperSave('helper.library', { ...p, ...extra });
+        const result = await helperSave('helper.library', { ...fields, ...extra }, slot);
+        return { stored: true, ...(typeof objOf(result).name === 'string' && { name: objOf(result).name }) };
       }
       case 'ejs':
+        if (!slot.expanded) throw Error('请先在「酒馆助手权限」里允许读取当前资源。');
         return invoke('helper.ejs', { id: story.id, template: p.template, context: p.context });
       case 'reload':
         if (!slot.resident || resident !== slot) throw Error('只有常驻助手可以重新加载。');

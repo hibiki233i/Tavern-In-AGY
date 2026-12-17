@@ -283,7 +283,7 @@ it('shares emitted events and globals with the other frames, calling a remote gl
 it('sends chat, global, regex, character, persona, script and import writes to the reader and keeps them readable', async () => {
   const { api, rpcs, answer } = opened({ directWrite: true }, {
     lore: { chat: null, global: ['g'], all: ['one', 'g'], recursive: true, wholeWords: false },
-    personas: [{ id: 'p1', name: 'A', description: 'me', isDefault: true }, { id: 'p2', name: 'C', description: '' }],
+    personas: [{ id: 'p1', name: 'A', description: 'me', isDefault: true }, { id: 'p2', name: 'C' }],
     presetNames: ['P', 'Q'], regex: { global: [], preset: [], character: [] },
     scriptTrees: { global: [{ id: 'x', name: 'X', content: 'c', enabled: true, button: { enabled: true, buttons: [] } }], preset: [], character: [] },
   });
@@ -312,8 +312,9 @@ it('sends chat, global, regex, character, persona, script and import writes to t
   await expect(api.deleteCharacter('current')).rejects.toThrow(/周目/);
   expect(api.getPersonaNames()).toEqual(['A', 'C']);
   expect(api.getPersona('p2')).toMatchObject({ avatar_id: 'p2', name: 'C' });
-  await done(5, api.replacePersona('p2', { description: '改' }));
-  expect(rpcs()[4].params).toEqual({ op: 'persona', personaId: 'p2', name: 'C', description: '改' });
+  // Another persona's description is not in the bundle, so an update that only renames leaves it alone.
+  await done(5, api.updatePersonaWith('p2', (p: any) => ({ ...p, name: 'C2' })));
+  expect(rpcs()[4].params).toEqual({ op: 'persona', personaId: 'p2', name: 'C2' });
   await done(6, api.deletePersona('p2'));
   expect(rpcs()[5].params).toMatchObject({ op: 'persona', remove: true, personaId: 'p2' });
   expect(api.getScriptTrees({ type: 'global' })[0]).toMatchObject({ type: 'script', id: 'x', name: 'X', enabled: true });

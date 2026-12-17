@@ -472,7 +472,9 @@ function helperPackage(s: Story, data: Library, preset: Preset | null, expanded:
     lore: { chat: data.lorebooks.find(b => b.id === s.helperChatLorebookId)?.name ?? null,
       global: (data.globalLorebookIds ?? []).flatMap(id => data.lorebooks.filter(b => b.id === id).map(b => b.name)),
       all: data.lorebooks.map(b => b.name), recursive: s.loreRecursion, wholeWords: s.loreWholeWords },
-    personas: data.personas.map(({ id, name, description }) => ({ id, name, description, isDefault: id === data.activePersonaId })),
+    // Other personas' descriptions are the player's own notes: only the story's persona carries one.
+    personas: data.personas.map(({ id, name, description }) => ({ id, name, ...(id === s.personaId && { description }),
+      isDefault: id === data.activePersonaId })),
     presetNames: data.presets.map(x => x.name),
     scriptTrees: { global: withHelperScriptIds(data.helperScripts), preset: withHelperScriptIds(preset?.tavernHelperScripts ?? []),
       character: withHelperScriptIds(card.tavernHelperScripts ?? []) },
@@ -913,11 +915,12 @@ export class Studio {
     writeJson(this.libraryFile, data);
     this.data = data;
   }
-  importPreset({ json, name }: Import) {
+  importPreset({ json, name }: Import, withScripts = true) {
     const raw = JSON.parse(json);
     const preset = parsePresetJson(raw, {
       id: randomUUID(), name: name?.trim() || (typeof raw?.name === 'string' && raw.name.trim()) || undefined,
     });
+    if (!withScripts) delete preset.tavernHelperScripts;
     if (preset.tavernHelperScripts) preset.tavernHelperScripts = withHelperScriptIds(preset.tavernHelperScripts);
     checkSize(preset, '预设');
     this.updateLibrary({ presets: [...this.data.presets, preset] });
@@ -1094,9 +1097,10 @@ export class Studio {
   create(p: Create) {
     return this.save(this.prepare(this.initialStory(p)));
   }
-  async createForHost(p: Create, uploaded = false) {
+  async createForHost(p: Create, uploaded = false, withScripts = true) {
     if (!uploaded && jsonBytes(p) >= IPC_LIMIT) throw Error('角色卡超过 2 MiB，请使用分片上传。');
     const story = this.initialStory(p);
+    if (!withScripts) delete story.card.tavernHelperScripts;
     await this.ensureEjsForStory(story);
     const view = this.view(this.prepare(story));
     const result = uploaded ? { view, stories: this.list([story, ...this.stories]) } : view;
@@ -1399,7 +1403,10 @@ export class Studio {
       }))];
       const embedded = p.primary === undefined ? s.embeddedLorebookEnabled
         : p.primary !== null && p.primary === s.card.embeddedLorebook?.name;
-      return this.configure({ id: s.id, revision: s.revision, lorebookIds: ids, embeddedLorebookEnabled: embedded });
+      // The chat worldbook is bound separately (getChatWorldbookName), so rebinding the others keeps it.
+      const chat = s.helperChatLorebookId && s.lorebookIds.includes(s.helperChatLorebookId) ? s.helperChatLorebookId : undefined;
+      const lorebookIds = chat ? [...ids.filter(id => id !== chat), chat] : ids;
+      return this.configure({ id: s.id, revision: s.revision, lorebookIds, embeddedLorebookEnabled: embedded });
     }
     if (p.op === 'replace') {
       const s = this.helperWrite(p, false);
@@ -1513,7 +1520,17 @@ export class Studio {
         } else if (p.name !== null) book = bookNamed(p.name);
         const kept = s.lorebookIds.filter(id => id !== current?.id);
         const lorebookIds = book ? [...kept.filter(id => id !== book!.id), book.id] : kept;
-        const story = this.configure({ id: s.id, revision: s.revision, lorebookIds });
+        let story: Story;
+        try {
+          story = this.configure({ id: s.id, revision: s.revision, lorebookIds });
+        } catch (error) {
+          // A new book the story could not take is not left behind in the library.
+          if (p.create === true && book) {
+            const made = book;
+            this.updateLibrary({ lorebooks: this.data.lorebooks.filter(b => b !== made) });
+          }
+          throw error;
+        }
         const saved = this.save({ ...story, helperChatLorebookId: book?.id });
         return { name: book?.name ?? null, view: this.view(saved) };
       }
@@ -1530,12 +1547,15 @@ export class Studio {
         const change: Configuration = { id: s.id, revision: s.revision };
         if (typeof settings.recursive === 'boolean') change.loreRecursion = settings.recursive;
         if (typeof settings.match_whole_words === 'boolean') change.loreWholeWords = settings.match_whole_words;
+        let globalLorebookIds: string[] | undefined;
         if (Array.isArray(settings.selected_global_lorebooks)) {
           if (settings.selected_global_lorebooks.length > 64) throw Error('全局世界书列表无效。');
-          const globalLorebookIds = [...new Set(settings.selected_global_lorebooks.map(name => bookNamed(name).id))];
-          this.updateLibrary({ globalLorebookIds });
+          globalLorebookIds = [...new Set(settings.selected_global_lorebooks.map(name => bookNamed(name).id))];
         }
-        return change.loreRecursion === undefined && change.loreWholeWords === undefined ? this.get(s) : this.configure(change);
+        // The story's own settings first: if they fail, the library is left as it was.
+        const story = change.loreRecursion === undefined && change.loreWholeWords === undefined ? this.get(s) : this.configure(change);
+        if (globalLorebookIds) this.updateLibrary({ globalLorebookIds });
+        return story;
       }
       case 'regex': {
         // replaceTavernRegexes(): the whole list of one kind, in Tavern Helper's shape.
@@ -1574,7 +1594,8 @@ export class Studio {
         const json = typeof p.json === 'string' ? p.json : undefined;
         const png = typeof p.png === 'string' ? p.png : undefined;
         if (!json === !png) throw Error('请提供一张角色卡。');
-        const view = await this.createForHost({ json, png });
+        // As with presets, a card that arrives through a script brings no scripts of its own.
+        const view = await this.createForHost({ json, png }, false, false);
         return { stored: true, name: (view as { card?: { name?: string } }).card?.name ?? '' };
       }
       case 'persona': {
@@ -1646,7 +1667,8 @@ export class Studio {
         this.helperWrite(p, false);
         if (p.kind === 'preset') {
           if (name && this.data.presets.some(x => x.name === name)) throw Error('已有同名预设。');
-          this.importPreset({ json: content, name });
+          // Scripts in an imported preset would run on the player's say-so only: they stay out.
+          this.importPreset({ json: content, name }, false);
         } else if (p.kind === 'worldbook') {
           if (name && this.data.lorebooks.some(x => x.name === name)) throw Error('已有同名世界书。');
           this.importLorebook({ json: content, name });

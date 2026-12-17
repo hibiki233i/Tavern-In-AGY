@@ -16,7 +16,7 @@
 | --- | --- |
 | 允许脚本发起生成 | generate()、generateRaw()、generateQuietPrompt() 可用。请求由阅读器按当前故事组装（世界书、预设、历史与输入），再作为后台任务交给本故事的后台执行方（导演代理或外部 API）。结果只交还脚本，不写入楼层。stopGenerationById / stopAllGeneration 会停止该任务。同一时间只有一个后台任务。 |
 | 允许脚本改写发送前的请求 | 每次续写或重抽前，阅读器把真实请求交给常驻助手，依次触发 GENERATION_AFTER_COMMANDS、CHAT_COMPLETION_PROMPT_READY、CHAT_COMPLETION_SETTINGS_READY、GENERATE_AFTER_DATA，并按深度插入 injectPrompts 的内容。改写后的消息就是实际发出的请求。5 秒内没有回应时按原样发送并提示。 |
-| 允许脚本直接写入 | 聊天变量、消息变量、setChatMessages / createChatMessages / deleteChatMessages（含候选）、世界书、预设、正则、当前角色卡、人设、聊天和全局世界书、导入写入直接生效，不再逐条确认。未打开时，这些写入会在面板里弹出「确认写入」，110 秒内未确认则失效。开场白正文不能改。**替换脚本库（replaceScriptTrees）始终要逐次确认**，因为脚本能借此给自己装上新脚本。 |
+| 允许脚本直接写入 | 聊天变量、消息变量、setChatMessages / createChatMessages / deleteChatMessages（含候选）、世界书、预设、正则、当前角色卡、人设、聊天和全局世界书、导入写入直接生效，不再逐条确认。未打开时，这些写入会在面板里弹出「确认写入」，110 秒内未确认则失效。开场白正文不能改。**替换脚本库（replaceScriptTrees）始终要逐次确认**，因为脚本能借此给自己装上新脚本。确认面板列出将要保存的每个脚本（文件夹已展开）、按钮、数据键和完整代码；内容太长放不下时直接拒绝，不会只给你看一部分。 |
 | 允许脚本注册的工具被调用 | registerFunctionTool 注册的工具可在脚本发起的生成中被模型调用。调用走文本协议 `<tool_call name="工具名">{参数}</tool_call>`，最多 5 轮。主线续写不经过工具。 |
 | 离开书房时保持常驻助手运行 | 切到其他页面时常驻助手不关闭，面板隐藏。整个 CodexHost 页面关闭后脚本仍会停止。 |
 | 仿照原版酒馆的页面结构 | 在脚本页面里放一份隐藏的 #sheld #chat .mes[mesid] .mes_text、#send_textarea、#extensions_settings，内容随快照刷新。改动它不影响阅读器。 |
@@ -35,11 +35,12 @@
 | 变量与 MVU | 全局、角色、脚本、扩展变量自动持久化；聊天、消息和预设变量在直接写入或确认后保存。Host 聊天变量以字符串持久化，复杂值转成 JSON 文本，读回时还原。Mvu.parseMessage 复用项目的 MVU 解析器。 |
 | 世界书与预设 | 读取当前绑定资源；写入支持替换、新建、删除、增删条目、改绑和旧版 Lorebook 接口，以及预设替换、新建、删除、改名和载入。 |
 | 聊天与全局世界书 | 聊天世界书是本周目绑定的一本资料库世界书，getOrCreateChatWorldbook 会新建并绑定。全局世界书对所有故事生效，在「本故事」的世界书列表里标成「全局」，可随时点「取消全局」。getLorebookSettings 只有全局世界书、递归和整词匹配是真实设置，其余字段为固定默认值。 |
-| 正则、角色、人设 | replaceTavernRegexes 按全局 / 预设 / 角色卡整类替换。角色接口只能改当前角色卡（名称、描述、开场白、性格、场景、示例、系统提示、后置指令、正则、脚本、变量、主世界书）；createCharacter / importRawCharacter 会新建一个故事；deleteCharacter 会拒绝，因为这里一个角色对应多个周目。人设可新建、改写、删除（当前默认人设不能删）。头像路径接口返回 null。 |
-| 脚本树与导入 | getScriptTrees 读全局、预设、角色卡脚本；保存时文件夹会展开成平铺列表。importRawPreset / Worldbook / TavernRegex / Chat 走书房原有的导入解析，聊天记录导入为新周目。 |
+| 正则、角色、人设 | replaceTavernRegexes 按全局 / 预设 / 角色卡整类替换。角色接口只能改当前角色卡（名称、描述、开场白、性格、场景、示例、系统提示、后置指令、正则、脚本、变量、主世界书）；createCharacter / importRawCharacter 会新建一个故事，卡里自带的助手脚本不会一起导入；deleteCharacter 会拒绝，因为这里一个角色对应多个周目。人设可新建、改写、删除（当前默认人设不能删）。脚本只读得到本故事所用人设的说明，其他人设只有名字和编号。头像路径接口返回 null。 |
+| 脚本树与导入 | getScriptTrees 读全局、预设、角色卡脚本；保存时文件夹会展开成平铺列表。importRawPreset / Worldbook / TavernRegex / Chat 走书房原有的导入解析，聊天记录导入为新周目。脚本导入的预设不带它自带的助手脚本；需要这些脚本时请在书房里手动导入。 |
 | 宏、变量结构、显示 | registerMacroLike 在内置宏之后替换。registerVariableSchema 用 zod 结构检查写入对应作用域的变量，不符时报错。formatAsDisplayedMessage 应用显示正则和简单的粗体、斜体、换行，不是完整的 Markdown 渲染。retrieveDisplayedMessage 在打开页面结构时取对应楼层节点，否则返回一个只含文本的游离节点。refreshOneMessage 重绘阅读器，reloadIframe 只对常驻助手有效。 |
-| 音频与 EJS | 背景音乐和音效在脚本页面里播放，链接要是 data:、blob: 或已允许的联网主机。浏览器可能拦截没有点击过的自动播放。EjsTemplate.evaltemplate 在后端的 EJS 沙箱里按当前状态渲染，额外上下文会作为变量交给 getvar()。 |
+| 音频与 EJS | 背景音乐和音效在脚本页面里播放，链接要是 data:、blob: 或已允许的联网主机。浏览器可能拦截没有点击过的自动播放。EjsTemplate.evaltemplate 在后端的 EJS 沙箱里按当前状态渲染，额外上下文会作为变量交给 getvar()。它读取当前状态，所以要先「允许读取当前资源」。 |
 | generateRaw | ordered_prompts 支持 chat_history、user_input、角色描述、性格、场景、示例对话、人设和自定义条目；world_info 类内置项跳过。没有 user_input 的 generate 以「（继续）」作为输入。 |
+| 已知限制 | 打开「允许脚本发起生成」后，脚本给出的提示会交给本故事的后台执行方（导演代理或外部 API），导演代理按它平时的权限执行，所以只对信任的脚本打开。 |
 | 仍不支持 | 主线续写的工具调用、流式输出、操作扩展（安装、更新、卸载）、读写酒馆文件、跨周目读取聊天记录（getChatHistoryBrief / Detail）、getScriptWorldbookName、原版酒馆的真实 DOM 与设置面板。getModelList 从脚本页面直接请求，只有允许了该主机才能用；getProxyPresetNames 返回空列表。 |
 
 ## 传输与排查

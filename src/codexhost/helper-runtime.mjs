@@ -612,8 +612,11 @@ export function startHelper(initial, resources, scripts) {
   async function savePersonaAs(old, persona) {
     const v = table(persona);
     const name = typeof v.name === 'string' ? v.name : old?.name;
-    const description = typeof v.description === 'string' ? v.description : old?.description ?? '';
-    await library('persona')({ ...(old?.id && { personaId: old.id }), name, description });
+    // Another persona's description is not in the bundle: an empty one means "leave it as it is".
+    const unread = old && typeof old.description !== 'string';
+    const description = typeof v.description === 'string' && !(unread && v.description === '') ? v.description
+      : old?.description;
+    await library('persona')({ ...(old?.id && { personaId: old.id }), name, ...(typeof description === 'string' && { description }) });
   }
   const personas = {
     getPersonaNames: () => personaList().map(p => p.name), getPersonaIds: () => personaList().map(p => p.id).filter(Boolean),

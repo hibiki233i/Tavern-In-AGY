@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dynamicImports, networkHosts, sandboxPolicy } from '../src/codexhost/page.mjs';
+import { dynamicImports, frameFields, networkHosts, sandboxPolicy, scriptReview } from '../src/codexhost/page.mjs';
 
 describe('CodexHost helper page sandbox options', () => {
   it('rewrites https module imports into awaited imports and leaves everything else alone', () => {
@@ -32,5 +32,25 @@ describe('CodexHost helper page sandbox options', () => {
     expect(policy).toContain("script-src 'nonce-n' https://cdn.example.com https://*.jsdelivr.net;");
     expect(policy).toContain('connect-src https://cdn.example.com https://*.jsdelivr.net;');
     expect(policy).toContain("frame-src 'none'");
+  });
+
+  it('drops the fields a frame could use to pose as another story or as a reviewed write', () => {
+    expect(frameFields({ id: 'other', revision: 9, reviewed: true, op: 'scripts', name: 'x' })).toEqual({ op: 'scripts', name: 'x' });
+    expect(frameFields(null)).toEqual({});
+  });
+
+  it('shows every script the backend will store, folders flattened, with buttons, data keys and full code', () => {
+    const long = 'x'.repeat(9000);
+    const review = scriptReview([
+      { type: 'folder', name: '夹', scripts: [{ type: 'script', name: '内', enabled: true, content: long,
+        button: { buttons: [{ name: '按钮甲' }] }, data: { key1: 1 } }] },
+      { type: 'script', name: '外', content: '  y  ' },
+    ]);
+    expect(review).toContain('启用 · 夹 / 内 · 9000 字节');
+    expect(review).toContain('按钮：按钮甲');
+    expect(review).toContain('数据键：key1');
+    expect(review).toContain(long);
+    expect(review).toContain('停用 · 外 · 5 字节\n  y  ');
+    expect(scriptReview([])).toBe('（清空脚本）');
   });
 });
