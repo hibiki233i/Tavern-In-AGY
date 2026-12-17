@@ -4156,6 +4156,97 @@ textarea.ts-helper-code {
   .ts-confirm-box { padding-inline: 10px 12px; }
 }
 
+/* ---------- phones and full screen */
+
+/* Full screen without the browser's own (iPhone Safari, a phone's sidebar): a fixed layer the size of
+   the visual viewport, so the on-screen keyboard never covers the input. The page sets the variables. */
+.ts-root.is-immersive {
+  position: fixed;
+  top: calc(var(--ts-vv-top, 0px) + var(--ts-fix-y, 0px));
+  left: calc(var(--ts-vv-left, 0px) + var(--ts-fix-x, 0px));
+  z-index: 2147483000;
+  width: var(--ts-vv-w, 100vw);
+  height: var(--ts-vv-h, 100dvh);
+}
+
+.ts-root:fullscreen {
+  width: 100%;
+  height: 100%;
+}
+
+/* Clear of the notch, the rounded corners and the home indicator when the reader owns the screen. */
+.ts-root:is(.is-immersive, :fullscreen) .ts-head {
+  padding-top: calc(12px + env(safe-area-inset-top, 0px));
+  padding-inline: max(16px, env(safe-area-inset-left, 0px)) max(16px, env(safe-area-inset-right, 0px));
+}
+
+.ts-root:is(.is-immersive, :fullscreen) .ts-scroll {
+  padding-inline: max(16px, env(safe-area-inset-left, 0px)) max(16px, env(safe-area-inset-right, 0px));
+}
+
+.ts-root:is(.is-immersive, :fullscreen) .ts-dock {
+  padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  padding-inline: max(16px, env(safe-area-inset-left, 0px)) max(16px, env(safe-area-inset-right, 0px));
+}
+
+.ts-root:is(.is-immersive, :fullscreen) .ts-sheet,
+.ts-root:is(.is-immersive, :fullscreen) .ts-desk {
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.ts-full[aria-pressed="true"] {
+  color: var(--ts-ink-bright);
+}
+
+/* Touch screens: text fields at 16px so Safari does not zoom the page on focus, fingertip-sized
+   commands, and a dock grip that a thumb can find. */
+@media (pointer: coarse) {
+  .ts-root :is(textarea, select, input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"])) {
+    font-size: 16px;
+  }
+
+  .ts-root :is(.ts-btn, .ts-ghost, .ts-primary, .ts-danger) {
+    min-height: 36px;
+  }
+
+  .ts-dock-grip {
+    top: -14px;
+    height: 28px;
+  }
+
+  .ts-dock-grip::after {
+    top: 12px;
+    opacity: 0.55;
+  }
+}
+
+/* A phone-width reader: the writers fit one short row, named only; the select below them and each
+   pill's title still say which model is chosen. */
+@container ts (max-width: 480px) {
+  .ts-hand-row {
+    grid-template-columns: repeat(auto-fit, minmax(min(72px, 100%), 1fr));
+  }
+
+  .ts-hand {
+    padding: 8px 6px 8px 13px;
+  }
+
+  .ts-hand::before {
+    top: 10px;
+    bottom: 10px;
+    left: 6px;
+  }
+
+  .ts-hand-state {
+    display: none;
+  }
+
+  .ts-head-tools .ts-btn {
+    padding-inline: 7px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   /* Stalled and approval stripes keep their own patterns; only the soaking stripe stands still. */
   .ts-floor.is-pending:not(.is-stalled, .is-asking)::before {

@@ -8,7 +8,7 @@ export { frameFields, resourceWrite };
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
-export const READER_VERSION = '0.10.5';
+export const READER_VERSION = '0.11.0';
 export function versionWarning(versions) {
   if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
   if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
@@ -1766,6 +1766,73 @@ export function mount(container, api, context) {
     setDockHeight(next);
     announce(next === null ? '底部栏恢复自动高度' : `底部栏高度 ${dockHeight} 像素`);
   }
+  // ---------- full screen: the browser's own where it has one, otherwise the reader covers the screen.
+  // iPhone Safari cannot put an element in full screen, and a phone browser shows the web client's
+  // sidebar inside its own chrome; there the reader turns into a fixed layer over the whole viewport.
+
+  let immersive = false;
+  const nativeFull = () => (doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null) === root;
+  const isFullscreen = () => immersive || nativeFull();
+  function fitImmersive() {
+    if (!immersive) return;
+    // The visual viewport shrinks under the on-screen keyboard; follow it so the input stays above it.
+    const vv = win.visualViewport;
+    root.style.setProperty('--ts-vv-h', `${Math.round(vv?.height ?? win.innerHeight)}px`);
+    root.style.setProperty('--ts-vv-w', `${Math.round(vv?.width ?? win.innerWidth)}px`);
+    root.style.setProperty('--ts-vv-top', `${Math.round(vv?.offsetTop ?? 0)}px`);
+    root.style.setProperty('--ts-vv-left', `${Math.round(vv?.offsetLeft ?? 0)}px`);
+    // An ancestor with a transform (a sliding drawer) becomes the fixed layer's frame: measure and undo it.
+    root.style.setProperty('--ts-fix-x', '0px');
+    root.style.setProperty('--ts-fix-y', '0px');
+    const box = root.getBoundingClientRect();
+    const dx = Math.round(box.left - (vv?.offsetLeft ?? 0));
+    const dy = Math.round(box.top - (vv?.offsetTop ?? 0));
+    if (dx) root.style.setProperty('--ts-fix-x', `${-dx}px`);
+    if (dy) root.style.setProperty('--ts-fix-y', `${-dy}px`);
+  }
+  function setImmersive(on) {
+    if (immersive === on) return;
+    immersive = on;
+    root.classList.toggle('is-immersive', on);
+    if (on) {
+      win.visualViewport?.addEventListener('resize', fitImmersive);
+      win.visualViewport?.addEventListener('scroll', fitImmersive);
+      win.addEventListener('resize', fitImmersive);
+      fitImmersive();
+    } else {
+      win.visualViewport?.removeEventListener('resize', fitImmersive);
+      win.visualViewport?.removeEventListener('scroll', fitImmersive);
+      win.removeEventListener('resize', fitImmersive);
+      for (const name of ['--ts-vv-h', '--ts-vv-w', '--ts-vv-top', '--ts-vv-left', '--ts-fix-x', '--ts-fix-y'])
+        root.style.removeProperty(name);
+    }
+  }
+  async function toggleFullscreen() {
+    if (nativeFull()) {
+      try { await (doc.exitFullscreen?.() ?? doc.webkitExitFullscreen?.()); } catch { /* already left */ }
+    } else if (immersive) {
+      setImmersive(false);
+    } else {
+      const request = root.requestFullscreen ?? root.webkitRequestFullscreen;
+      let native = false;
+      if (request && (doc.fullscreenEnabled ?? doc.webkitFullscreenEnabled)) {
+        try { await request.call(root, { navigationUI: 'hide' }); native = true; } catch { /* fall back below */ }
+      }
+      if (!native) {
+        // In the web client's sidebar, ask the Host to widen the panel too; harmless where it already is.
+        try { api.rightSidebar?.openTab?.('reader'); } catch { /* an older Host */ }
+        setImmersive(true);
+      }
+    }
+    focusNext = 'fullscreen';
+    render();
+    announce(isFullscreen() ? '已进入全屏阅读' : '已退出全屏');
+  }
+  // Esc or the system gesture can leave native full screen without the button.
+  const onFullscreenChange = () => { if (!disposed) render(); };
+  doc.addEventListener('fullscreenchange', onFullscreenChange);
+  doc.addEventListener('webkitfullscreenchange', onFullscreenChange);
+
   // A smaller window brings a saved height back under the limit; a larger one lets it grow back.
   const dockObserver = typeof win.ResizeObserver === 'function' ? new win.ResizeObserver(() => {
     if (dockHeight !== null) applyDock();
@@ -6832,6 +6899,12 @@ export function mount(container, api, context) {
       'aria-haspopup': 'dialog', 'aria-expanded': String(state.desk.open),
       onclick: openDesk, text: '设定',
     }));
+    const full = isFullscreen();
+    tools.append(h('button', {
+      class: 'ts-btn ts-full', type: 'button', 'data-focus': 'fullscreen', 'aria-pressed': String(full),
+      title: full ? '退出全屏' : '全屏阅读：盖住浏览器和侧栏的其他部分',
+      onclick: () => { void toggleFullscreen(); }, text: full ? '退出全屏' : '全屏',
+    }));
     header.replaceChildren(h('div', { class: 'ts-measure ts-head-row' }, title, tools));
     if (state.lib.versionWarning) header.append(h('div', { class: 'ts-measure ts-hint', role: 'status', text: state.lib.versionWarning }));
   }
@@ -11673,6 +11746,10 @@ export function mount(container, api, context) {
     state.autoSend = null;
     themeObserver.disconnect();
     dockObserver?.disconnect();
+    setImmersive(false);
+    doc.removeEventListener('fullscreenchange', onFullscreenChange);
+    doc.removeEventListener('webkitfullscreenchange', onFullscreenChange);
+    if (nativeFull()) void (doc.exitFullscreen?.() ?? doc.webkitExitFullscreen?.())?.catch?.(() => {});
     schemeQuery?.removeEventListener?.('change', syncInk);
     doc.removeEventListener('visibilitychange', onVisibility);
     win.removeEventListener('focus', onReturn);

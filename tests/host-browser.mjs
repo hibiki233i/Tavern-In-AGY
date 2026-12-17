@@ -463,3 +463,40 @@ test('the dock can be dragged taller, keeps its height after a reload and return
   assert.ok(Math.abs(await height() - auto) <= 1);
   assert.equal(await page.evaluate(() => localStorage.getItem('tavern-studio:dock')), null);
 });
+
+test('on a phone without element full screen the reader covers the screen and its fields do not zoom', async t => {
+  const story = await rpc.create({json:JSON.stringify({data:{name:'渡口',first_mes:'hi'}})});
+  const context = await browser.newContext({viewport:{width:390,height:664},isMobile:true,hasTouch:true,deviceScaleFactor:2});
+  const page = await context.newPage();
+  const errors = [];
+  t.after(async () => {
+    await context.close();
+    assert.deepEqual(errors, []);
+  });
+  page.setDefaultTimeout(8000);
+  page.on('pageerror', error=>errors.push(error.message));
+  await page.route('**/*', route => route.request().url().startsWith(origin+'/') ? route.continue() : route.abort());
+  await page.addInitScript(id=>{
+    localStorage.setItem('tavern-studio:last-story',id);
+    // iPhone Safari: no element full screen.
+    delete Element.prototype.requestFullscreen;
+    delete Element.prototype.webkitRequestFullscreen;
+  },story.id);
+  await page.goto(origin+'/?sidebar');
+  // No director here: the dock offers to bind one, which brings up a text field.
+  await page.getByRole('button',{name:'绑定已有导演会话',exact:true}).tap();
+  const field = page.locator('.ts-dock .ts-field').first();
+  await field.waitFor();
+  // The sidebar sits somewhere inside the client's chrome, inside a transformed drawer.
+  await page.evaluate(() => { document.querySelector('main').style.cssText = 'height:50%;margin:90px 0 0 30px;transform:translateX(0)'; });
+  assert.equal(await field.evaluate(el => getComputedStyle(el).fontSize), '16px');
+  await page.getByRole('button',{name:'全屏',exact:true}).tap();
+  const box = await page.locator('.ts-root').boundingBox();
+  const seen = await page.evaluate(() => [visualViewport.offsetLeft, visualViewport.offsetTop,
+    Math.round(visualViewport.width), Math.round(visualViewport.height)]);
+  assert.deepEqual([box.x, box.y, Math.round(box.width), Math.round(box.height)], seen);
+  assert.equal(await page.getByRole('button',{name:'退出全屏',exact:true}).getAttribute('aria-pressed'),'true');
+  await page.getByRole('button',{name:'退出全屏',exact:true}).tap();
+  const back = await page.locator('.ts-root').boundingBox();
+  assert.deepEqual([Math.round(back.x), Math.round(back.y)], [30, 90]);
+});
