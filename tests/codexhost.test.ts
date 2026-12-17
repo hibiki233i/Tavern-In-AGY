@@ -4474,3 +4474,71 @@ it('guards preset parts, regex groups and variable scopes independently across p
   studio.importPreset({ name: 'P', json: '{"main_prompt":"test"}' });
   expect(() => studio.helperPreset({ ...studio.get(a), ...replace, name: 'P' })).toThrow(/重读/);
 });
+
+it('builds one bounded helper snapshot per transfer, isolates cursors and expires stale grants', async () => {
+  const { studio, ref } = await helperStory();
+  for (let i = 0; i < 4; i++) studio.saveHelper({ name: 'chunk' + i, content: 'x'.repeat(120000), enabled: true });
+  const key = studio.view(studio.get(ref)).helperKey!;
+  const start = { ...ref, key, expanded: true, offset: 0 };
+  const chunk = (p: Parameters<Studio['helperChunk']>[0] = start) => studio.helperChunk(p);
+  const builds = vi.spyOn(studio as any, 'buildHelperSnapshot');
+  const first = chunk(), second = chunk();
+  expect(first.total).toBeGreaterThan(4 * 192 * 1024);
+  expect(first.transferId).not.toBe(second.transferId);
+  const next = { ...start, offset: 192 * 1024, digest: first.digest, transferId: first.transferId };
+  for (const change of [{ digest: 'bad' }, { expanded: false }, { key: 'wrong' }, { offset: -1 },
+    { offset: first.total }, { offset: 1.5 }, { transferId: 'unknown' }])
+    expect(() => chunk({ ...next, ...change })).toThrow();
+  const bytes = [Buffer.from(first.data, 'base64')];
+  for (let offset = next.offset; offset < first.total; offset += 192 * 1024) {
+    const part = chunk({ ...next, offset });
+    expect(chunk({ ...next, offset, transferId: undefined }).data).toBe(part.data);
+    bytes.push(Buffer.from(part.data, 'base64'));
+  }
+  expect(builds).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(Buffer.concat(bytes).toString()).scripts).toHaveLength(4);
+  expect((studio as any).helperTransfers.size).toBe(0);
+  expect(() => chunk(next)).toThrow();
+  const pending = () => ({ ...next, transferId: chunk().transferId });
+  const aborted = pending();
+  expect(chunk({ ...aborted, offset: 0, abort: true }).data).toBe('');
+  expect(() => chunk(aborted)).toThrow();
+  const old = pending();
+  studio.savePersona({ name: 'other', description: '' });
+  expect(studio.get(ref).revision).toBe(ref.revision);
+  expect(() => chunk(old)).toThrow();
+  const changed = pending();
+  studio.saveHelper({ name: 'new', content: 'changed', enabled: false });
+  expect(() => chunk(changed)).toThrow();
+  vi.useFakeTimers();
+  const expired = pending();
+  vi.advanceTimersByTime(60001);
+  expect(() => chunk(expired)).toThrow();
+  const oldest = pending();
+  for (let i = 0; i < 8; i++) pending();
+  expect(() => chunk(oldest)).toThrow();
+  expect((studio as any).helperTransfers.size).toBe(8);
+  const closed = pending();
+  studio.configure({ ...ref, richBridgeEnabled: false });
+  expect((studio as any).helperTransfers.size).toBe(0);
+  expect(() => chunk(closed)).toThrow();
+});
+
+it('indexes long chats once for message storage and prunes deleted and rolled back keys', async () => {
+  const { studio, ref } = await helperStory({ directWrite: true });
+  const s = studio.get(ref);
+  s.floors = Array.from({ length: 500 }, (_, i) => ({ ...s.floors[0], index: i + 1, key: 'floor-' + i }));
+  s.helperMessageVars = Object.fromEntries(s.floors.map(f => [f.key + ':a', { n: f.index }]));
+  s.helperMessageVars.orphan = { n: -1 };
+  const passes = vi.spyOn(s.floors, 'forEach');
+  studio.helperStore({ ...ref, scope: 'message', messageId: 1000, value: { n: 777 } });
+  expect(passes).toHaveBeenCalledTimes(1);
+  passes.mockRestore();
+  const saved = studio.get(ref);
+  expect(saved.helperMessageVars!['floor-499:a']).toEqual({ n: 777 });
+  expect(Object.keys(saved.helperMessageVars!)).toHaveLength(500);
+  const deleted = studio.helperMessages({ ...saved, change: { op: 'delete', ids: [999, 1000] } });
+  expect(deleted.helperMessageVars!['floor-499:a']).toBeUndefined();
+  studio.rollback({ ...deleted, keepFloors: 1 });
+  expect(studio.get(ref).helperMessageVars).toEqual({ 'floor-0:a': { n: 1 } });
+});

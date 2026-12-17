@@ -1264,7 +1264,7 @@ function sandboxBridgeRelay() {
     + 'function text(v,n){return String(v==null?"":v).slice(0,n);}'
     + `function big(v){try{var s=JSON.stringify(v);if(typeof s!=="string"||s.length>${BRIDGE_RPC_CHARS})return;return JSON.parse(s);}catch(e){}}`
     + 'function pack(a,d){var v;'
-    + 'if(a==="rpc"){v=big({id:d.id,method:d.method,params:d.params});return v&&typeof v.method==="string"&&typeof v.id==="number"?v:null;}'
+    + 'if(a==="rpc"){v=big({id:d.id,method:d.method,params:d.params,sourceRevision:d.sourceRevision});return v&&typeof v.method==="string"&&typeof v.id==="number"?v:null;}'
     + 'if(a==="review")return clean({kind:d.kind,value:d.value,request:d.request,revision:d.revision});'
     + `if(a==="setInput")return{text:text(d.text,${BRIDGE_INPUT_CHARS * 2})};`
     + 'if(a==="selectGreeting"){v=Number(d.index);return v>=0&&v<1000&&Math.floor(v)===v?{index:v}:null;}'
@@ -1620,6 +1620,32 @@ export function mount(container, api, context) {
   let helperCallSeq = 0;
   let passive = null; // Variable-only loader when there are no resident scripts.
   let helperQueue = Promise.resolve();
+  const confirmations = [];
+  let confirming = false;
+  function pumpConfirmations() {
+    if (confirming || !confirmations.length) return;
+    const item = confirmations.shift();
+    win.clearTimeout(item.timer);
+    confirming = true;
+    const done = () => { confirming = false; pumpConfirmations(); };
+    try {
+      if (!item.slot || !currentHelper(item.slot) || item.revision !== state.story.revision) throw Error('助手已关闭或周目已更新。');
+      if (item.deadline <= Date.now()) throw Error('修改已过期。');
+      item.run(item.deadline).finally(done).then(item.resolve, item.reject);
+    } catch (error) { item.reject(error); done(); }
+  }
+  function confirmInOrder(slot, revision, run) {
+    if (confirmations.length >= 12) return Promise.reject(Error('等待确认的修改过多。'));
+    return new Promise((resolve, reject) => {
+      const item = { slot, revision, run, resolve, reject, deadline: Date.now() + 110000 };
+      confirmations.push(item);
+      item.timer = win.setTimeout(() => {
+        const index = confirmations.indexOf(item);
+        if (index >= 0) { confirmations.splice(index, 1); reject(Error('修改已过期。')); }
+      }, 110000);
+      pumpConfirmations();
+    });
+  }
   root.append(header, scroller, helperPanel, dock, sheet, deskLayer, live);
   container.replaceChildren(root);
   let reading = { ...READING_DEFAULT };
@@ -2368,7 +2394,9 @@ export function mount(container, api, context) {
   // The assistant lives outside the replaceable manuscript. A late chunk can never
   // attach to a different story, script set or grant.
   function stopAssistant() {
+    (resident ?? passive)?.abortTransfer?.();
     passive = null;
+    for (const item of confirmations.splice(0)) { win.clearTimeout(item.timer); item.reject(Error('助手已关闭。')); }
     proposal?.finish('助手已关闭。');
     for (const [id, waiting] of helperCalls) if (waiting.token === resident?.token) { helperCalls.delete(id); waiting.reject('助手已关闭。'); }
     if (resident) {
@@ -2470,20 +2498,33 @@ export function mount(container, api, context) {
   }
 
   async function loadAssistant(slot, story) {
-    let bytes, digest, offset = 0;
-    do {
-      const part = await invoke('helper.chunk', { id: story.id, revision: story.revision, key: story.helperKey,
-        expanded: slot.expanded, offset, ...(digest ? { digest } : {}) });
-      if (disposed || (resident ?? passive) !== slot || !bridgeOn(state.story) ||
-          state.story.revision !== slot.revision || assistantKey(state.story) !== slot.key) return;
-      if (part?.offset !== offset || !Number.isSafeInteger(part.total) || part.total < 1 || part.total > 16 * 1024 * 1024 ||
-          !part.digest || (bytes && (part.total !== bytes.length || part.digest !== digest))) throw Error('助手资源过大或分片不一致。');
-      digest = part.digest;
-      bytes ??= new Uint8Array(part.total);
-      const chunk = atob(part.data);
-      if (!chunk.length || chunk.length > 192 * 1024 || offset + chunk.length > bytes.length) throw Error('助手分片损坏。');
-      for (let i = 0; i < chunk.length; i++) bytes[offset++] = chunk.charCodeAt(i);
-    } while (offset < bytes.length);
+    let bytes, digest, transferId, offset = 0;
+    const request = { id: story.id, revision: story.revision, key: story.helperKey, expanded: slot.expanded };
+    const abort = () => {
+      delete slot.abortTransfer;
+      if (transferId) void Promise.resolve().then(() => invoke('helper.chunk',
+        { ...request, offset: 0, transferId, digest, abort: true })).catch(() => {});
+    };
+    try {
+      do {
+        const part = await invoke('helper.chunk', { ...request, offset, ...(digest ? { digest, transferId } : {}) });
+        if (!offset) {
+          transferId = part?.transferId;
+          digest = part?.digest;
+          slot.abortTransfer = abort;
+        }
+        if (disposed || (resident ?? passive) !== slot || !bridgeOn(state.story) ||
+            state.story.revision !== slot.revision || assistantKey(state.story) !== slot.key) return;
+        if (part?.offset !== offset || !Number.isSafeInteger(part.total) || part.total < 1 || part.total > 16 * 1024 * 1024 ||
+            !part.digest || (bytes && (part.total !== bytes.length || part.digest !== digest))) throw Error('助手资源过大或分片不一致。');
+        if (offset && transferId !== part.transferId) throw Error('助手传输已变更。');
+        bytes ??= new Uint8Array(part.total);
+        const chunk = atob(part.data);
+        if (!chunk.length || chunk.length > 192 * 1024 || offset + chunk.length > bytes.length) throw Error('助手分片损坏。');
+        for (let i = 0; i < chunk.length; i++) bytes[offset++] = chunk.charCodeAt(i);
+      } while (offset < bytes.length);
+      delete slot.abortTransfer;
+    } finally { slot.abortTransfer?.(); }
     const { scripts, versions, ...resources } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
     if (scripts.length !== story.helperScriptSummary.enabledCount) throw Error('助手清单已更新。');
     if (versions) slot.versions = new Map(Object.entries(versions));
@@ -2513,11 +2554,18 @@ export function mount(container, api, context) {
   // A review is a proposal, never a call-through. The reader owns the exact method,
   // the affected floor, the revision and both confirmation buttons.
   function reviewRequest({ token, payload }, frame, story) {
-    const { kind, value, request, revision } = payload;
+    const { request, revision } = payload;
     const reply = error => frame.contentWindow?.postMessage({ type: 'ts:review-result', token, request, error }, '*');
     if (!Number.isSafeInteger(request) || resident?.token !== token) return reply('请从常驻助手面板提交修改。');
-    if (proposal || held(story) || state.busy || bridgeBusy || revision !== story.revision) return reply('周目忙碌或已更新。');
     if (byteLength(JSON.stringify(payload)) > BRIDGE_VALUE_CHARS) return reply('修改超过 64 KiB。');
+    void confirmInOrder(resident, revision, deadline => new Promise(resolve => {
+      showReview(payload, state.story, deadline, error => { resolve(); reply(error); });
+    })).catch(error => reply(errorText(error)));
+  }
+
+  function showReview({ kind, value, revision }, story, deadline, reply) {
+    const token = resident.token;
+    if (proposal || held(story) || state.busy || bridgeBusy || revision !== story.revision) return reply('周目忙碌或已更新。');
     let title, method, extra, preview;
     if (kind === 'input' && typeof value === 'string' && value.trim() && value.length <= BRIDGE_INPUT_CHARS &&
         resident.input !== undefined && resident.input === draftBox.value) {
@@ -2558,7 +2606,7 @@ export function mount(container, api, context) {
       helperTitle.textContent = item.previous;
       reply(error);
     }, previous: helperTitle.textContent };
-    item.timer = win.setTimeout(() => item.finish('修改已过期。'), 110000);
+    item.timer = win.setTimeout(() => item.finish('修改已过期。'), deadline - Date.now());
     helperTitle.textContent = '酒馆助手 · 待确认 · ' + title;
     helperReview.replaceChildren(h('strong', { text: title }), h('pre', { text: preview }),
       h('button', { type: 'button', class: 'ts-mini', text: '拒绝修改', onclick: () => {
@@ -2566,6 +2614,7 @@ export function mount(container, api, context) {
       } }),
       h('button', { type: 'button', class: 'ts-mini', text: kind === 'input' ? '采用建议' : '确认写入', onclick: async () => {
         if (proposal !== item || item.saving) return;
+        if (Date.now() >= deadline) return item.finish('修改已过期。');
         const now = state.story;
         if (!bridgeOn(now) || now.id !== story.id || now.revision !== revision || held(now) ||
             state.busy || bridgeBusy || state.stateEdit || resident?.token !== token) return item.finish('周目已更新或正在编辑。');
@@ -2839,7 +2888,7 @@ export function mount(container, api, context) {
     });
   }
 
-  // One write at a time, each against the story as it is when its turn comes.
+  // Serialize backend writes. Recheck the caller and its captured revision inside the queue.
   function helperSerial(fn) {
     const run = helperQueue.then(fn, fn);
     helperQueue = run.catch(() => {});
@@ -2848,6 +2897,8 @@ export function mount(container, api, context) {
 
   // IDs are positional in the iframe, while the archive keys variables by stable floor identity.
   function rotateVariables(owner, { begin, middle, end }) {
+    // Identical text and empty variable tables can hide a positional change from statSync.
+    broadcastHelpers('ts:vars', { resetMessages: true });
     const old = objOf(owner.variables.message), next = {};
     for (const [id, value] of Object.entries(old)) {
       const n = Number(id);
@@ -2860,13 +2911,20 @@ export function mount(container, api, context) {
     }
   }
 
-  function helperSave(method, extra, slot, onSaved, reviewedRevision) {
+  function helperSave(method, extra, slot, onSaved, reviewedRevision, deadline) {
     return helperSerial(async () => {
+      if (deadline !== undefined && Date.now() >= deadline) throw Error('修改已过期。');
       const story = state.story;
       if (!story || !bridgeOn(story)) throw Error('本故事没有启用酒馆助手。');
-      if (slot && (slot.storyId !== story.id || bridgeFrames.get(slot.token) !== slot)) throw Error('这个脚本属于另一个故事，改动没有保存。');
+      if (slot && !currentHelper(slot)) throw Error('这个脚本属于另一个故事，改动没有保存。');
       if (held(story) || state.busy || state.stateEdit) throw Error('书房正忙，脚本的改动没有保存。');
-      if (reviewedRevision !== undefined && story.revision !== reviewedRevision) throw Error('周目已更新，请重新提交。');
+      // Only this frame's consecutive direct variable saves preserve positional targets.
+      const direct = method === 'helper.store' && !extra.reviewed && ['message','chat'].includes(extra.scope);
+      const chain = direct && slot?.variableReceipts;
+      const continuous = chain && chain.to === story.revision && Number.isSafeInteger(reviewedRevision) &&
+        reviewedRevision >= chain.from && reviewedRevision <= chain.to;
+      if (reviewedRevision !== undefined && story.revision !== reviewedRevision && !continuous)
+        throw Error('周目已更新，请重新提交。');
       const base = quietRevision?.id === story.id && quietRevision.to === story.revision ? quietRevision.from : story.revision;
       const before = displayKey(story);
       bridgeBusy = true;
@@ -2886,6 +2944,8 @@ export function mount(container, api, context) {
         if (view) {
           const quiet = displayKey(view) === before;
           if (applyView(view, seq)) {
+            if (direct && view.revision === story.revision + 1)
+              slot.variableReceipts = { from: continuous ? chain.from : story.revision, to: view.revision };
             if (quiet) quietRevision = { id: view.id, from: base, to: view.revision };
             // Keep the requesting frame alive for the reply and subsequent append. Only
             // accept the specific binding/variable change made by this write.
@@ -2912,7 +2972,7 @@ export function mount(container, api, context) {
   }
 
   // A write the story did not allow directly waits for the reader's own confirmation in the assistant panel.
-  function helperConfirm(token, title, detail) {
+  function helperConfirm(token, title, detail, deadline) {
     if (resident?.token !== token) return Promise.reject(Error('请在「酒馆助手权限」里允许脚本直接写入，或从常驻助手提交。'));
     if (proposal) return Promise.reject(Error('已有一项修改等待确认。'));
     return new Promise((resolve, reject) => {
@@ -2926,17 +2986,16 @@ export function mount(container, api, context) {
           if (error) reject(Error(error));
           else resolve(true);
         } };
-      item.timer = win.setTimeout(() => item.finish('修改已过期。'), 110000);
+      item.timer = win.setTimeout(() => item.finish('修改已过期。'), deadline - Date.now());
       helperTitle.textContent = '酒馆助手 · 待确认 · ' + title;
       helperPanel.open = true;
       helperReview.replaceChildren(h('strong', { text: title }), h('pre', { text: [...detail].slice(0, REVIEW_CHARS).join('') }),
         h('button', { type: 'button', class: 'ts-mini', text: '拒绝修改', onclick: () => item.finish('已拒绝修改。') }),
-        h('button', { type: 'button', class: 'ts-mini', text: '确认写入', onclick: () => item.finish() }));
+        h('button', { type: 'button', class: 'ts-mini', text: '确认写入', onclick: () => item.finish(Date.now() >= deadline ? '修改已过期。' : undefined) }));
     });
   }
 
-  const reviewedUnless = async (token, title, detail) =>
-    accessOf(state.story).directWrite ? {} : (await helperConfirm(token, title, detail), { reviewed: true });
+
 
   function messageTitle(change) {
     const c = objOf(change);
@@ -2960,18 +3019,30 @@ export function mount(container, api, context) {
     if (byteLength(JSON.stringify(payload)) > BRIDGE_RPC_CHARS) return;
     let result, error;
     try {
-      result = await helperDo(String(method), objOf(params), token, slot);
+      result = await helperDo(String(method), objOf(params), token, slot, payload.sourceRevision);
     } catch (failure) {
       error = errorText(failure);
     }
     if (Number.isSafeInteger(id) && id > 0 && currentHelper(slot)) postFrame(frame, token, 'ts:rpc-result', { id, result, error });
   }
 
-  async function helperDo(method, p, token, slot) {
+  async function helperDo(method, p, token, slot, sourceRevision) {
     const story = state.story;
     if (!slot || slot.token !== token || !currentHelper(slot)) throw Error('助手帧已失效。');
     const access = accessOf(story);
     const write = resourceWrite(slot, method, p);
+    const libraryStore = method === 'store' && ['global', 'character', 'script', 'extension'].includes(p.scope);
+    const review = (method === 'library' && p.op === 'scripts') || (!access.directWrite &&
+      (['messages', 'worldbook', 'preset', 'library'].includes(method) || (method === 'store' && !libraryStore)));
+    const revision = sourceRevision ?? story.revision;
+    if (!Number.isSafeInteger(revision) || revision > story.revision) throw Error('周目已更新，请重新提交。');
+    const run = deadline => performHelper(method, p, token, slot, story, access, write, revision, deadline);
+    return review ? confirmInOrder(slot, revision, run) : run();
+  }
+
+  async function performHelper(method, p, token, slot, story, access, write, revision, deadline) {
+    const reviewedUnless = async (token, title, detail) =>
+      access.directWrite ? {} : (await helperConfirm(token, title, detail, deadline), { reviewed: true });
     switch (method) {
       case 'emit':
         if (typeof p.name === 'string' && p.name.length <= 200) broadcastHelpers('ts:event', { name: p.name, args: list(p.args) }, token);
@@ -3040,7 +3111,7 @@ export function mount(container, api, context) {
         if (reviewing) {
           const detail = JSON.stringify(p.value, null, 2);
           if (!detail || detail.length > REVIEW_CHARS) throw Error('无法完整显示变量，改动没有保存。');
-          await helperConfirm(token, `替换${target}变量（未列出的普通变量将被删除）`, detail);
+          await helperConfirm(token, `替换${target}变量（未列出的普通变量将被删除）`, detail, deadline);
         }
         const extra = reviewing ? { reviewed: true } : {};
         const owner = resident ?? passive;
@@ -3058,13 +3129,13 @@ export function mount(container, api, context) {
           if (owner.variables) update(owner.variables);
           else (owner.pendingVariables ??= []).push(update);
           broadcastHelpers('ts:vars', { key, value }, token);
-        }, reviewing ? story.revision : undefined);
+        }, library ? undefined : revision, deadline);
         write.accept?.(saved);
         return reviewing ? { revision: viewIn(saved)?.revision ?? story.revision } : true;
       }
       case 'messages': {
         const extra = await reviewedUnless(token, messageTitle(p.change), JSON.stringify(p.change, null, 2));
-        await helperSave('helper.messages', { change: p.change, ...extra }, slot);
+        await helperSave('helper.messages', { change: p.change, ...extra }, slot, undefined, revision, deadline);
         return true;
       }
       case 'worldbook': {
@@ -3077,7 +3148,7 @@ export function mount(container, api, context) {
             return { name: entry.name, enabled: entry.enabled, strategy: { type: strategy.type, keys: strategy.keys, keys_secondary: strategy.keys_secondary },
               position: entry.position, content: entry.content };
           }), null, 2));
-        const result = await helperSave('helper.worldbook', { ...frameFields(p), ...extra, baseline: write.baseline }, slot);
+        const result = await helperSave('helper.worldbook', { ...frameFields(p), ...extra, baseline: write.baseline }, slot, undefined, revision, deadline);
         write.accept?.(result);
         if (op === 'append') return { uids: list(result?.uids) };
         return true;
@@ -3088,7 +3159,7 @@ export function mount(container, api, context) {
           : op === 'rename' ? `把预设「${str(p.name)}」改名为「${str(p.newName)}」`
           : `${op === 'create' ? '新建' : '改写'}预设「${str(p.name)}」`;
         const extra = await reviewedUnless(token, title, JSON.stringify(p.preset ?? { name: p.name }, null, 2));
-        const result = await helperSave('helper.preset', { ...frameFields(p), ...extra, baseline: write.baseline }, slot);
+        const result = await helperSave('helper.preset', { ...frameFields(p), ...extra, baseline: write.baseline }, slot, undefined, revision, deadline);
         write.accept?.(result);
         return true;
       }
@@ -3120,9 +3191,9 @@ export function mount(container, api, context) {
         // A script that rewrites the script library could widen its own reach: always the player's call,
         // and only when the whole of what it writes fits on the review panel.
         if (op === 'scripts' && [...detail].length > REVIEW_CHARS) throw Error('脚本内容太长，无法完整显示供确认，改动没有保存。');
-        const extra = op === 'scripts' ? (await helperConfirm(token, titles[op], detail), { reviewed: true })
+        const extra = op === 'scripts' ? (await helperConfirm(token, titles[op], detail, deadline), { reviewed: true })
           : await reviewedUnless(token, titles[op], detail);
-        const result = await helperSave('helper.library', { ...fields, ...extra, baseline: write.baseline }, slot);
+        const result = await helperSave('helper.library', { ...fields, ...extra, baseline: write.baseline }, slot, undefined, revision, deadline);
         write.accept?.(result);
         return { stored: true, ...(op === 'chatBook' && { created: result?.created === true }),
           ...(typeof objOf(result).name === 'string' && { name: result.name }) };
@@ -3145,7 +3216,7 @@ export function mount(container, api, context) {
   function currentHelper(slot) {
     return !disposed && bridgeOn(state.story) && slot.storyId === state.story.id &&
       bridgeFrames.get(slot.token) === slot && sandboxFrames.has(slot.token) &&
-      (!slot.resident || (resident === slot && slot.key === assistantKey(state.story)));
+      (slot.resident ? resident === slot && slot.key === assistantKey(state.story) : slot.variableKey === variableKey(state.story));
   }
 
   function forgetFrame(token) {

@@ -559,3 +559,46 @@ it('checks the actual helper cache against the reader snapshot across two playth
     expect(studio.getLorebook(book).entries).toHaveLength(2);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+it('cancels both direct and reviewed positional drafts on reorder, rollback or replacement', async () => {
+  vi.useFakeTimers();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    for (const directWrite of [true, false]) {
+      const { api, receive, rpcs, snapshot } = opened({ directWrite });
+      const edit = () => api.replaceVariables({ note: 'draft' }, { type: 'message', message_id: 3 });
+      edit();
+      const messages = snapshot.messages.map(m => ({ ...m, message: 'changed' + m.message_id }));
+      receive({ type: 'tavern:statSync', payload: { ...snapshot, revision: 3, messages } });
+      await vi.advanceTimersByTimeAsync(250);
+      edit();
+      receive({ type: 'ts:vars', payload: { key: 'message:3', value: { note: 'other' } } });
+      await vi.advanceTimersByTimeAsync(250);
+      edit();
+      receive({ type: 'tavern:statSync', payload: { ...snapshot, revision: 4, messages: messages.slice(0, 1) } });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(rpcs()).toEqual([]);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/已取消/));
+    }
+  } finally { warn.mockRestore(); }
+});
+
+it('keeps the edit revision through direct debounce even for identical message text', async () => {
+  vi.useFakeTimers();
+  const { api, receive, snapshot, rpcs, answer } = opened({ directWrite: true });
+  api.replaceVariables({ n: 1 }, { type: 'message', message_id: 3 });
+  receive({ type: 'tavern:statSync', payload: { ...snapshot, revision: 3 } });
+  await vi.advanceTimersByTimeAsync(201);
+  expect(rpcs()[0]).toMatchObject({ sourceRevision: 2, params: { messageId: 3, value: { n: 1 } } });
+  answer(1, true);
+});
+
+it('rejects an async message updater that resumes after an identical-text rotation', async () => {
+  vi.useFakeTimers();
+  const { api, receive, rpcs } = opened({ directWrite: true });
+  const edit = api.updateVariablesWith(async () => ({ n: 9 }), { type: 'message', message_id: 4 });
+  receive({ type: 'ts:vars', payload: { resetMessages: true } });
+  await expect(edit).rejects.toThrow(/已更新/);
+  await vi.advanceTimersByTimeAsync(300);
+  expect(rpcs()).toEqual([]);
+});

@@ -526,8 +526,8 @@ function helperView(s: Story, data: Library, preset: Preset | null) {
     helperPresetName: preset?.name ?? '' };
 }
 
-function retainedMessageVars(s: Story, floors: Floor[]) {
-  const keys = new Set(messageRefs({ floors }).map(r => r.key));
+function retainedMessageVars(s: Story, floors: Floor[], refs = messageRefs({ floors })) {
+  const keys = new Set(refs.map(r => r.key));
   return Object.fromEntries(Object.entries(s.helperMessageVars ?? {}).filter(([key]) => keys.has(key)));
 }
 
@@ -594,6 +594,7 @@ export class Studio {
       .map(x => x.cardId === base.cardId ? { ...x, card: withAvatar(x.card) } : x)];
     writeJson(this.file, next);
     this.stories = next;
+    this.pruneHelperTransfers();
     return story;
   }
   private savePersonaAvatar(personaId: string, avatar: string | undefined) {
@@ -608,6 +609,7 @@ export class Studio {
     const next = [story, ...this.stories.filter(s => s.id !== story.id)];
     writeJson(this.file, next);
     this.stories = next;
+    this.pruneHelperTransfers();
     return story;
   }
   list(stories = this.stories) {
@@ -856,9 +858,69 @@ export class Studio {
   testExternalModels(p: ModelOverrides = {}) {
     return testExternalModels(this.data.externalApi, readApiKey(this.dir), p, this.proxy);
   }
-  helperChunk(p: Revision & { key: string; offset: number; expanded?: boolean; digest?: string }) {
+  // Story and library writes replace their objects. Drop snapshots on publication,
+  // including library-only edits that leave the requesting story revision unchanged.
+  private readonly helperTransfers = new Map<string, {
+    story: Story; expanded: boolean; key: string; bytes: Buffer; digest: string;
+    next: number; timer: NodeJS.Timeout;
+  }>();
+  private dropHelperTransfer(id: string) {
+    clearTimeout(this.helperTransfers.get(id)?.timer);
+    this.helperTransfers.delete(id);
+  }
+  private pruneHelperTransfers(all = false) {
+    for (const [id, t] of this.helperTransfers)
+      if (all || !this.stories.includes(t.story)) this.dropHelperTransfer(id);
+  }
+  helperChunk(p: Revision & { key: string; offset: number; expanded?: boolean; digest?: string; transferId?: string; abort?: boolean }) {
     const s = this.get(p);
-    if (!s.richDisplayEnabled || !s.richBridgeEnabled || s.revision !== p.revision) throw Error('助手已关闭或周目已更新，请刷新。');
+    if (!bridged(s) || s.revision !== p.revision) throw Error('助手已关闭或周目已更新，请刷新。');
+    const { offset, key } = p, expanded = p.expanded === true;
+    const invalid = () => Error('助手分片无效或资源已更新，请刷新。');
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= 16 * 1024 * 1024) throw invalid();
+    const pool = this.helperTransfers;
+    if (p.abort === true) {
+      const t = p.transferId && pool.get(p.transferId);
+      if (!t || t.story !== s || t.key !== key || t.expanded !== expanded || t.digest !== p.digest) throw invalid();
+      this.dropHelperTransfer(p.transferId!);
+      return { transferId: p.transferId, digest: t.digest, total: t.bytes.length, offset, data: '' };
+    }
+    // Old readers echo only the digest. Independent cursors allow identical concurrent downloads.
+    let transferId = p.transferId;
+    if (offset && transferId === undefined) {
+      transferId = [...pool].find(([, t]) => t.story === s && t.key === key && t.expanded === expanded &&
+        t.digest === p.digest && t.next === offset)?.[0];
+    }
+    let snapshot;
+    if (offset) {
+      const t = transferId && pool.get(transferId);
+      if (!t || t.story !== s || t.key !== key || t.expanded !== expanded || t.digest !== p.digest ||
+          t.next !== offset || offset >= t.bytes.length) throw invalid();
+      snapshot = t;
+    } else {
+      transferId = randomUUID();
+      snapshot = this.buildHelperSnapshot(s, p);
+    }
+    const { bytes, digest } = snapshot;
+    const chunk = bytes.subarray(offset, offset + 192 * 1024);
+    const next = offset + chunk.length;
+    if (next === bytes.length) this.dropHelperTransfer(transferId!);
+    else if (offset) pool.get(transferId!)!.next = next;
+    else {
+      let size = bytes.length;
+      for (const t of pool.values()) size += t.bytes.length;
+      for (const [id, t] of pool) {
+        if (pool.size < 8 && size <= 32 * 1024 * 1024) break;
+        size -= t.bytes.length;
+        this.dropHelperTransfer(id);
+      }
+      const timer = setTimeout(() => this.dropHelperTransfer(transferId!), 60000);
+      timer.unref();
+      pool.set(transferId!, { story: s, key, expanded, bytes, digest, next, timer });
+    }
+    return { transferId, digest, total: bytes.length, offset, data: chunk.toString('base64') };
+  }
+  private buildHelperSnapshot(s: Story, p: { key: string; expanded?: boolean }) {
     const { preset, books } = resources(s, this.data);
     const bundle = helperPackage(s, this.data, preset, p.expanded === true);
     const versions: Record<string, string> = {};
@@ -884,12 +946,8 @@ export class Studio {
     }
     if (helperDigest(bundle.scripts) !== p.key) throw Error('脚本已更新，请刷新。');
     const bytes = Buffer.from(JSON.stringify({ ...bundle, versions }));
-    const digest = createHash('sha256').update(bytes).digest('hex');
-    const { offset } = p;
-    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= bytes.length || (offset && digest !== p.digest))
-      throw Error('助手分片无效或资源已更新，请刷新。');
-    const chunk = bytes.subarray(offset, offset + 192 * 1024);
-    return { digest, total: bytes.length, offset, data: chunk.toString('base64') };
+    if (bytes.length > 16 * 1024 * 1024) throw Error('助手资源超过 16 MiB。');
+    return { bytes, digest: createHash('sha256').update(bytes).digest('hex') };
   }
 
   helperList() { return { helperScripts: this.data.helperScripts }; }
@@ -955,10 +1013,12 @@ export class Studio {
       if (stories.some((s, i) => s !== this.stories[i])) {
         writeJson(this.file, stories);
         this.stories = stories;
+        this.pruneHelperTransfers();
       }
     }
     writeJson(this.libraryFile, data);
     this.data = data;
+    this.pruneHelperTransfers(true);
   }
   importPreset({ json, name }: Import, withScripts = true) {
     const raw = JSON.parse(json);
@@ -1390,11 +1450,11 @@ export class Studio {
       return this.save(next);
     }
     if (p.scope !== 'message') throw Error('变量作用域无效。');
-    const ref = messageRefs(s).find(r => r.id === p.messageId);
+    const refs = messageRefs(s);
+    const ref = refs.find(r => r.id === p.messageId);
     if (!ref) throw Error('消息不存在。');
     const { stat_data, ...rest } = value;
-    const vars = { ...s.helperMessageVars };
-    for (const key of Object.keys(vars)) if (!messageRefs(s).some(r => r.key === key)) delete vars[key];
+    const vars = retainedMessageVars(s, s.floors, refs);
     if (Object.keys(rest).length) vars[ref.key] = rest;
     else delete vars[ref.key];
     if (Buffer.byteLength(JSON.stringify(vars)) > 1024 * 1024) throw Error('消息变量合计超过 1 MiB。');
@@ -1896,6 +1956,7 @@ export class Studio {
     const response = checkedResponse({ deletedId: s.id, stories: this.list(next) });
     writeJson(this.file, next);
     this.stories = next;
+    this.pruneHelperTransfers();
     if (this.data.favoriteCardIds?.includes(s.cardId) && !next.some(x => x.cardId === s.cardId)) {
       const favoriteCardIds = this.data.favoriteCardIds.filter(id => id !== s.cardId);
       try { this.updateLibrary({ favoriteCardIds }); }

@@ -171,12 +171,12 @@ export function startHelper(initial, resources, scripts, resident = true) {
   // ---------- calls to the reader, through the shell. The reader checks each against the story's switches.
   const calls = new Map();
   let callSequence = 0;
-  function rpc(method, params = {}, timeout = 130000) {
+  function rpc(method, params = {}, timeout = 130000, sourceRevision = method === 'messages' ? s.revision : undefined) {
     const id = ++callSequence;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { calls.delete(id); reject(Error('酒馆助手请求没有得到回应。')); }, timeout);
       calls.set(id, (error, result) => { clearTimeout(timer); calls.delete(id); error ? reject(Error(error)) : resolve(result); });
-      shell.postMessage({ type: 'ts:bridge-act', action: 'rpc', payload: { id, method, params: plain(params) } }, '*');
+      shell.postMessage({ type: 'ts:bridge-act', action: 'rpc', payload: { id, method, params: plain(params), ...(sourceRevision !== undefined && { sourceRevision }) } }, '*');
     });
   }
   const tell = (method, params) =>
@@ -201,16 +201,17 @@ export function startHelper(initial, resources, scripts, resident = true) {
   for (const [id, value] of Object.entries(table(stored.extension))) persisted.set('extension:' + id, table(value));
   for (const [id, value] of Object.entries(table(stored.script))) persisted.set('script:' + id, table(value));
   let messageVars = table(stored.message);
+  let messageEpoch = 0;
   const scopes = new Map();
   const flushes = new Map();
-  function save(key, value = readScope(key), revision) {
+  function save(key, value = readScope(key), revision, sourceRevision = s.revision) {
     const at = key.indexOf(':');
     const scope = at < 0 ? key : key.slice(0, at), rest = at < 0 ? undefined : key.slice(at + 1);
     const params = { scope, value, revision };
     if (scope === 'character') params.scopeId = s.cardId;
     else if (scope === 'script' || scope === 'extension') params.scopeId = rest;
     else if (scope === 'message') params.messageId = Number(rest);
-    return rpc('store', params);
+    return rpc('store', params, 130000, revision ?? sourceRevision);
   }
   // The reader has one confirmation panel. Snapshot each replacement before
   // showing it, and advance queued revisions only on our own acknowledged save.
@@ -235,6 +236,21 @@ export function startHelper(initial, resources, scripts, resident = true) {
         } catch (error) { report(error); }
       }
     } finally { reviewing = undefined; }
+  }
+  function cancelDraft(key) {
+    const item = reviews.get(key) ?? flushes.get(key);
+    if (item) {
+      clearTimeout(item.timer);
+      reviews.delete(key);
+      flushes.delete(key);
+      report('周目或变量已更新，待保存的修改已取消。');
+    }
+    scopes.delete(key);
+  }
+  function cancelMessageDrafts() {
+    messageEpoch++;
+    for (const key of new Set([...scopes.keys(), ...reviews.keys(), ...flushes.keys()]))
+      if (key.startsWith('message:')) cancelDraft(key);
   }
   function persist(key, previous) {
     if (!isLibraryKey(key) && !access().directWrite) {
@@ -263,9 +279,13 @@ export function startHelper(initial, resources, scripts, resident = true) {
       return;
     }
     if (!isLibraryKey(key) && key !== 'chat' && key !== 'preset' && !key.startsWith('message:')) return;
-    let flush = flushes.get(key);
-    if (!flush) flushes.set(key, flush = lodash.debounce(() => save(key).catch(report), 200));
-    flush();
+    clearTimeout(flushes.get(key)?.timer);
+    const value = readScope(key), revision = s.revision;
+    const timer = setTimeout(() => {
+      flushes.delete(key);
+      save(key, value, undefined, revision).catch(report);
+    }, 200);
+    flushes.set(key, { timer });
   }
   function chatValue() {
     const keys = new Set(Array.isArray(s.jsonKeys) ? s.jsonKeys : []);
@@ -394,9 +414,15 @@ export function startHelper(initial, resources, scripts, resident = true) {
     }
     function updateVariablesWith(fn, option) {
       const key = keyOf(option, id);
-      const check = unchanged(persisted, key);
-      return resolveUpdate(fn(getVariables(option)), value => {
+      const local = key === 'chat' || key === 'combined' || key.startsWith('message:');
+      const check = unchanged(local ? scopes : persisted, key);
+      const revision = s.revision, epoch = messageEpoch;
+      const before = getVariables(option);
+      const original = local && copy(before);
+      return resolveUpdate(fn(before), value => {
         check();
+        if (keyOf(option, id) !== key || (local && (revision !== s.revision || epoch !== messageEpoch ||
+            !same(original, getVariables(option))))) throw Error('周目或变量已更新，请重新读取后再保存。');
         replaceVariables(value, option);
         return copy(value);
       });
@@ -1313,6 +1339,8 @@ export function startHelper(initial, resources, scripts, resident = true) {
       if (opt.type !== 'message' || normalize(opt.message_id) !== last()) throw Error('只可提交最新消息的状态。');
       if (!access().directWrite) return review('state', value.stat_data);
       const key = 'message:' + last();
+      clearTimeout(flushes.get(key)?.timer);
+      flushes.delete(key);
       scopes.set(key, { ...readScope(key), stat_data: copy(value.stat_data) });
       await save(key);
     },
@@ -1357,9 +1385,10 @@ export function startHelper(initial, resources, scripts, resident = true) {
       return;
     }
     if (type === 'ts:vars') {
+      if (next?.resetMessages === true) return cancelMessageDrafts();
       if (!next || typeof next.key !== 'string') return;
+      cancelDraft(next.key);
       if (next.key.startsWith('message:')) {
-        scopes.delete(next.key);
         messageVars = { ...messageVars, [next.key.slice(8)]: table(next.value) };
       } else persisted.set(next.key, table(next.value));
       return;
@@ -1367,9 +1396,9 @@ export function startHelper(initial, resources, scripts, resident = true) {
     if (type !== 'tavern:statSync' || !next || next.storyId !== s.storyId || same(next, s)) return;
     const prev = s, before = last();
     s = next;
+    if (!same(prev.messages, s.messages)) cancelMessageDrafts();
     if (!same(prev.chatVariables, s.chatVariables) || !same(prev.jsonKeys, s.jsonKeys)) {
-      flushes.get('chat')?.cancel();
-      scopes.delete('chat');
+      cancelDraft('chat');
     }
     if (!same(prev.statData, s.statData) || before !== last()) scopes.delete('message:' + last());
     if (last() < before) {

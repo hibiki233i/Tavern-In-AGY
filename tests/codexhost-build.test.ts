@@ -585,3 +585,56 @@ it('keeps the reader baseline through review and rejects forged versions after a
     }
   `);
 });
+
+it('queues both review paths and never carries direct variable receipts over a rotation or reload', async () => {
+  await runReaderProbe(`
+    await rpc['helper.save']({name:'test',content:'//test',enabled:true});
+    const story = await rpc['story.configure']({
+      ...await rpc.create({json:JSON.stringify({name:'A',first_mes:'hi'})}),
+      richDisplayEnabled:true,richBridgeEnabled:true,helperAccess:{directWrite:true}
+    });
+    const o = mount({...el(),ownerDocument:doc},{backend:{invoke:(k,p)=>rpc[k](p)}});
+    Object.assign(o.state,{story,view:'reader',loading:false});
+    o.syncAssistant();
+    await tick();
+    await callFrame(o,'messages',{change:{op:'create',messages:['u','a','u','a'].map((message,i) =>
+      ({message,role:i%2?'assistant':'user'}))}});
+    const old = o.resident, revision = o.state.story.revision;
+    const save = n => o.helperDo('store',{scope:'message',messageId:4,value:{n}},old.token,old,revision);
+    await Promise.all([save(1),save(2)]);
+    assert.equal(o.resident.variables.message[4].n,2);
+    const move = callFrame(o,'messages',{change:{op:'rotate',begin:1,middle:3,end:5}});
+    await tick();
+    await move;
+    await assert.rejects(save(3),/更新/);
+    assert.deepEqual(o.resident.variables.message,{2:{n:2}});
+    o.state.story = await rpc['story.configure']({id:story.id,revision:o.state.story.revision,helperAccess:{directWrite:false}});
+    o.syncAssistant();
+    await tick();
+    await assert.rejects(save(4),/失效/);
+    const store = () => callFrame(o,'store',{scope:'message',messageId:4,value:{n:5},revision:o.state.story.revision});
+    const first = store();
+    o.reviewRequest({token:o.resident.token,payload:{kind:'chat',request:7,revision:o.state.story.revision,value:{n:1}}},
+      o.resident.frame,o.state.story);
+    const third = store();
+    assert.match(o.helperTitle.textContent,/消息 #4/);
+    o.proposal.finish('拒绝');
+    await assert.rejects(first,/拒绝/);
+    assert.match(o.helperTitle.textContent,/聊天变量/);
+    o.proposal.finish('修改已过期。');
+    await tick();
+    assert.match(o.helperTitle.textContent,/消息 #4/);
+    const stale = store();
+    o.proposal.finish();
+    await third;
+    await assert.rejects(stale,/更新/);
+    assert.equal(o.proposal,null);
+    const closing = [store(),store()].map(p=>assert.rejects(p,/关闭/));
+    o.startAssistant(false);
+    await Promise.all(closing);
+    await tick();
+    const retry = store();
+    o.proposal.finish();
+    await retry;
+  `);
+});
