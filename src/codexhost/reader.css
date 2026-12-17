@@ -23,6 +23,7 @@
   --ts-gamboge: #d9ae48;
   --ts-azurite: #74a0c9;
   --ts-malachite: #66b093;
+  --ts-amethyst: #ad94d6;
   --ts-cinnabar: #e07259;
   --ts-on-pigment: #1d1b17;
   --ts-wash: rgba(238, 230, 215, 0.045);
@@ -64,6 +65,7 @@
   --ts-gamboge: #7c5a07;
   --ts-azurite: #2b5c8a;
   --ts-malachite: #216f57;
+  --ts-amethyst: #6b4a94;
   --ts-cinnabar: #ab3d28;
   --ts-on-pigment: #f4f5f0;
   --ts-wash: rgba(20, 18, 14, 0.04);
@@ -79,6 +81,7 @@
 .ts-root [data-hand="claude-code"] { --hand: var(--ts-gamboge); }
 .ts-root [data-hand="antigravity"] { --hand: var(--ts-azurite); }
 .ts-root [data-hand="codex"] { --hand: var(--ts-malachite); }
+.ts-root [data-hand="gemini-app"] { --hand: var(--ts-amethyst); }
 .ts-root [data-hand="card"] { --hand: var(--ts-card); }
 .ts-root [data-hand="imported"] { --hand: var(--ts-ink-muted); }
 

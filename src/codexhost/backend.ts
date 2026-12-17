@@ -34,7 +34,9 @@ import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrar
   IMAGE_DEFAULTS, IMAGE_HARNESSES, normalizeImageSettings, type ImageTarget,
   type Card, type Candidate, type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig,
   CONTEXT_LIMITS, SUMMARY_PROMPT_BYTES, UNKNOWN_TAG_MODES, STORY_DEFAULT_KEYS, type NewStoryDefaults,
-  BACKGROUND_DEFAULTS, BACKGROUND_TIER_DEFAULT } from './store.js';
+  BACKGROUND_DEFAULTS, BACKGROUND_TIER_DEFAULT, GEMINI_APP, THREAD_HARNESSES, isThreadHarness, type ThreadHarness } from './store.js';
+import { armRequest, axFailure, GEMINI_FILES, GEMINI_MESSAGE_RESERVE, GEMINI_REQUEST, GeminiApp, geminiMessage,
+  geminiOutcome, geminiTitle, newNonce, SENT_STAGES } from './gemini.js';
 import { applyMessageOp, chatParts, chatVariablesFrom, generationTask, helperAccessOf, loreEntryFrom, messageRefs,
   plainVariables, presetPromptFrom, protectedChat, storeLibraryVariables, type ChatPart, type MessageOp } from './helper-host.js';
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
@@ -138,6 +140,8 @@ type Ref = { id: string };
 const IPC_LIMIT = 2 * 1024 * 1024;
 const REPLY_LIMIT = 256 * 1024;
 const NO_SUBAGENT_OUTPUT = '原生子代理未产出正文文件，未写入。请打开导演会话查看或放弃本轮。';
+/** How long a sent Gemini Task may take before the reader stops waiting quietly. */
+const GEMINI_WAIT_MS = 20 * 60 * 1000;
 const DRAFT_BLOCKED = '当前有待处理草稿，请先提交或放弃。';
 const TRANSFER_LIMIT = 1.5 * 1024 * 1024;
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
@@ -231,10 +235,17 @@ function modelsFor(reply: Reply) {
   });
 }
 
+/** Any engine a floor can be written by, Gemini App included. */
 function target(h: string): Harness {
   const match = harnesses.find(item=>item===h);
   if (!match) throw Error('不支持此后端。');
   return match;
+}
+/** An engine with CodexHost threads: directors, bindings, models and delegated work. */
+function threadTarget(h: string): ThreadHarness {
+  if (h === GEMINI_APP) throw Error('Gemini App 只能写正文，不能用作导演、绑定会话或设置模型。');
+  if (!isThreadHarness(h)) throw Error('不支持此后端。');
+  return h;
 }
 function localThreadId(raw?: string): string {
   const ref = typeof raw === 'string' ? raw.trim() : '';
@@ -546,11 +557,14 @@ export class Studio {
   private readonly externalRuns = new ExternalRuns();
   /** Finished helper generations, until the reader collects them. Never written to disk. */
   private readonly helperResults = new Map<string, { id: string; request: string; text: string; claimHash?: string }>();
+  /** v0.11: the Gemini App writer's bridge, MCP config and AX helper. */
+  readonly gemini: GeminiApp;
   constructor(private readonly dir: string, private run: Runner = cli(), private codexhostDir?: string,
-    private proxy: ProxyFn = proxyChatApi) {
+    private proxy: ProxyFn = proxyChatApi, gemini?: GeminiApp) {
     mkdirSync(dir,{recursive:true});
     this.workspaceDir = resolve(dir, 'workspace');
     this.handoffDir = resolve(dir, 'handoff');
+    this.gemini = gemini ?? new GeminiApp(dir, this.handoffDir);
     this.images = new ImageStore(join(dir, 'images'));
     // Inside the workspace a delegated image agent works in, so its sandbox lets it write there.
     this.inboxDir = join(this.workspaceDir, 'images-inbox');
@@ -724,7 +738,7 @@ export class Studio {
     if (v.writers !== undefined) {
       const writers = { ...this.data.writerDefaults };
       for (const [h, config] of Object.entries(record(v.writers))) {
-        const key = target(h);
+        const key = threadTarget(h);
         const next = config === null ? {} : picked(config);
         if (next.model || next.thinking) writers[key] = next;
         else delete writers[key];
@@ -736,13 +750,13 @@ export class Studio {
       else {
         const d = record(v.director);
         if (typeof d.harness !== 'string') throw Error('导演后端无效。');
-        changes.directorDefault = { harness: target(d.harness), ...picked(d) };
+        changes.directorDefault = { harness: threadTarget(d.harness), ...picked(d) };
       }
     }
     if (v.background !== undefined) {
       const background = { ...this.data.backgroundModels };
       for (const [h, config] of Object.entries(record(v.background))) {
-        const key = target(h);
+        const key = threadTarget(h);
         const next = config === null ? {} : picked(config);
         if (next.model || next.thinking) background[key] = next;
         else delete background[key];
@@ -767,7 +781,7 @@ export class Studio {
     } };
   }
   // Background jobs: the model set in 通用设定, else the built-in one, else the director's own.
-  private backgroundModel(harness: Harness, director: { model?: string; thinking?: string }) {
+  private backgroundModel(harness: ThreadHarness, director: { model?: string; thinking?: string }) {
     const saved = this.data.backgroundModels[harness], builtIn = BACKGROUND_DEFAULTS[harness];
     return { model: saved?.model ?? builtIn?.model ?? director.model, thinking: saved?.thinking ?? builtIn?.thinking ?? director.thinking };
   }
@@ -787,7 +801,7 @@ export class Studio {
       // The CLI may have started the thread even if its caller timed out. Never
       // guess from a title or recency, or overwrite another page's binding.
       if (previous?.thread !== p.previousThread) return this.directorStatus();
-      const harness = target(p.harness ?? this.directorDefault().harness);
+      const harness = threadTarget(p.harness ?? this.directorDefault().harness);
       const list = await run(['thread', 'list', '--ref', ref, '--limit', '10']);
       const matches = list.threads?.filter(t => t.title === '酒馆导演' && t.harnessId === harness &&
         (t.status === 'completed' || t.status === 'running')) ?? [];
@@ -806,7 +820,7 @@ export class Studio {
     if (p.mode === 'create') {
       privateDir(this.workspaceDir);
       const fallback = this.directorDefault();
-      const harness = target(p.harness ?? fallback.harness);
+      const harness = threadTarget(p.harness ?? fallback.harness);
       if (harness === fallback.harness) {
         if (fallback.model) config.model ??= fallback.model;
         if (fallback.thinking) config.thinking ??= fallback.thinking;
@@ -827,7 +841,7 @@ export class Studio {
     } else {
       const thread = localThreadId(p.thread);
       const reply = await run(['thread', 'read', thread]);
-      const harness = target(p.harness ?? reply.harnessId ?? '');
+      const harness = threadTarget(p.harness ?? reply.harnessId ?? '');
       check(reply, harness, thread);
       this.updateLibrary({ director: { thread, harness, ...config, createdAt: Date.now() } });
     }
@@ -1143,14 +1157,24 @@ export class Studio {
   }
   async catalog() {
     const run = rpcRunner(this.run);
-    const results = await Promise.allSettled(harnesses.map(h => run(['harness', 'inspect', h])));
-    return { harnesses: harnesses.map((id, i) => {
+    const results = await Promise.allSettled(THREAD_HARNESSES.map(h => run(['harness', 'inspect', h])));
+    const threads: { id: Harness; ready: boolean; models: ReturnType<typeof modelsFor> }[] = THREAD_HARNESSES.map((id, i) => {
       const result = results[i];
       const reply = result.status === 'fulfilled' ? result.value : undefined;
       if (!reply || (reply.harnessId && reply.harnessId !== id)) return { id, ready: false, models: [] };
       return { id, ready: reply.inspection?.status === 'ready', models: modelsFor(reply) };
-    }) };
+    });
+    // Gemini picks its model in its own window; ready means the bridge and the helper are installed.
+    return { harnesses: [...threads, { id: GEMINI_APP, ready: this.gemini.ready(), models: [] }] };
   }
+  geminiStatus() { return this.gemini.status(); }
+  geminiSetup(p: { nodePath?: unknown } = {}) {
+    const nodePath = record(p).nodePath;
+    if (nodePath !== undefined && typeof nodePath !== 'string') throw Error('Node 路径无效。');
+    privateDir(this.handoffDir);
+    return this.gemini.install({ nodePath: nodePath?.trim() });
+  }
+  geminiProbe() { return this.gemini.probe(); }
   async available() {
     return (await this.catalog()).harnesses.filter(h => h.ready).map(h => h.id);
   }
@@ -1237,7 +1261,7 @@ export class Studio {
       if (!p.writerModels || typeof p.writerModels !== 'object' || Array.isArray(p.writerModels))
         throw Error('写手模型配置无效。');
       next.writerModels = {};
-      for (const [h, config] of Object.entries(p.writerModels)) next.writerModels[target(h)] = writerConfig(config);
+      for (const [h, config] of Object.entries(p.writerModels)) next.writerModels[threadTarget(h)] = writerConfig(config);
     }
     if (p.sensitiveFilterConfig !== undefined) next.sensitiveFilterConfig = editors.filterConfig(s, p.sensitiveFilterConfig);
     if (p.promptPaddingConfig !== undefined) next.promptPaddingConfig = editors.paddingConfig(s, p.promptPaddingConfig);
@@ -2068,18 +2092,20 @@ export class Studio {
   // the role instructions that may be written in front of it. A bound thread keeps the short window.
   private writerBudget(s: Story, p: Dispatch) {
     if (!(p.dispatchMode === 'director' || (!p.thread && s.dispatchMode === 'director'))) return {};
-    const inline = (p.directorMode ?? s.directorMode) === 'subagent';
+    // Gemini gets the role instructions inline and the message's own frame around the task.
+    const gemini = p.harness === GEMINI_APP;
+    const inline = gemini || (p.directorMode ?? s.directorMode) === 'subagent';
     const writerRole = p.writerRole ?? s.writerRole ?? 'story-writer';
-    let reserve = 0;
+    let reserve = gemini ? GEMINI_MESSAGE_RESERVE : 0;
     if (inline || writerRole === 'story-writer') {
-      try { reserve = Buffer.byteLength(readRoleInstructions(writerRole, this.codexhostDir)) + 2; }
+      try { reserve += Buffer.byteLength(readRoleInstructions(writerRole, this.codexhostDir)) + 2; }
       catch { /* The dispatch reports a missing role itself, where it needs one. */ }
     }
     return { fillHistory: true, byteLimit: REPLY_LIMIT - reserve };
   }
   async bind(p:Selection) {
     const run = rpcRunner(this.run);
-    const s=this.idle(p), h=target(p.harness);
+    const s=this.idle(p), h=threadTarget(p.harness);
     const thread = localThreadId(p.thread);
     const reply=await run(['thread','read',thread,'--view','messages','--from','1','--to','1']);
     check(reply,h,thread);
@@ -2120,13 +2146,18 @@ export class Studio {
   }
   private async dispatch(p: Dispatch, mode: 'append' | 'regenerate') {
     const run = rpcRunner(this.run);
-    const s=this.idle(p), h=target(p.harness), binding=s.bindings[h];
+    const s=this.idle(p), h=target(p.harness);
     const retry = mode === 'regenerate';
     if (retry && !s.floors.length) throw Error('暂无可重抽的楼层。');
     const input = retry ? s.floors.at(-1)!.input : p.input ?? '';
     if (p.dispatchMode !== undefined) dispatchMode(p.dispatchMode);
-    if (p.dispatchMode === 'director' || (!p.thread && s.dispatchMode === 'director'))
-      return this.dispatchDirector(s, p, h, mode, input, run);
+    const directed = p.dispatchMode === 'director' || (!p.thread && s.dispatchMode === 'director');
+    if (h === GEMINI_APP) {
+      if (!directed) throw Error('Gemini App 由酒馆导演唤醒，请切换到导演模式。');
+      return this.dispatchGemini(s, p, mode, input, run);
+    }
+    if (directed) return this.dispatchDirector(s, p, h, mode, input, run);
+    const binding = s.bindings[h];
     if (!binding || binding.thread!==localThreadId(p.thread)) throw Error('请先绑定专用会话。');
     const { prompt, matchedLore } = await this.composeTurn(s, input, retry, {}, p.promptParts);
     const current=await run(['thread','read',binding.thread]);
@@ -2146,11 +2177,54 @@ export class Studio {
   }
   private prepareHandoff(tier: boolean) {
     // These paths are embedded literally in a single line and quoted by the director.
-    if (/[\x00-\x1f\x7f-\x9f\u2028\u2029"$`\\]| (?:taskFile|outFile)=/.test(this.handoffDir))
+    if (/[\x00-\x1f\x7f-\x9f\u2028\u2029"$`\\]| (?:taskFile|outFile|handoff)=/.test(this.handoffDir))
       throw Error('调度目录含不安全字符。');
     ensureManagedRoles(this.codexhostDir);
     if (!tier) privateDir(this.workspaceDir);
     privateDir(this.handoffDir);
+  }
+  // v0.11: the director runs the AX helper once; it opens a new Gemini Task conversation in the
+  // background and sends the whole turn as its message. Gemini hands the text back through the
+  // bridge as <key>.out.md, so syncGemini finishes the turn as a native subagent's would.
+  private async dispatchGemini(s: Story, p: Dispatch, mode: Draft['mode'], input: string, run: Runner) {
+    const director = this.data.director;
+    if (!director) throw Error('Gemini App 由酒馆导演唤醒，请先启动或绑定酒馆导演会话。');
+    const helper = this.gemini.helper();
+    this.prepareHandoff(true);
+    if (/[\x00-\x1f\x7f-\x9f"$`\\]| (?:helper|handoff)=/.test(helper)) throw Error('Gemini 助手路径含不安全字符。');
+    const writerRole = writerSlug(p.writerRole ?? s.writerRole ?? 'story-writer');
+    const { prompt, matchedLore } = await this.composeTurn(s, input, mode === 'regenerate', this.writerBudget(s, p), p.promptParts);
+    const instructions = readRoleInstructions(writerRole, this.codexhostDir);
+    const key = randomUUID(), nonce = newNonce();
+    const message = geminiMessage({ key, nonce, title: geminiTitle(s.card.name, s.floors.length + (mode === 'regenerate' ? 0 : 1)),
+      task: instructions ? instructions + '\n\n' + prompt : prompt });
+    if (Buffer.byteLength(message) > REPLY_LIMIT) throw Error('角色指令与本轮任务合计超过 256 KiB，请精简。');
+    const current = await this.directorPreflight(director, run);
+    if (this.get(s) !== s || this.data.director !== director) throw Error('存档或导演会话已变更，请刷新。');
+    const pending: Pending = { key, mode, input, player: s.player, harness: GEMINI_APP, thread: director.thread,
+      dispatchKind: 'director', directorMode: 'subagent', directorThread: director.thread, directorHarness: director.harness,
+      writerRole, handoffFile: key + '.md', outputFile: key + '.out.md', stage: 'dispatching', startedAt: Date.now(),
+      matchedLoreCount: matchedLore.length };
+    writeFileSync(join(this.handoffDir, key + '.md'), message, { mode: 0o600, flag: 'wx' });
+    try {
+      armRequest(this.handoffDir, key, nonce);
+      this.save({ ...s, pending, preferredHarness: GEMINI_APP, writerRole });
+    } catch (error) {
+      this.removeHandoff(pending);
+      throw error;
+    }
+    // The command is spelled out too, so a director started before v0.11 can follow it.
+    const directive = `[TAVERN_GEMINI_DISPATCH] turnKey=${key} helper=${helper} handoff=${this.handoffDir}\n` +
+      '请按 story-director 规则只执行一次下面的 Gemini 唤醒命令，不重试，不要读取交接目录里的文件，不要自行撰写正文；' +
+      '命令返回后只原样回复它输出的最后一行回执和一行简短状态：\n' +
+      `"${helper}" send --request "${key}" --handoff "${this.handoffDir}"`;
+    const ack = await run(['thread', 'send', director.thread, '--message-file', '-', '--watch', 'false'], directive);
+    check(ack, director.harness, director.thread);
+    const reserved = this.get(p);
+    if (reserved.pending !== pending || typeof ack.turnId !== 'string' || !ack.turnId ||
+        ack.turnId === current.turn?.turnId || ack.status !== 'running')
+      throw Error('发送状态不明，请检查导演会话。');
+    return this.save({ ...reserved, pending: { ...pending, turnId: ack.turnId, directorTurnId: ack.turnId } });
   }
   private async directorPreflight(director: NonNullable<Library['director']>, run: Runner) {
     const current = await run(['thread', 'read', director.thread]);
@@ -2160,7 +2234,7 @@ export class Studio {
     if (!lstatSync(this.handoffDir).isDirectory()) throw Error('交接目录无效。');
     return current;
   }
-  private async dispatchDirector(s: Story, p: Dispatch, h: Harness, mode: Draft['mode'], input: string, run: Runner) {
+  private async dispatchDirector(s: Story, p: Dispatch, h: ThreadHarness, mode: Draft['mode'], input: string, run: Runner) {
     const director = this.data.director;
     if (!director) throw Error('请先启动或绑定酒馆导演会话。');
     const execMode = directorMode(p.directorMode ?? s.directorMode ?? 'thread');
@@ -2666,9 +2740,12 @@ export class Studio {
   private removeHandoff(req: Directed) {
     if (typeof req.key !== 'string' || !THREAD_ID.test(req.key) ||
         !lstatSync(this.handoffDir, { throwIfNoEntry: false })?.isDirectory()) return;
+    // The Gemini request record goes first: without it the bridge refuses a late submission.
+    if (GEMINI_REQUEST.test(req.key)) rmSync(join(this.handoffDir, req.key + GEMINI_FILES[0]), { force: true });
     if (req.handoffFile === req.key + '.md') rmSync(join(this.handoffDir, req.handoffFile), { force: true });
     if (req.outputFile === req.key + '.out.md') rmSync(join(this.handoffDir, req.outputFile), { force: true });
     if ('kind' in req && req.imageBase && /^img-[0-9a-f-]{36}$/.test(req.imageBase)) clearInbox(this.inboxDir, req.imageBase);
+    if (GEMINI_REQUEST.test(req.key)) for (const suffix of GEMINI_FILES) rmSync(join(this.handoffDir, req.key + suffix), { force: true });
   }
   private readSubagentOutput(req: Directed) {
     if (typeof req.key !== 'string' || !THREAD_ID.test(req.key) || req.outputFile !== req.key + '.out.md' ||
@@ -2739,7 +2816,7 @@ export class Studio {
   private async readDirector(req: Directed, run: Runner) {
     const thread = directorId(req);
     const reply = await run(['thread', 'read', thread]);
-    check(reply, 'kind' in req ? req.directorHarness ?? req.harness : req.directorHarness ?? target(reply.harnessId ?? ''), thread);
+    check(reply, 'kind' in req ? req.directorHarness ?? req.harness : req.directorHarness ?? threadTarget(reply.harnessId ?? ''), thread);
     if (req.directorMode === 'subagent' && req.directorTurnId && reply.turn?.turnId &&
         req.directorTurnId !== reply.turn.turnId) throw Error('导演会话已切换回合，拒绝写入或取消。');
     return reply;
@@ -2765,8 +2842,37 @@ export class Studio {
     const { blockedReason, ...pending } = req;
     return this.saveRequest(s, approval ? { ...pending, blockedReason: 'approval' } : pending);
   }
+  // A Gemini turn is decided by files, not by the director's reply: the helper's <key>.ax.json says
+  // whether the message went out, the bridge's <key>.out.md or <key>.err.json how Gemini finished.
+  // The director only matters until the helper has run.
+  private async syncGemini(p: Ref, req: Pending, run: Runner, rechecked = false): Promise<Story> {
+    const current = this.get(p);
+    if (current.pending !== req) return current;
+    const outcome = geminiOutcome(this.handoffDir, req.key);
+    if (outcome.output)
+      return this.completeTurn(current, req, directorId(req), req.directorTurnId ?? req.key, this.readSubagentOutput(req), true);
+    if (outcome.error) throw Error(`Gemini 没能完成本轮：${outcome.error}。未写入，可以打开 Gemini 查看，或放弃本轮。`);
+    if (outcome.ax) {
+      if (!outcome.ax.ok || !SENT_STAGES.has(outcome.ax.stage)) throw Error(axFailure(outcome.ax.stage));
+      if (Date.now() - (req.startedAt ?? Date.now()) > GEMINI_WAIT_MS)
+        throw Error('Gemini 已经 20 分钟没有交稿。请打开 Gemini 查看这一轮的任务，或放弃本轮。');
+      if (req.stage === 'writing' && !req.blockedReason) return current;
+      const { blockedReason, ...rest } = req;
+      return this.saveRequest(current, { ...rest, stage: 'writing' });
+    }
+    const director = await this.readDirector(req, run);
+    const latest = this.get(p);
+    if (latest.pending !== req) return latest;
+    const story = this.pollStatus(latest, req, director);
+    if (director.pendingQuestions?.length || director.status === 'running') return story;
+    // The helper writes its result before the director can finish, so look once more before giving up.
+    const late = geminiOutcome(this.handoffDir, req.key);
+    if (!rechecked && story.pending && (late.ax || late.output || late.error)) return this.syncGemini(p, story.pending, run, true);
+    throw Error('酒馆导演没有运行 Gemini 唤醒命令，未写入。请打开导演会话查看，或放弃本轮。');
+  }
   private async syncDirector(p: Ref, req: Directed, run: Runner, started: number,
     completeBackground?: (s: Story, job: BackgroundJob, raw: string) => Story) {
+    if (!('kind' in req) && req.harness === GEMINI_APP) return this.syncGemini(p, req, run);
     const field = 'kind' in req ? 'backgroundJob' : 'pending';
     if (req.directorMode === 'subagent') {
       const director = await this.readDirector(req, run);
@@ -2855,7 +2961,7 @@ export class Studio {
   discardDraft(p: Revision) {
     const { story, draft } = this.currentDraft(p);
     const bindings = { ...story.bindings };
-    if (draft.dispatchKind !== 'director' && !draft.writerThread) delete bindings[draft.harness];
+    if (draft.dispatchKind !== 'director' && !draft.writerThread && isThreadHarness(draft.harness)) delete bindings[draft.harness];
     return this.save({ ...story, bindings, draft: undefined, revision: story.revision + 1 });
   }
   private async stopDirector(stopping: Story, run: Runner) {
@@ -2866,7 +2972,7 @@ export class Studio {
       if (!turnId || reply.turn?.status !== 'running' || reply.turn.turnId !== turnId)
         throw Error('未确认活动回合，请查看原线程。');
       const ack = await run(['thread', 'cancel', reply.threadId!]);
-      check(ack, target(reply.harnessId!), reply.threadId!);
+      check(ack, threadTarget(reply.harnessId!), reply.threadId!);
       if (!ack.cancelled || ack.turnId !== turnId) throw Error('未确认停止，请查看原线程。');
     };
     const stopCurrentDirector = async () => {
@@ -2933,7 +3039,7 @@ export class Studio {
       return this.save({ ...s, pending: undefined });
     }
     const bindings={...s.bindings};
-    delete bindings[s.pending.harness];
+    if (isThreadHarness(s.pending.harness)) delete bindings[s.pending.harness];
     return this.save({...s,bindings,pending:undefined});
   }
   private saveFloors(next: Story, unchangedCount?: number) {
@@ -3149,6 +3255,9 @@ export function activate(ctx: Context) {
   register('defaults.save', studio.saveDefaults);
   register('available', studio.available);
   register('catalog', studio.catalog);
+  register('gemini.status', studio.geminiStatus);
+  register('gemini.setup', studio.geminiSetup);
+  register('gemini.probe', studio.geminiProbe);
   register('tabledb.get', studio.getTableDb);
   for (const op of ['addRow', 'updateCell', 'toggleRowLock', 'deleteRow'] as const)
     registerStory('tabledb.' + op, (p: Revision & addons.RowEdit) => studio.editTable(p, op), detailResponse);

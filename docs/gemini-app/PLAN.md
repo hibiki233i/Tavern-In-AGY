@@ -1,0 +1,116 @@
+# Gemini App（Task 模式）写作后端接入规划
+
+来源：Codex 会话「对比 Tavern-In-AGY 插件行为差异与原版 SillyTavern 功能缺口」第 2–12 轮的调研与实测，以及 2026-12-17 的真实卡验证（见文末「阶段 0 验证记录」）。原型代码与日志归档在 `prototype/`。
+
+## 1. 目标与边界
+
+- 让酒馆书房使用 **Gemini App 原生 Task 模式**生成楼层，消耗 Gemini 网页额度，而不是 AGY 额度。
+- 直接运行 `Gemini.app/Contents/Helpers/agy` 走的是 AGY 额度（实测两份 `agy usage` 完全一致），不采用。
+- Task 模式在云端运行 Antigravity Harness，本机不出现 `agy` 进程；本地 MCP 由 Gemini App 拉起。
+
+## 2. 已确定的设计决策
+
+| 决策 | 结论 |
+|---|---|
+| 会话策略 | **每轮新建一个 Task 会话**，与导演下派原生子代理的逻辑一致；不在同一个 Task 里累积上下文 |
+| 调度方式 | 由 **Antigravity 导演**下派：导演执行 AX 助手新建 Task；完整材料由 AX 作为用户消息写入，Gemini 通过 MCP 写回 outFile |
+| 数据交换 | **材料走用户消息（Markdown），MCP 只负责交稿**。消息末尾附一次性校验码，`submit_turn` 必须带回。不要通过 MCP 工具结果返回材料（见验证记录 R2） |
+| 辅助功能 | 由 codexhost 拉起的进程执行 AX（macOS 27.3 在单独的设置项里给 codexhost 授权） |
+| bridge 运行时 | 使用系统 node（需要用户安装 Node.js，配置向导检测并提示） |
+
+## 3. 架构
+
+```
+酒馆 page ──start──▶ backend.dispatchDirector（gemini 分支）
+                      │ composeTurn → handoff/<key>.md（taskFile，已有机制）
+                      │ 写 pending（先持久化，再下派）
+                      ▼
+            Antigravity 导演线程  ←[TAVERN_GEMINI_DISPATCH] turnKey= taskFile= outFile=
+                      │ 执行一次：gemini-ax send --request <key> --message-file <消息>
+                      │ （新建 Task，切到 Task 模式，用 AXValue 写入完整 Markdown 材料并发送）
+                      ▼
+            Gemini App 新 Task ──MCP──▶ gemini-bridge.mjs
+                      │ submit_turn(request_id, receipt_code, content) → handoff/<key>.out.md（wx）
+                      ▼
+            导演回执 [TAVERN_SUBAGENT_DONE] turnKey=<key> status=completed
+酒馆 page ──sync──▶ syncDirector（subagent 分支，读取 outFile）→ completeTurn（复用）
+```
+
+导演只负责执行 AX 命令和等待 outFile 出现，正文完全不经过导演的上下文，所以每轮消耗的 AGY 额度很小。
+
+## 4. 组件与改动
+
+阶段 1 已按下表实现（2026-12-17，分支 `codexhost-gemini-app`，未发布）。
+
+| 位置 | 实际改动 |
+|---|---|
+| `src/codexhost/gemini-bridge.mjs` | stdio MCP，只用 Node 内置模块。服务名 `tavern-studio`，工具 `submit_turn(request_id, receipt_code, content)`、`report_error(request_id, receipt_code, reason)`，结构 v1 固定不改。只认 handoff 里有 `<id>.gemini.json` 的请求；用 `<id>.submitted`（`O_EXCL`）保证每个请求只有一个结果；正文先写临时文件再改名成 `<id>.out.md`；写完发现请求已被取消就收回。整段包在一个代码块里的回答会去掉围栏 |
+| `src/codexhost/gemini-ax.swift` | `status`、`probe`（走完唤醒路径但不发送）、`send --request --handoff`。新对话按钮靠帮助文字里的 `⇧⌘O` 找；Task 模式看 `chat-input-mode-assign` 的 `AXSelected`；窗口被关掉时用不激活的 reopen 事件找回；隐藏时先取消隐藏、结束后再隐藏。`<id>.lock` 保证只发一次，结果写进 `<id>.ax.json`，最后一行输出 `[TAVERN_GEMINI_SENT]` 回执 |
+| `src/codexhost/gemini.ts` | 消息格式（第一行是标题，校验码在最后）、请求登记、结果读取、失败原因文案；`GeminiApp` 负责找系统 Node（18+，不用 app 自带的）、写 bridge 和启动脚本 `tavern-studio-mcp`、在后台编译助手（swiftc 要几秒，超过 RPC 预算）、状态和测试唤醒 |
+| `gemini-assets.ts`、`build-host.mjs` | 构建时把 bridge 和 Swift 源码作为字符串嵌进 `backend.mjs`，**包仍是 6 个文件**；`gemini.setup` 再写到 `<data>/gemini/` |
+| `store.ts` | `harnesses` 增加 `gemini-app`；导演、绑定、写手和后台模型默认值改用 `THREAD_HARNESSES`；旧库里导演为 `gemini-app` 时丢弃 |
+| `backend.ts` | `dispatchGemini`（导演模式专用，复用 handoff 目录）、`syncGemini`（看文件不看导演回复）、`removeHandoff` 先删请求记录；`catalog` 加 `gemini-app`；新 RPC `gemini.status`、`gemini.setup`、`gemini.probe` |
+| `roles.ts` | 导演增加 `[TAVERN_GEMINI_DISPATCH]` 一节。指令本身也写出了完整命令，旧导演不更新角色也能照做（已实测） |
+| `page.mjs`、`reader.css` | 写手里多一个「Gemini App」（只在导演模式出现，标「后台任务」或「未安装」）；等待和锁定提示的 Gemini 文案；「通用设定 → Gemini App」安装、检测、测试唤醒、复制命令或 JSON；紫水晶色 |
+
+Gemini 关联 MCP 时只填一行命令 `<data>/gemini/tavern-studio-mcp`，不要参数。Node 路径和 bridge 参数都写在这个脚本里，换 Node 只要重新安装，不用在 Gemini 里重新关联。最早让 Gemini 直接执行 node 时漏了参数，node 把 stdin 当脚本读，导致握手超时，所以改成了这个做法。
+
+## 5. 风险与对策
+
+| 风险 | 对策 |
+|---|---|
+| MCP 工具结果被策略拦截（`POLICY_DECISION_DENY`、`sybill_policy`），模型拿不到材料或只拿到一部分 | 材料改走用户消息，不放在工具结果里；校验码放在最末尾，`submit_turn` 必须带回，否则拒收、不写入楼层 |
+| Gemini 在关联 MCP 时就固定了工具结构，之后 bridge 改参数不生效 | 正式版的工具结构一开始就定稳并带版本号；结构有变时由配置向导提示重新关联；bridge 兼容旧字段 |
+| 消息第一行会成为侧边栏标题 | 第一行写成「酒馆 · 角色名 · 第 N 层」 |
+| Gemini 会自己取消隐藏或回到前台（两天都观察到） | 每次发送前重新检查状态；Gemini 在前台时拒绝发送，交给 sync 重试或提示用户 |
+| AX 操作返回错误但实际已成功（`-25205`） | 单次发送锁（`wx`），结果不明时停下来，不重发 |
+| 应用隐藏时，新进程看不到 AX 窗口 | 助手先 `unhide()`（不激活），结束后再 `hide()` |
+| 打断用户正在使用的 Gemini | Gemini 在前台、有草稿、有运行中的任务时一律拒绝发送 |
+| Gemini 界面文案随语言变化 | 优先使用 identifier（`send_button`、`stop_button`、`chat-input-mode-assign`）；文案只作兜底，后续支持多语言 |
+| 角色卡注入 | 材料标明是数据；交付说明限制只能使用两个酒馆工具；对 Gemini 的其他关联应用权限给出配置建议 |
+| 工具名变化导致重新授权 | 正式版首次使用时 Gemini 会弹一次授权，配置向导里说明 |
+
+## 6. 实施阶段
+
+1. ✅ bridge、AX 助手、导演下派、同步、安装与诊断、页面入口，vitest 覆盖（见下方「阶段 1 联调记录」）。原计划的 1、2 两步合并完成。
+2. 停止时顺带按 Gemini 的 `stop_button` 结束它那边的任务；清理孤立的交接文件；多语言界面实测。
+3. 用量统计；长时间无人值守时的提示。
+4. 发布：HOST_VERSION、清单版本、同步记录；在正式数据目录安装并把 Gemini 里的 MCP 改指过去。
+
+v1 不做：后台任务（TableDB、分析）改走 Gemini、图片、流式输出。
+
+## 阶段 0 验证记录（2026-12-17）
+
+测试台：`prototype/harness.ts` 在真实数据目录的**临时副本**上调用生产构建 `dist/host-extension/backend.mjs` 的 `Studio`，用假的 CLI runner 代替导演线程，走原生子代理下派（`dispatchDirector` 写 taskFile → outFile → `sync` → `completeTurn`）。卡片：一张真实卡（无预设和世界书，taskFile 24–31 KB）。正式存档和真实线程都没有改动。
+
+| 轮次 | Gemini 状态 | 材料投递 | 结果 | 用时 |
+|---|---|---|---|---|
+| R1 | 可见、不在前台 | MCP `wait_turn` 返回 Markdown（10,821 字） | ✅ 落楼；状态更新、摘要正常；好感度 21→22 | 约 50 秒 |
+| R2a | 最小化 | MCP `wait_turn`（11,859 字） | ❌ `POLICY_DECISION_DENY`，模型没拿到材料，没有交稿 | — |
+| R2b | 最小化 | 用户消息内联（11,666 字） | ❌ 交稿缺 `receipt_code`：Gemini 仍使用关联时的旧工具结构（`turn`/`answer`） | — |
+| R2c | 最小化 | 用户消息内联，`answer` = 校验码 + 正文 | ✅ 落楼；好感度 22→24 | 约 38 秒 |
+| R3 | 隐藏（⌘H） | 用户消息内联（12,741 字） | ✅ 落楼；好感度 24→26；结束后仍保持隐藏 | 约 43 秒 |
+
+其他验证：
+
+- **辅助功能**：codexhost 拉起的进程默认没有权限。macOS 27.3 把第三方辅助功能授权移到了单独的设置项，给 codexhost 授权后，当前会话和 Antigravity 线程都显示 `trusted`。Antigravity 线程执行 `gemini-ax status` 正常，命令沙箱没有拦截 AX。
+- **隐藏应用**：新启动的进程看不到隐藏应用的 AX 窗口（数量为 0）。助手改为先 `unhide()`（不激活），结束后再 `hide()`。
+- **长消息**：10 万字一次写入新 Task 的输入框，读回逐字一致，随后清空，没有发送，约 3 秒。256 KiB 上限约合 8.7 万汉字，内联方案能覆盖。
+- **焦点与剪贴板**：每次发送前后，前台应用和剪贴板都没有变化。
+- 共使用 5 次 Gemini Task（R1、R2a、R2b、R2c、R3）和 1 次 Antigravity 只读调用。
+
+未验证：Gemini 完全退出后的冷启动、停止或取消当前 Task、多语言界面、正式工具名首次使用时的授权弹窗、带大型预设和世界书的卡片。
+
+## 阶段 1 联调记录（2026-12-17）
+
+用构建后的 `dist/host-extension/backend.mjs`，在真实数据目录的临时副本上测（一张真实卡，已有 4 层）。Gemini 里的 `tavern-studio` 指向这份副本的启动脚本。
+
+| 轮次 | 导演 | 经过 | 结果 |
+|---|---|---|---|
+| 探针 | — | 从 Gemini 设置页起步，后台新建对话、切到 Task、写入后清空，没有发送 | ✅ 约 3 秒；Gemini 在前台时正确拒绝 |
+| E1 | 替身导演（直接执行指令最后一行命令） | 2.5 秒唤醒成功，4 秒进入 writing，42 秒交稿落楼 | ✅ 好感度 26→29，有摘要，handoff 清空 |
+| E2 | 临时的真实 Antigravity 导演（gemini-4-neon，low） | 导演约 11 秒执行命令并原样回报回执；47 秒落楼 | ✅ 好感度 29→32；这个导演用的是旧版角色，靠指令里写明的命令完成 |
+
+其他发现：Gemini 在需要交稿时才启动 MCP 进程，启动后 15 毫秒内收到提交；`setup` 本身 30–400 毫秒返回，编译在后台进行。
+
+未验证：在正式数据目录安装并从阅读器界面走完整流程（包括新面板的实际显示）、停止时 Gemini 那边的任务、Gemini 完全退出后的冷启动、英文界面、带大型预设和世界书的卡片。

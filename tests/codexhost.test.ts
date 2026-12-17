@@ -619,10 +619,10 @@ function ordered(text: string, parts: string[]) {
   }
 }
 
-it('exposes all 117 Host RPCs and initializes private JSON files', async () => {
+it('exposes all 120 Host RPCs and initializes private JSON files', async () => {
   const { dir } = fixture();
   const { names, call } = api(dir);
-  expect(names).toHaveLength(117);
+  expect(names).toHaveLength(120);
   expect(names.sort()).toEqual([
     'card.page', 'card.cover', 'card.favorite', 'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
     'catalog', 'previewDetail', 'story.configure', 'preset.import', 'preset.get', 'preset.togglePrompt',
@@ -638,7 +638,7 @@ it('exposes all 117 Host RPCs and initializes private JSON files', async () => {
     'qrf.planStart', 'qrf.clear', 'analyzer.get', 'analyzer.importConfig', 'analyzer.clearConfig',
     'analyzer.toggleEntry', 'analyzer.deleteEntry', 'analyzer.rollback', 'analyzer.runStart',
     'bg.sync', 'bg.stop', 'bg.discard',
-    'externalApi.get', 'externalApi.save', 'externalApi.testModels',
+    'externalApi.get', 'externalApi.save', 'externalApi.testModels', 'gemini.status', 'gemini.setup', 'gemini.probe',
     'helper.chunk', 'helper.vars', 'helper.store', 'helper.messages', 'helper.worldbook', 'helper.preset', 'helper.library', 'helper.ejs',
     'helper.request', 'helper.generate', 'helper.generateResult', 'helper.list', 'helper.save', 'helper.toggle', 'helper.delete', 'story.toggleCardHelper',
     'filter.preview', 'vars.set', 'vars.delete', 'vars.clear',
@@ -863,6 +863,8 @@ it('collects model catalogs in parallel and isolates malformed rows and an offli
     { id: 'claude-code', ready: true, models: [{ id: 'cc', label: 'Claude', thinkingOptions: ['low', 'high'] }] },
     { id: 'antigravity', ready: true, models: [{ id: 'ag', label: 'AGY', thinkingOptions: ['medium'] }] },
     { id: 'codex', ready: false, models: [] },
+    // Gemini App is no CodexHost harness: it is ready once its bridge and helper are installed.
+    { id: 'gemini-app', ready: false, models: [] },
   ]);
 });
 

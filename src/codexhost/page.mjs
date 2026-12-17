@@ -15,11 +15,16 @@ export function versionWarning(versions) {
     (versions.manifest ? '，清单 ' + versions.manifest : '') + '）。请重新安装扩展并刷新页面。';
 }
 
+const GEMINI_HAND = 'gemini-app';
 const HANDS = [
   { id: 'claude-code', name: 'Claude Code' },
   { id: 'antigravity', name: 'Antigravity' },
   { id: 'codex', name: 'Codex' },
+  // v0.11: woken by the director in a new background Task; it writes but never directs, binds or picks a model here.
+  { id: GEMINI_HAND, name: 'Gemini App', directorOnly: true },
 ];
+// Engines with CodexHost threads: the ones a story can bind, a director can run on, and models are set for.
+const THREAD_HANDS = HANDS.filter((x) => !x.directorOnly);
 // The two story-scoped stage-seven tabs sit beside 本故事; the library tabs follow.
 const TABS = [
   { id: 'story', name: '本故事' },
@@ -264,8 +269,10 @@ const validFullFloors = (text) => /^\d+$/.test(String(text).trim())
 const isDirectorMode = (story) => (typeof story?.dispatchMode === 'string' ? story.dispatchMode === 'director' : false);
 const viaDirector = (pending) => pending?.dispatchKind === 'director';
 // A turn written by the director's native subagent: no writer thread, only the director's own.
-const viaSubagent = (pending) => viaDirector(pending)
+const viaSubagent = (pending) => viaDirector(pending) && pending?.harness !== GEMINI_HAND
   && (pending?.directorMode === 'subagent' || str(pending?.model).startsWith(SUBAGENT_PREFIX));
+// v0.11: a turn the director handed to a new Gemini App Task; 'writing' once Gemini got the message.
+const viaGemini = (pending) => viaDirector(pending) && pending?.harness === GEMINI_HAND;
 // Bindings only matter to the direct flow; a director never asks for a session to be rebound.
 const boundDirect = (story) => !isDirectorMode(story) && hasBindings(story);
 // Catalog ids may carry the harness ("codex/…"); the bare name is what a reader recognises.
@@ -1399,6 +1406,8 @@ export function mount(container, api, context) {
     stories: [],
     setup: '',
     available: null, // harness ids reported by the Host; null while unknown
+    // v0.11: gemini.status for 通用设定, loaded when that tab is first drawn.
+    gemini: { status: null, loading: false, error: '', nodePath: '', probe: null, copied: false },
     models: new Map(), // harness id -> [{ id, label, thinkingOptions }] from catalog()
     director: null, // { thread, harness, model, thinking, createdAt } shared by every story in director mode
     directorKnown: false, // the backend has reported the director at least once
@@ -1655,13 +1664,17 @@ export function mount(container, api, context) {
 
   const usable = (id) => !state.available || state.available.includes(id);
 
+  // Gemini App is woken by the director, so a story in direct mode offers only the thread engines.
+  const handsFor = (story) => (isDirectorMode(story) ? HANDS : THREAD_HANDS);
+  const offered = (story, id) => handsFor(story).some((x) => x.id === id) && usable(id);
+
   function defaultHand(story) {
     const preferred = story.preferredHarness;
-    if (HANDS.some((x) => x.id === preferred) && usable(preferred)) return preferred;
+    if (offered(story, preferred)) return preferred;
     const last = story.floors?.at(-1)?.harness;
-    if (last && usable(last)) return last;
-    const bound = HANDS.find((x) => story.bindings?.[x.id] && usable(x.id));
-    return (bound ?? HANDS.find((x) => usable(x.id)) ?? HANDS[0]).id;
+    if (last && offered(story, last)) return last;
+    const bound = THREAD_HANDS.find((x) => story.bindings?.[x.id] && usable(x.id));
+    return (bound ?? handsFor(story).find((x) => usable(x.id)) ?? HANDS[0]).id;
   }
 
   // Only a writer picked by hand is remembered, so the story's preferred writer
@@ -1676,7 +1689,7 @@ export function mount(container, api, context) {
     const pinned = pinnedHand(story);
     if (pinned) return pinned;
     const chosen = state.hands.get(story.id);
-    if (chosen && usable(chosen)) return chosen;
+    if (chosen && offered(story, chosen)) return chosen;
     return defaultHand(story);
   }
 
@@ -1728,7 +1741,7 @@ export function mount(container, api, context) {
   }
 
   const isSubagentMode = (story) => isDirectorMode(story) && directorModeOf(story) === 'subagent';
-  const directorHand = () => (HANDS.some((x) => x.id === state.director?.harness) ? state.director.harness : null);
+  const directorHand = () => (THREAD_HANDS.some((x) => x.id === state.director?.harness) ? state.director.harness : null);
   const pinnedHand = (story) => (isSubagentMode(story) ? directorHand() : null);
 
   // Tiers exist only for an Antigravity director; any other engine's subagent inherits.
@@ -6955,7 +6968,10 @@ export function mount(container, api, context) {
     const model = pendingModel(pending);
     let working;
     if (!directed) working = redraft ? `正在用 ${name} 重抽第 ${n} 楼的新候选…` : `${name} 正在执笔…`;
-    else if (viaSubagent(pending)) {
+    else if (viaGemini(pending)) {
+      working = pending.stage !== 'writing' ? '酒馆导演正在后台唤醒 Gemini App…'
+        : redraft ? `Gemini App 正在后台任务里重抽第 ${n} 楼…` : 'Gemini App 正在后台任务里执笔…';
+    } else if (viaSubagent(pending)) {
       working = redraft
         ? `酒馆导演正通过 ${name} 原生子代理重抽第 ${n} 楼（写完即毁）…`
         : `酒馆导演正通过 ${name} 原生子代理执笔（写完即毁）…`;
@@ -7560,15 +7576,17 @@ export function mount(container, api, context) {
     const set = h('fieldset', { class: 'ts-hands', disabled: locked || state.busy || Boolean(jobOf(story)) },
       // With the mode switch beside it, the visible heading moves into that row; the legend still names the group.
       h('legend', { class: modes ? 'ts-sr' : null, text: heading }),
-      h('div', { class: 'ts-hand-row' }, HANDS.map((x) => {
+      h('div', { class: 'ts-hand-row' }, handsFor(story).map((x) => {
         const off = !usable(x.id);
         const pinned = Boolean(native) && x.id !== native;
+        const gemini = x.id === GEMINI_HAND;
         // With a director every ready writer can be sent at once; the pill names its chosen model.
-        const model = !off && directed && !native ? shortModel(writerPick(story, x.id).model) : '';
+        const model = !off && directed && !native && !gemini ? shortModel(writerPick(story, x.id).model) : '';
         let status;
         let title = model ? `${x.name}，模型 ${model}` : null;
         if (off) {
-          status = h('span', { class: 'ts-hand-state', text: '不可用' });
+          status = h('span', { class: 'ts-hand-state', text: gemini ? '未安装' : '不可用' });
+          if (gemini) title = '先在「通用设定 → Gemini App」里安装，并在 Gemini 里关联 tavern-studio 本地 MCP。';
         } else if (pinned) {
           status = h('span', { class: 'ts-hand-state', text: '此模式不可切换' });
           title = `原生子代理模式固定由导演所在的 ${handName(native)} 执笔；切回「跨引擎子会话」才能换后端。`;
@@ -7579,6 +7597,9 @@ export function mount(container, api, context) {
             h('span', { class: 'ts-hand-sep', 'aria-hidden': 'true', text: ' · ' }),
             h('span', { text: '用完即毁' }));
           title = '由导演引擎内置子代理执笔并用完即毁';
+        } else if (gemini) {
+          status = h('span', { class: 'ts-hand-state', text: '后台任务' });
+          title = '酒馆导演在 Gemini App 里后台新建一个任务对话写这一楼，用 Gemini 的额度。Gemini 可以最小化或隐藏，但不要放在前台。';
         } else {
           status = h('span', {
             class: 'ts-hand-state',
@@ -8053,6 +8074,7 @@ export function mount(container, api, context) {
     }
     if (state.syncError) {
       const still = !directed ? `如果 ${name} 的会话还在写，可以稍后重新读取。`
+        : viaGemini(pending) ? '如果 Gemini App 侧边栏里这一轮的任务还在写，可以稍后重新读取。'
         : viaSubagent(pending) ? `如果 ${name} 原生子代理还在写，可以稍后重新读取。`
           : `如果 ${name} 写手还在写，可以稍后重新读取。`;
       return h('div', { class: 'ts-stalled' },
@@ -8102,6 +8124,14 @@ export function mount(container, api, context) {
       waiting = redraft
         ? `${name} 正在重抽第 ${n} 楼，写好后会作为新候选出现在上方。${safe}`
         : `${name} 正在写第 ${n + 1} 楼。写完后会自动出现在上方。`;
+    } else if (viaGemini(pending)) {
+      // Gemini writes in its own window; the session button below still leads to the director.
+      const where = `Gemini 侧边栏里名为「酒馆 · ${story.name ?? story.card?.name ?? '角色'} · 第 ${redraft ? n : n + 1} 层」的任务`;
+      waiting = pending.stage !== 'writing'
+        ? `酒馆导演正在后台唤醒 Gemini App。唤醒时 Gemini 不能在前台，也不要在它的输入框里留草稿。${redraft ? safe : ''}`
+        : redraft
+          ? `Gemini App 正在${where}里重抽，写好后会作为新候选出现在上方。${safe}`
+          : `Gemini App 正在${where}里执笔，写完后会自动出现在上方。`;
     } else if (viaSubagent(pending)) {
       // No writer thread exists here: the session button below leads to the director.
       waiting = redraft
@@ -9130,6 +9160,8 @@ export function mount(container, api, context) {
         ? viaDirector(pending)
           ? `${pendingSession(pending).who}正在等待你的确认。这一轮结束后，才能调整设定。`
           : `${handName(pending.harness)} 正在写作会话里等待你的确认。这一轮结束后，才能调整设定。`
+        : viaGemini(pending)
+          ? `Gemini App 正在后台任务里${isRedraft(pending) ? '重抽' : '执笔'}。等这一轮写完，才能调整设定。`
         : viaSubagent(pending)
           ? `酒馆导演正通过 ${handName(pending.harness)} 原生子代理${isRedraft(pending) ? '重抽' : '执笔'}。等这一轮写完，才能调整设定。`
           : viaDirector(pending) && pending.stage !== 'writing'
@@ -9178,6 +9210,125 @@ export function mount(container, api, context) {
     }, { scope: 'desk' });
   }
 
+  // ----- v0.11: Gemini App as a writer — install, check and test the wake path without sending
+
+  function loadGemini() {
+    const g = state.gemini;
+    if (g.loading || disposed) return;
+    g.loading = true;
+    invoke('gemini.status').then(
+      (status) => { g.status = isPlainObject(status) ? status : null; g.error = ''; },
+      (error) => { g.error = errorText(error); },
+    ).finally(() => {
+      g.loading = false;
+      if (disposed) return;
+      // The helper builds in the background; keep looking while the tab stays open.
+      if (g.status?.helper === 'compiling' && state.desk.open && state.desk.tab === 'general') win.setTimeout(loadGemini, 2000);
+      render();
+    });
+  }
+
+  function geminiAction(method, params, done) {
+    const g = state.gemini;
+    void act(async () => {
+      const result = await invoke(method, params);
+      done(result);
+      focusNext = `gemini-${method.split('.')[1]}`;
+    }, { scope: 'desk' }).then(() => {
+      if (method !== 'gemini.probe') loadWriters();
+      if (g.status?.helper === 'compiling') win.setTimeout(loadGemini, 2000);
+    });
+  }
+
+  async function copyGemini(which) {
+    const g = state.gemini;
+    try {
+      await win.navigator.clipboard.writeText(str(which === 'command' ? g.status?.command : g.status?.mcpConfig));
+      g.copied = which;
+      win.setTimeout(() => { g.copied = false; if (!disposed) render(); }, 1800);
+      announce(which === 'command' ? '启动命令已复制' : 'MCP 配置已复制');
+    } catch {
+      deskError('无法写入剪贴板，请手动选中复制。');
+    }
+    focusNext = `gemini-copy-${which}`;
+    render();
+  }
+
+  function geminiPart() {
+    const g = state.gemini;
+    if (!g.status && !g.loading && !g.error) loadGemini();
+    const s = g.status;
+    const id = (key) => `ts-gemini-${uid}-${key}`;
+    const intro = h('p', { class: 'ts-hint', text: '让 Gemini App 的任务模式写正文，用的是 Gemini 的额度。'
+      + '写手选「Gemini App」后，酒馆导演会在 Gemini 里后台新建一个任务对话、发出本轮的全部材料，Gemini 写完通过本地 MCP 交回正文。'
+      + '每一轮都是新的任务对话。Gemini 可以最小化或隐藏，但发送时不要放在前台，也不要在它的输入框里留草稿。' });
+    if (!s) {
+      return part('Gemini App', intro, g.error
+        ? h('div', { class: 'ts-row' }, h('p', { class: 'ts-notice is-error', text: `读不到 Gemini App 后端状态：${g.error}` }),
+          h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'gemini-status', disabled: g.loading,
+            onclick: () => { g.error = ''; loadGemini(); }, text: '重试' }))
+        : h('p', { class: 'ts-hint', text: '正在检查…' }));
+    }
+    if (s.platform !== 'darwin') return part('Gemini App', intro, h('p', { class: 'ts-hint', text: '这个后端只支持 macOS。' }));
+    const helperText = { current: '已编译', compiling: '正在后台编译…', failed: '编译失败', outdated: '需要重新编译', missing: '未编译' };
+    const bridgeText = { current: '已安装', outdated: '需要更新', missing: '未安装' };
+    const when = (stamp) => {
+      const date = stamp ? new Date(stamp) : null;
+      return date && !Number.isNaN(date.getTime()) ? date.toLocaleString() : '';
+    };
+    const rows = [
+      ['状态', s.ready ? '可以使用' : '还没装好'],
+      ['Node.js', str(s.node) || '未找到，需要 Node.js 18 或更高版本（例如 brew install node）'],
+      ['交稿通道（本地 MCP）', s.bridge === 'current' && s.launcher && s.launcher !== 'current' ? '需要更新' : bridgeText[s.bridge] ?? str(s.bridge)],
+      ['唤醒助手', (helperText[s.helper] ?? str(s.helper)) + (s.swiftc ? '' : '（没找到 swiftc，请先运行 xcode-select --install）')],
+      ['辅助功能权限', s.accessibility === true ? '已授权'
+        : s.accessibility === false ? '未授权：在系统设置的辅助功能权限里为 codexhost 打开' : '编译好唤醒助手后才能检测'],
+      ['Gemini App', s.geminiRunning === true ? '正在运行' : s.geminiRunning === false ? '没有运行' : '—'],
+      ['Gemini 最近连接', when(s.connectedAt) || '还没有连接过：请在 Gemini 里关联下面的 MCP 配置'],
+      ['最近一次交稿', when(s.submittedAt) || '—'],
+    ];
+    const busy = state.busy || g.loading;
+    return part('Gemini App',
+      intro,
+      h('dl', { class: 'ts-facts' }, rows.flatMap(([k, v]) => [h('dt', { text: k }), h('dd', { text: v })])),
+      s.helper === 'failed' && s.compileError ? h('p', { class: 'ts-notice is-error', text: `编译输出：${s.compileError}` }) : null,
+      fieldRow('Node 路径', id('node'), h('input', {
+        id: id('node'), class: 'ts-field', value: g.nodePath, autocomplete: 'off', spellcheck: 'false', 'data-focus': 'gemini-node',
+        placeholder: str(s.node) || '留空自动查找，例如 /opt/homebrew/bin/node', disabled: state.busy,
+        oninput: (event) => { g.nodePath = event.target.value; },
+      }), '用系统里安装的 Node.js 运行交稿通道。自动找不到时再填 node 的绝对路径。'),
+      h('div', { class: 'ts-row ts-row-end' },
+        h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'gemini-status', disabled: busy,
+          onclick: () => loadGemini(), text: g.loading ? '正在检测…' : '重新检测' }),
+        h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'gemini-probe', disabled: busy || !s.ready,
+          title: '在 Gemini 里后台新建任务对话、写入一行测试文字再清空，不会发送', text: '测试唤醒（不发送）',
+          onclick: () => geminiAction('gemini.probe', undefined, (result) => {
+            g.probe = result;
+            if (result?.ok) say(str(result.message) || '唤醒路径正常。');
+            else deskError(str(result?.message) || '唤醒测试没有通过。');
+          }) }),
+        h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'gemini-setup', disabled: busy,
+          text: s.bridge === 'missing' ? '安装' : '安装或更新',
+          onclick: () => geminiAction('gemini.setup', g.nodePath.trim() ? { nodePath: g.nodePath.trim() } : {}, (status) => {
+            if (isPlainObject(status)) g.status = status;
+            say(status?.helper === 'compiling' ? '已安装交稿通道，唤醒助手正在后台编译，十几秒后会自动刷新。' : '已安装 Gemini App 后端。');
+          }) })),
+      fieldRow('在 Gemini 里填的命令', id('command'), h('input', {
+        id: id('command'), class: 'ts-field', readonly: true, spellcheck: 'false', value: str(s.command), 'data-focus': 'gemini-command',
+      }), '在 Gemini App 的设置里添加自定义本地 MCP 服务器：名称填 tavern-studio，命令只填这一行，不要加参数。'
+        + '它只有提交正文和报告失败两个工具，第一次使用时 Gemini 可能会请你允许它们。'),
+      h('div', { class: 'ts-row ts-row-end' },
+        h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'gemini-copy-command', disabled: !str(s.command),
+          onclick: () => copyGemini('command'), text: g.copied === 'command' ? '已复制' : '复制命令' })),
+      fieldRow('或者导入 JSON 配置', id('mcp'), h('textarea', {
+        id: id('mcp'), class: 'ts-field ts-note-box', rows: '5', readonly: true, spellcheck: 'false', value: str(s.mcpConfig),
+        'data-focus': 'gemini-mcp',
+      }), `也保存在 ${str(s.mcpConfigFile)}。`),
+      h('div', { class: 'ts-row ts-row-end' },
+        h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'gemini-copy-json', disabled: !str(s.mcpConfig),
+          onclick: () => copyGemini('json'), text: g.copied === 'json' ? '已复制' : '复制 JSON' })));
+  }
+
   function generalPanel() {
     const d = state.lib.defaults;
     const hasExternal = Boolean(state.lib.externalApi);
@@ -9190,6 +9341,7 @@ export function mount(container, api, context) {
       d && isPlainObject(d.builtInBackground) ? backgroundPart(d) : null,
       d ? newStoryPart(d) : null,
       imagePart(),
+      geminiPart(),
       hasExternal ? h('section', { class: 'ts-part ts-exec' },
         h('h3', { text: '外部 API' }),
         h('p', { class: 'ts-hint', text: '所有故事共用。哪个故事用它跑后台任务，在那个故事的「规划与分析」里选。' }),
@@ -9236,7 +9388,7 @@ export function mount(container, api, context) {
 
   function writerDefaultsPart(d) {
     const writers = isPlainObject(d.writers) ? d.writers : {};
-    const rows = HANDS.map(({ id: hand, name }) => {
+    const rows = THREAD_HANDS.map(({ id: hand, name }) => {
       const saved = isPlainObject(writers[hand]) ? writers[hand] : {};
       const model = str(saved.model);
       const thinking = str(saved.thinking);
@@ -9265,7 +9417,7 @@ export function mount(container, api, context) {
     const thinking = str(config.thinking);
     const working = (mode) => state.busy && state.directorBusy === mode;
     const save = (next, message) => saveDefaults({ director: { harness: hand, model, thinking, ...next } }, message, 'default-director-hand');
-    const hands = choice(`ts-director-hand-${uid}`, 'default-director-hand', HANDS.map((x) => [x.id, x.name]), hand, (value) => {
+    const hands = choice(`ts-director-hand-${uid}`, 'default-director-hand', THREAD_HANDS.map((x) => [x.id, x.name]), hand, (value) => {
       saveDefaults({ director: { harness: value } }, `默认导演改用 ${handName(value)}。`, 'default-director-hand');
     });
     hands.disabled = state.busy;
@@ -9302,7 +9454,7 @@ export function mount(container, api, context) {
   function backgroundPart(d) {
     const saved = isPlainObject(d.background) ? d.background : {};
     const builtIn = isPlainObject(d.builtInBackground) ? d.builtInBackground : {};
-    const rows = HANDS.map(({ id: hand, name }) => {
+    const rows = THREAD_HANDS.map(({ id: hand, name }) => {
       const mine = isPlainObject(saved[hand]) ? saved[hand] : {};
       const model = str(mine.model);
       const thinking = str(mine.thinking);

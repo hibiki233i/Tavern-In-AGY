@@ -13,13 +13,20 @@ import { ROLE_SLUG, SUBAGENT_TIERS, type SubagentTier } from './roles.js';
 import { IMAGE_ID } from './images.js';
 import { helperAccessOf, type HelperAccess, type HelperVariableStore } from './helper-host.js';
 
-export const harnesses = ['claude-code', 'antigravity', 'codex'] as const;
+/** Engines that run as CodexHost threads: they can be bound, direct a story or take delegated work. */
+export const THREAD_HARNESSES = ['claude-code', 'antigravity', 'codex'] as const;
+export type ThreadHarness = typeof THREAD_HARNESSES[number];
+/** v0.11: the Gemini App's Task mode, woken by the director and handing its text back over a local MCP. */
+export const GEMINI_APP = 'gemini-app' as const;
+/** Every engine a floor can be written by. */
+export const harnesses = [...THREAD_HARNESSES, GEMINI_APP] as const;
 export type Harness = typeof harnesses[number];
+export const isThreadHarness = (h: unknown): h is ThreadHarness => THREAD_HARNESSES.includes(h as ThreadHarness);
 export type DirectorMode = 'thread' | 'subagent';
 export const THREAD_ID = /^[a-zA-Z0-9][\w-]{0,127}$/;
 export const MODEL_OPTION = /^[a-zA-Z0-9._:~-]{1,96}$/;
 export type WriterConfig = { model?: string; thinking?: string };
-export type DirectorBinding = WriterConfig & { thread: string; harness: Harness; createdAt: number };
+export type DirectorBinding = WriterConfig & { thread: string; harness: ThreadHarness; createdAt: number };
 type WriterMetadata = WriterConfig & { writerRole?: string; writerThread?: string };
 export type Pending = WriterMetadata & {
   dispatchKind?: 'direct' | 'director'; stage?: 'dispatching' | 'writing';
@@ -152,7 +159,7 @@ export type Story = {
   /** The library worldbook a helper made or bound as this chat's own (SillyTavern's chat lorebook). */
   helperChatLorebookId?: string;
   id: string; revision: number; card: Card; player: string; floors: Floor[];
-  bindings: Partial<Record<Harness, { thread: string; cursor: string }>>;
+  bindings: Partial<Record<ThreadHarness, { thread: string; cursor: string }>>;
   pending?: Pending;
   draft?: Draft;
   greetingIndex: number; presetId: string | null; lorebookIds: string[];
@@ -218,16 +225,16 @@ export type Library = {
   regexScripts: (RegexScript & { id: string })[];
   // v0.9.2: what a new story starts with, and the models used where a story has chosen none.
   newStoryDefaults: NewStoryDefaults;
-  writerDefaults: Partial<Record<Harness, WriterConfig>>;
-  directorDefault?: WriterConfig & { harness: Harness };
+  writerDefaults: Partial<Record<ThreadHarness, WriterConfig>>;
+  directorDefault?: WriterConfig & { harness: ThreadHarness };
   // v0.9.3: the model background jobs (planning, tables, archive analysis) run on, per director harness.
-  backgroundModels: Partial<Record<Harness, WriterConfig>>;
+  backgroundModels: Partial<Record<ThreadHarness, WriterConfig>>;
   /** The native subagent tier for background jobs when the director runs on Antigravity. */
   backgroundTier?: SubagentTier;
 };
 
 /** Built-in background model where the director's own model is not used. Other harnesses reuse the director's. */
-export const BACKGROUND_DEFAULTS: Partial<Record<Harness, WriterConfig>> = {
+export const BACKGROUND_DEFAULTS: Partial<Record<ThreadHarness, WriterConfig>> = {
   antigravity: { model: 'gemini-4-carbon', thinking: 'low' },
 };
 export const BACKGROUND_TIER_DEFAULT: SubagentTier = 'flash';
@@ -280,10 +287,10 @@ const modelConfig = (raw: unknown): WriterConfig | undefined => {
   return { ...(ok(model) && { model: model as string }), ...(ok(thinking) && { thinking: thinking as string }) };
 };
 
-export function normalizeWriterDefaults(raw: unknown): Partial<Record<Harness, WriterConfig>> {
+export function normalizeWriterDefaults(raw: unknown): Partial<Record<ThreadHarness, WriterConfig>> {
   const v = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
-  const out: Partial<Record<Harness, WriterConfig>> = {};
-  for (const h of harnesses) {
+  const out: Partial<Record<ThreadHarness, WriterConfig>> = {};
+  for (const h of THREAD_HARNESSES) {
     const config = modelConfig(v[h]);
     if (config && (config.model || config.thinking)) out[h] = config;
   }
@@ -293,7 +300,7 @@ export function normalizeWriterDefaults(raw: unknown): Partial<Record<Harness, W
 export function normalizeDirectorDefault(raw: unknown): Library['directorDefault'] {
   const config = modelConfig(raw);
   const harness = (raw as Record<string, unknown> | undefined)?.harness;
-  return config && harnesses.includes(harness as Harness) ? { harness: harness as Harness, ...config } : undefined;
+  return config && isThreadHarness(harness) ? { harness, ...config } : undefined;
 }
 
 export function writeJson(file: string, data: unknown) {
@@ -361,7 +368,7 @@ export function readLibrary(file: string, warnings: string[] = []): Library {
     warnings.push('外部 API 设置无效，已恢复为关闭状态。');
   }
   const d = library.director;
-  if (!d || typeof d.thread !== 'string' || !THREAD_ID.test(d.thread) || !harnesses.includes(d.harness) ||
+  if (!d || typeof d.thread !== 'string' || !THREAD_ID.test(d.thread) || !isThreadHarness(d.harness) ||
       !Number.isFinite(d.createdAt) || d.createdAt < 0 ||
       [d.model, d.thinking].some(v => v !== undefined && (typeof v !== 'string' || !MODEL_OPTION.test(v)))) {
     delete library.director;

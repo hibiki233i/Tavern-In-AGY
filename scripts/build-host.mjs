@@ -117,6 +117,21 @@ const inlineEjsAssets = {
   },
 };
 
+// The Gemini bridge and AX helper sources travel inside backend.mjs; the reader writes them out
+// on setup, so the package stays at six files.
+const inlineGeminiAssets = {
+  name: 'inline-gemini-assets',
+  setup({ onLoad }) {
+    onLoad({ filter: /[/\\]gemini-assets\.ts$/ }, ({ path: file }) => {
+      const read = (name) => JSON.stringify(fs.readFileSync(path.join(path.dirname(file), name), 'utf8'));
+      return { contents: `
+        export function loadGeminiAssets() {
+          return { bridge: ${read('gemini-bridge.mjs')}, helper: ${read('gemini-ax.swift')} };
+        }` };
+    });
+  },
+};
+
 const lazySandbox = {
   name: 'lazy-ejs-sandbox',
   setup({ onResolve }) {
@@ -145,7 +160,7 @@ export async function buildHostExtension({
     const backendEntry = fs.realpathSync(path.join(sourceDir, 'backend.ts'));
     const sandbox = path.join(path.dirname(backendEntry), 'ejs-sandbox.ts');
     const options = { bundle: true, platform: 'node', format: 'esm', target: 'node20', packages: 'bundle' };
-    const plugins = [];
+    const plugins = [inlineGeminiAssets];
     if (fs.existsSync(sandbox)) {
       await build({ ...options, entryPoints: [sandbox], outfile: path.join(staging, 'ejs-sandbox.mjs'),
         plugins: [inlineEjsAssets] });

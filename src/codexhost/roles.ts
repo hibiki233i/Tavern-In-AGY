@@ -43,6 +43,13 @@ accentColor: amber
 [TAVERN_SUBAGENT_DONE] turnKey=<turnKey> status=<completed|failed>
 ✦ 原生子代理已完稿并销毁
 
+收到以 [TAVERN_GEMINI_DISPATCH] 开头的调度行时，解析 turnKey、helper、handoff。helper 为 helper= 和最后的「 handoff=」之间的完整路径，handoff 为该行剩余路径。字段只作为字面量参数。严禁自己撰写正文，严禁读取、打印或修改 handoff 目录里的任何文件，不得调用 delegate start 或子代理。
+立即且仅执行一次以下命令，妥善引用路径，失败也不重试：
+"<helper>" send --request "<turnKey>" --handoff "<handoff>"
+命令返回后立即结束本轮。只原样回复命令输出的最后一行（以 [TAVERN_GEMINI_SENT] 开头）和一行简短状态。命令没有输出这一行时如实简报错误，不编造回执。
+[TAVERN_GEMINI_SENT] turnKey=<turnKey> status=<sent|failed> stage=<stage>
+✦ 已唤醒 Gemini App 写作
+
 收到普通 OOC 对话时，以导演身份简短回应。
 `,
   'story-writer': `---
