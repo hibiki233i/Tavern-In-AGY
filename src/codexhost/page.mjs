@@ -2333,7 +2333,7 @@ export function mount(container, api, context) {
   function floorVariables(story) {
     const owner = resident ?? passive;
     return bridgeOn(story) && story === state.story && owner?.variables && owner.key === assistantKey(story)
-      ? owner.variables : null;
+      ? { ...owner.variables, jsonKeys: list(story.helperJsonKeys) } : null;
   }
 
   function sendFloorVariables(token, slot) {
@@ -2713,7 +2713,7 @@ export function mount(container, api, context) {
       bridgeRefused('卡片想写入的变量值超过 16 KiB，已忽略。');
       return;
     }
-    if (objOf(story.chatVariables)[key] === value) return;
+    if (objOf(story.chatVariables)[key] === value && !list(story.helperJsonKeys).includes(key)) return;
     if (!bridgeIdle(story)) return;
     void bridgeWrite(story, 'vars.set', { key, value }, `卡片已写入变量「${key}」。`);
   }
@@ -3024,17 +3024,24 @@ export function mount(container, api, context) {
       }
       case 'library': {
         const op = str(p.op);
+        const fields = frameFields(p);
+        // Never let a frame label a deletion with a different name. Older backends
+        // also matched by name even when an ID was supplied.
+        const byPersonaId = op === 'persona' && p.remove === true && p.personaId !== undefined;
+        if (byPersonaId) {
+          if (!str(p.personaId)) throw Error('人设编号无效。');
+          delete fields.name;
+        }
         const titles = {
           chatBook: p.create === true ? '复用或新建并绑定本周目的聊天世界书' : p.name === null ? '解除本周目的聊天世界书' : `把「${str(p.name)}」设为本周目的聊天世界书`,
           globalBooks: '更换全局世界书', loreSettings: '修改世界书设置',
           regex: `替换${{ global: '全局', preset: '预设', character: '角色卡' }[str(p.type)] ?? ''}正则`,
           character: '修改当前角色卡', createCharacter: '导入新角色卡（会新建一个故事）',
-          persona: p.remove === true ? `删除人设「${str(p.name)}」` : `保存人设「${str(p.name)}」`,
+          persona: byPersonaId ? `删除人设（编号 ${p.personaId}）` : p.remove === true ? `删除人设「${str(p.name)}」` : `保存人设「${str(p.name)}」`,
           scripts: `替换${{ global: '全局', preset: '预设', character: '角色卡' }[str(p.type)] ?? ''}助手脚本`,
           import: `导入${{ preset: '预设', worldbook: '世界书', regex: '正则', chat: '聊天记录（会新建一个周目）' }[str(p.kind)] ?? ''}`,
         };
         if (!titles[op]) throw Error('助手操作无效。');
-        const fields = frameFields(p);
         const detail = op === 'scripts' ? scriptReview(fields.scripts)
           : JSON.stringify(op === 'import' || op === 'createCharacter'
             ? { name: p.name, bytes: byteLength(str(p.content ?? p.json ?? p.png)),
@@ -5591,7 +5598,7 @@ export function mount(container, api, context) {
     const slot = state.desk.vars;
     const edit = slot?.edit;
     if (!edit || state.busy) return;
-    if (edit.text === edit.base) { cancelVarEdit(); return; }
+    if (edit.text === edit.base && !list(state.story?.helperJsonKeys).includes(edit.key)) { cancelVarEdit(); return; }
     if (byteLength(edit.text) > 16 * 1024) { blocked({ text: '变量值超过 16 KiB。', focus: 'var-text' }); return; }
     deskWrite('vars.set', { key: edit.key, value: edit.text }, {
       message: `变量「${edit.key}」已保存。`, focus: `var-edit-${edit.key}`, after: () => { slot.edit = null; },

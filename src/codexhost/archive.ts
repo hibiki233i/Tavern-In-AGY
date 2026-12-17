@@ -37,13 +37,24 @@ const chatVariables = z.custom<Record<string, string>>(value => plainObject.safe
   Object.values(value as object).every(v => typeof v === 'string') && Object.keys(value as object).length <= 200 &&
   Buffer.byteLength(JSON.stringify(value)) <= 64 * 1024, '聊天变量无效');
 
+// Only non-string JSON values produced by the helper codec may be decoded.
+function validMarker(vars: Record<string, string>, key: string) {
+  if (!Object.hasOwn(vars, key) || !key || key !== key.trim() || [...key].length > 256 || /[{}\n]|::/.test(key)) return false;
+  try {
+    const value = JSON.parse(vars[key]);
+    return typeof value !== 'string' && safeJson(value) && JSON.stringify(value) === vars[key];
+  } catch { return false; }
+}
+
 const archive = z.object({
   version: z.literal(1), cardName: z.string().optional(),
   greetingIndex: z.number().int().min(0).optional(), initState: plainObject.optional(),
-  chatVariables: chatVariables.optional(), floors: z.array(floor),
-});
+  chatVariables: chatVariables.optional(), helperJsonKeys: z.array(z.string()).max(200).optional(), floors: z.array(floor),
+}).refine(({ chatVariables = {}, helperJsonKeys = [] }) =>
+  new Set(helperJsonKeys).size === helperJsonKeys.length && helperJsonKeys.every(key => validMarker(chatVariables, key)),
+  { path: ['helperJsonKeys'] });
 
-export type RestoredArchive = Pick<z.infer<typeof archive>, 'cardName' | 'greetingIndex' | 'initState' | 'chatVariables'> &
+export type RestoredArchive = Pick<z.infer<typeof archive>, 'cardName' | 'greetingIndex' | 'initState' | 'chatVariables' | 'helperJsonKeys'> &
   { floors: Floor[] };
 
 export function parseArchive(json: string): RestoredArchive {
@@ -67,7 +78,9 @@ export function parseArchive(json: string): RestoredArchive {
 }
 
 export function archiveJson(s: Story, extra: { opening: string; floors: unknown[] }) {
+  const keys = [...new Set(s.helperJsonKeys)].filter(key => validMarker(s.chatVariables, key)).sort();
   return JSON.stringify({
+    ...(keys.length && { helperJsonKeys: keys }),
     version: 1, exportedAt: new Date().toISOString(), cardName: s.card.name,
     playthroughName: s.playthroughName, player: s.player, opening: extra.opening,
     greetingIndex: s.greetingIndex, initState: s.initState, chatVariables: s.chatVariables,

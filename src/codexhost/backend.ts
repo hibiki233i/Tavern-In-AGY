@@ -36,7 +36,7 @@ import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrar
   CONTEXT_LIMITS, SUMMARY_PROMPT_BYTES, UNKNOWN_TAG_MODES, STORY_DEFAULT_KEYS, type NewStoryDefaults,
   BACKGROUND_DEFAULTS, BACKGROUND_TIER_DEFAULT } from './store.js';
 import { applyMessageOp, chatParts, chatVariablesFrom, generationTask, helperAccessOf, loreEntryFrom, messageRefs,
-  plainVariables, presetPromptFrom, storeLibraryVariables, type ChatPart, type MessageOp } from './helper-host.js';
+  plainVariables, presetPromptFrom, protectedChat, storeLibraryVariables, type ChatPart, type MessageOp } from './helper-host.js';
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
   readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
@@ -990,7 +990,7 @@ export class Studio {
     const old = id === undefined ? undefined : byId(this.data.personas, id, '人设');
     if (typeof description !== 'string' || Buffer.byteLength(description) > 8 * 1024)
       throw Error('人设描述不能超过 8 KiB。');
-    const persona = { id: old?.id ?? randomUUID(), name: playerName(name), description };
+    const persona = { ...old, id: old?.id ?? randomUUID(), name: playerName(name), description };
     const personas = old ? this.data.personas.map(p => p === old ? persona : p) : [...this.data.personas, persona];
     this.updateLibrary({ personas }, s => old && s.personaId === old.id
       ? { ...s, player: s.player === old.name ? persona.name : s.player } : s);
@@ -1280,7 +1280,9 @@ export class Studio {
   }
   editVars(p: Revision & { key?: string; value?: string }, op: 'set' | 'delete' | 'clear') {
     const s = this.idle(p);
-    const next = { ...s, revision: s.revision + 1, chatVariables: editors.variables(s, op, p.key, p.value) };
+    const chatVariables = editors.variables(s, op, p.key, p.value);
+    const helperJsonKeys = (s.helperJsonKeys ?? []).filter(key => Object.hasOwn(chatVariables, key) && key !== p.key?.trim());
+    const next = { ...s, revision: s.revision + 1, chatVariables, helperJsonKeys };
     this.checkInitialView(next, this.data);
     const result = checkedResponse(this.view(next));
     this.save(next);
@@ -1290,10 +1292,7 @@ export class Studio {
     const s = this.idle(p);
     if (!s.richDisplayEnabled || !s.richBridgeEnabled || !p.variables || typeof p.variables !== 'object' ||
         Array.isArray(p.variables) || jsonBytes(p.variables) > 64 * 1024) throw Error('助手变量无效或超过 64 KiB。');
-    const next = { ...s, revision: s.revision + 1, chatVariables: {} as Story['chatVariables'] };
-    for (const [key, value] of Object.entries(s.chatVariables)) {
-      if (/^[_$]/.test(key)) next.chatVariables[key] = value;
-    }
+    const next = { ...s, revision: s.revision + 1, ...protectedChat(s) };
     for (const [key, value] of Object.entries(p.variables)) {
       if (/^[_$]/.test(key)) continue;
       if (key !== key.trim() || /[{}\n]|::/.test(key)) throw Error('变量名无效。');
@@ -1337,7 +1336,7 @@ export class Studio {
     const s = this.helperWrite(p);
     const value = plainVariables(p.value, '助手变量');
     if (p.scope === 'chat') {
-      const next = { ...s, revision: s.revision + 1, ...chatVariablesFrom(value, s.chatVariables) };
+      const next = { ...s, revision: s.revision + 1, ...chatVariablesFrom(value, s) };
       this.checkInitialView(next, this.data);
       return this.save(next);
     }
@@ -1622,16 +1621,24 @@ export class Studio {
       }
       case 'persona': {
         this.helperWrite(p, false);
+        let old: Persona | undefined;
+        if (p.personaId !== undefined) {
+          if (typeof p.personaId !== 'string') throw Error('人设编号无效。');
+          old = byId(this.data.personas, p.personaId, '人设');
+        } else {
+          const name = playerName(typeof p.name === 'string' ? p.name : '');
+          const matches = this.data.personas.filter(x => x.name === name);
+          if (matches.length > 1) throw Error('存在同名人设，请使用人设编号。');
+          old = matches[0];
+        }
+        if (p.createOnly === true && old) throw Error('已有同名人设。');
         if (p.remove === true) {
-          const persona = this.data.personas.find(x => x.id === p.personaId || x.name === p.name);
-          if (!persona) throw Error('人设不存在。');
-          this.deletePersona({ id: persona.id });
+          if (!old) throw Error('人设不存在。');
+          this.deletePersona({ id: old.id });
           return { stored: true, view: this.view(this.get(p)) };
         }
-        const old = typeof p.personaId === 'string' ? this.data.personas.find(x => x.id === p.personaId)
-          : this.data.personas.find(x => x.name === p.name);
         const description = typeof p.description === 'string' ? p.description : old?.description ?? '';
-        const persona = this.savePersona({ id: old?.id, name: text(p.name ?? old?.name, '人设名', 64), description });
+        const persona = this.savePersona({ id: old?.id, name: typeof p.name === 'string' ? p.name : old?.name ?? '', description });
         return { stored: true, id: persona.id, view: this.view(this.get(p)) };
       }
       case 'scripts': {
@@ -1856,6 +1863,9 @@ export class Studio {
     }
     if (!chat.turns.length) throw Error('去除开场白后没有可导入的楼层。');
     const story = this.newPlaythrough(s, 0, p.playthroughName, chat.greetingIndex);
+    // The JSONL parser restores messages and MVU snapshots, not Host chat variables.
+    story.chatVariables = {};
+    story.helperJsonKeys = [];
     let state = story.initState;
     let bytes = jsonBytes(story);
     const harness = s.preferredHarness ?? 'claude-code';
@@ -1898,6 +1908,7 @@ export class Studio {
     const story = this.newPlaythrough(s, 0, p.playthroughName, greeting);
     if (restored.initState) story.initState = restored.initState;
     story.chatVariables = restored.chatVariables ?? {};
+    story.helperJsonKeys = restored.helperJsonKeys ?? [];
     story.floors = restored.floors;
     if (jsonBytes(story) > (uploaded ? maxBytes + IPC_LIMIT : IPC_LIMIT))
       throw Error('还原后的存档超过 ' + (uploaded ? maxBytes + IPC_LIMIT : IPC_LIMIT) / 1024 / 1024 + ' MiB。');

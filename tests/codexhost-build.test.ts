@@ -211,7 +211,7 @@ async function runReaderProbe(script: string) {
   // Exercise the packaged reader closure with its real RPCs, skipping only the visual DOM.
   const page = readFileSync(join(outDir, 'page.mjs'), 'utf8');
   writeFileSync(join(outDir, 'probe.mjs'), page.replace('  render();\n  void load();\n  return dispose;',
-    '  return { state, applyView, async refresh(){const r=await call("get",{id:state.story.id});applyView(r.view,r.seq)}, readBackground, helperGens, renderBody, prime(){bodyKey=bodySignature()}, syncAssistant, startAssistant, sandboxFrame, helperDo, bridgeFrames, helperTitle, helperReview, reviewRequest, get proposal(){return proposal}, get resident(){return resident} };')
+    '  return { state, applyView, async refresh(){const r=await call("get",{id:state.story.id});applyView(r.view,r.seq)}, readBackground, helperGens, renderBody, prime(){bodyKey=bodySignature()}, syncAssistant, startAssistant, sandboxFrame, floorVariables, helperDo, bridgeFrames, helperTitle, helperReview, reviewRequest, get proposal(){return proposal}, get resident(){return resident} };')
     .replace('  function render() {', '  function render() { syncAssistant(); return;'));
   expect(runBackend(outDir, `
     import assert from 'node:assert/strict';
@@ -527,6 +527,14 @@ it('commits only the displayed variable replacement through the packaged reader 
       o.resident.frame,o.state.story);
     await o.helperReview.kids[3].click();
     assert.deepEqual(read().variables.jsonKeys,['bag','count']);
+    assert.deepEqual(o.floorVariables(o.state.story).jsonKeys,['bag','count']);
+    const {persona} = await rpc['persona.save']({name:'Target',description:''});
+    const deletion = callFrame(o,'library',{op:'persona',remove:true,personaId:persona.id,name:'Fake'});
+    assert(o.helperTitle.textContent.includes(persona.id));
+    assert(!o.helperTitle.textContent.includes('Fake'));
+    assert(!o.helperReview.kids[1].textContent.includes('Fake'));
+    o.helperReview.kids[2].click();
+    await assert.rejects(deletion,/拒绝/);
     const stale = callFrame(o,'store',{...p,revision:o.state.story.revision});
     o.state.story = {...o.state.story,revision:o.state.story.revision+1};
     o.syncAssistant();

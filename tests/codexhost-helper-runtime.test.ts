@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { startHelper } from '../src/codexhost/helper-runtime.mjs';
 
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
@@ -441,4 +441,59 @@ it('keeps the pending snapshot fixed and reviews deletion of the last ordinary k
   await vi.advanceTimersByTimeAsync(0);
   expect(rpcs()[1].params).toEqual({ scope: 'message', messageId: 4, value: {}, revision: 3 });
   answer(2, { revision: 4 });
+});
+
+it('reads restored chat types after restart and invalidates a local draft on a marker-only sync', async () => {
+  const { Studio } = await import('../src/codexhost/backend.js');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'helper-types-'));
+  try {
+    const studio = new Studio(dir);
+    const card = studio.create({ json: '{"name":"渡口","first_mes":"开场"}' });
+    const source = studio.importChat({ ...card, jsonl: '{"mes":"第一楼"}' }).story;
+    const enable = ({ id, revision }: typeof card | typeof source) =>
+      studio.configure({ id, revision, richDisplayEnabled: true, richBridgeEnabled: true });
+    const values = { n: 3, flag: false, arr: [1], obj: { a: true }, literal: '3', text: '{"a":true}' };
+    studio.helperStore({ ...enable(source), scope: 'chat', reviewed: true, value: values });
+    const json = studio.exportStory(source).json;
+    studio.helperStore({ ...enable(card), scope: 'chat', reviewed: true, value: { literal: 3, unrelated: true } });
+    const target = studio.get(card);
+    const restored = studio.importArchive({ ...target, json }).story;
+    const legacy = studio.importArchive({ ...target, json: JSON.stringify({ ...JSON.parse(json), helperJsonKeys: undefined }) }).story;
+    const fresh = new Studio(dir);
+    const { api, snapshot, receive } = opened({});
+    const sync = (story: typeof restored) => {
+      const view = fresh.view(fresh.get(story));
+      receive({ type: 'tavern:statSync', payload: { ...snapshot, chatVariables: view.chatVariables, jsonKeys: view.helperJsonKeys ?? [] } });
+      return api.getVariables({ type: 'chat' });
+    };
+    expect(sync(restored)).toEqual(values);
+    api.replaceVariables({ stale: true }, { type: 'chat' });
+    expect(sync(legacy)).toEqual(JSON.parse(json).chatVariables);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('resolves exact persona IDs before names and refuses ambiguous name writes', async () => {
+  const stale = '00000000-0000-4000-8000-000000000001';
+  const { api, rpcs, answer } = opened({}, { personas: [
+    { id: 'p4', name: stale },
+    { id: 'p1', name: 'p2' }, { id: 'p2', name: '客' }, { id: 'p3', name: '客' },
+  ] });
+  expect(api.getPersona('p2').avatar_id).toBe('p2');
+  expect(() => api.getPersona('客')).toThrow(/同名/);
+  await expect(api.deletePersona('客')).rejects.toThrow(/同名/);
+  await expect(api.deletePersona(stale)).rejects.toThrow(/不存在/);
+  await expect(api.deletePersona(null)).rejects.toThrow(/不存在/);
+  await expect(api.createOrReplacePersona(' 客 ', {})).rejects.toThrow(/同名/);
+  await expect(api.replacePersona('gone', { name: '客' })).rejects.toThrow(/不存在/);
+  expect(rpcs()).toEqual([]);
+  const removed = api.deletePersona('p2');
+  expect(rpcs()[0].params).toEqual({ op: 'persona', remove: true, personaId: 'p2' });
+  answer(1, true);
+  await removed;
+  const created = api.createPersona('新客');
+  expect(rpcs()[1].params).toEqual({ op: 'persona', name: '新客', createOnly: true });
+  answer(2, true);
+  await created;
 });

@@ -117,11 +117,15 @@ export function storeLibraryVariables(store: HelperVariableStore | undefined, sc
   return next;
 }
 
+export function protectedChat(s: Pick<Story, 'chatVariables' | 'helperJsonKeys'>) {
+  const chatVariables = Object.fromEntries(Object.entries(s.chatVariables).filter(([key]) => /^[_$]/.test(key)));
+  const helperJsonKeys = (s.helperJsonKeys ?? []).filter(key => Object.hasOwn(chatVariables, key));
+  return { chatVariables, helperJsonKeys };
+}
+
 /** The chat scope: strings stay as they are, anything else is kept as JSON and read back as JSON. */
-export function chatVariablesFrom(value: Record<string, unknown>, keep: Record<string, string>) {
-  const chatVariables: Record<string, string> = {};
-  const json: string[] = [];
-  for (const [key, old] of Object.entries(keep)) if (/^[_$]/.test(key)) chatVariables[key] = old;
+export function chatVariablesFrom(value: Record<string, unknown>, story: Story) {
+  const { chatVariables, helperJsonKeys: json } = protectedChat(story);
   for (const [key, item] of Object.entries(value)) {
     if (/^[_$]/.test(key) || key === 'stat_data' || item === undefined) continue;
     if (key !== key.trim() || !key || [...key].length > 256 || /[{}\n]|::/.test(key)) throw Error('变量名无效：' + key.slice(0, 40));
@@ -131,6 +135,7 @@ export function chatVariablesFrom(value: Record<string, unknown>, keep: Record<s
       json.push(key);
     }
   }
+  if (Object.keys(chatVariables).length > 200) throw Error('聊天变量不能超过 200 个。');
   if (Buffer.byteLength(JSON.stringify(chatVariables)) > VARIABLE_SCOPE_LIMIT) throw Error('聊天变量超过 64 KiB。');
   return { chatVariables, helperJsonKeys: json.sort() };
 }

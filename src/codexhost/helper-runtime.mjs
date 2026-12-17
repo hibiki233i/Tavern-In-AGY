@@ -676,45 +676,58 @@ export function startHelper(initial, resources, scripts, resident = true) {
   // Personas, read from the expanded bundle when the player allowed it.
   const personaList = () => Array.isArray(resources.personas) ? resources.personas
     : [{ id: s.personaId, name: s.userName, description: resources.persona ?? '' }];
+  const personaNamed = name => {
+    const matches = personaList().filter(p => p.name === name);
+    if (matches.length > 1) throw Error('存在同名人设，请使用人设编号。');
+    return matches[0];
+  };
   const personaOf = id => {
-    const key = id === 'current' || id === undefined ? s.personaId : id;
-    const found = personaList().find(p => p.id === key || p.name === key);
+    const current = id === 'current' || id === undefined;
+    const key = current ? s.personaId : id;
+    // Host-generated IDs must not become name lookups when their owner disappears.
+    const hostId = typeof key === 'string' && /^(?:default|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/i.test(key);
+    const found = typeof key === 'string' && key && (personaList().find(p => p.id === key)
+      ?? (!current && !hostId && personaNamed(key)));
     if (!found) throw Error('人设不存在。');
     return found;
   };
   const personaShape = p => ({ avatar_id: p.id, name: p.name, title: '', description: p.description ?? '',
     position: 0, depth: 2, role: 0, lorebook: '', connections: [], is_default: !!p.isDefault });
-  async function savePersonaAs(old, persona) {
+  async function savePersonaAs(old, persona, createOnly = false) {
     const v = table(persona);
     const name = typeof v.name === 'string' ? v.name : old?.name;
     // Another persona's description is not in the bundle: an empty one means "leave it as it is".
     const unread = old && typeof old.description !== 'string';
     const description = typeof v.description === 'string' && !(unread && v.description === '') ? v.description
       : old?.description;
-    await library('persona')({ ...(old?.id && { personaId: old.id }), name, ...(typeof description === 'string' && { description }) });
+    await library('persona')({ ...(old?.id && { personaId: old.id }), name,
+      ...(createOnly && { createOnly }), ...(typeof description === 'string' && { description }) });
   }
   const personas = {
     getPersonaNames: () => personaList().map(p => p.name), getPersonaIds: () => personaList().map(p => p.id).filter(Boolean),
     getPersona: (id = 'current') => { requireRead(); return personaShape(personaOf(id)); },
     getPersonaAvatarPath: () => null,
     async createPersona(name, persona = {}) {
-      if (personaList().some(p => p.name === name)) throw Error('已有同名人设。');
-      await savePersonaAs(null, { ...table(persona), name });
+      if (typeof name === 'string') name = name.trim();
+      if (personaNamed(name)) throw Error('已有同名人设。');
+      await savePersonaAs(null, { ...table(persona), name }, true);
       return true;
     },
     async createOrReplacePersona(name, persona = {}) {
-      await savePersonaAs(personaList().find(p => p.name === name) ?? null, { ...table(persona), name });
+      if (typeof name === 'string') name = name.trim();
+      await savePersonaAs(personaNamed(name) ?? null, { ...table(persona), name });
       return true;
     },
     replacePersona: async (id, persona) => { await savePersonaAs(personaOf(id), persona); },
     async updatePersonaWith(id, fn) {
-      const next = await fn(personaShape(personaOf(id)));
-      await savePersonaAs(personaOf(id), next);
+      const old = personaOf(id);
+      const next = await fn(personaShape(old));
+      await savePersonaAs(old, next);
       return next;
     },
     async deletePersona(id) {
       const p = personaOf(id);
-      await library('persona')({ remove: true, personaId: p.id, name: p.name });
+      await library('persona')({ remove: true, ...(p.id ? { personaId: p.id } : { name: p.name }) });
       return true;
     },
   };
@@ -1296,7 +1309,10 @@ export function startHelper(initial, resources, scripts, resident = true) {
     if (type !== 'tavern:statSync' || !next || next.storyId !== s.storyId || same(next, s)) return;
     const prev = s, before = last();
     s = next;
-    if (!same(prev.chatVariables, s.chatVariables) || !same(prev.jsonKeys, s.jsonKeys)) scopes.delete('chat');
+    if (!same(prev.chatVariables, s.chatVariables) || !same(prev.jsonKeys, s.jsonKeys)) {
+      flushes.get('chat')?.cancel();
+      scopes.delete('chat');
+    }
     if (!same(prev.statData, s.statData) || before !== last()) scopes.delete('message:' + last());
     if (last() < before) {
       for (const key of scopes.keys()) if (key.startsWith('message:') && Number(key.slice(8)) > last()) scopes.delete(key);

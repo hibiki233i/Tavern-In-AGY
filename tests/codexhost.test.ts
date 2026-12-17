@@ -4009,7 +4009,9 @@ it('replaces regexes, card fields, personas and scripts, and always asks before 
   await studio.helperLibrary({ ...studio.get(ref), op: 'character', patch: { description: '新的描述' } });
   expect(studio.get(ref).card.description).toBe('新的描述');
   await expect(studio.helperLibrary({ ...studio.get(ref), op: 'character', patch: { avatar: 'x' } })).rejects.toThrow();
-  const saved = await studio.helperLibrary({ ...studio.get(ref), op: 'persona', name: '游客', description: '一位游客' }) as any;
+  // A create request has no personaId. The story's own binding is unrelated to the target.
+  const saved = await studio.helperLibrary({ id: ref.id, revision: studio.get(ref).revision,
+    op: 'persona', name: '游客', description: '一位游客' }) as any;
   expect(studio.data.personas.find(p => p.id === saved.id)).toMatchObject({ name: '游客', description: '一位游客' });
   await studio.helperLibrary({ ...studio.get(ref), op: 'persona', remove: true, personaId: saved.id });
   expect(studio.data.personas.some(p => p.id === saved.id)).toBe(false);
@@ -4341,4 +4343,65 @@ it('loads legacy helper fields without rewriting history or resurrecting a detac
   expect(restored.get(child).helperMessageVars).toEqual({});
   expect(restored.get(child).lorebookIds).toEqual([]);
   expect(restored.getLorebook({ id: book.id }).name).toBe(book.name);
+});
+
+it('keeps markers with their own chat through edits, protected replacements, branches and imports', async () => {
+  const { studio, ref, dir } = await helperStory({ directWrite: true });
+  const current = () => studio.get(ref);
+  studio.helperStore({ ...ref, scope: 'chat', value: { n: 3, b: true, arr: [], obj: {}, text: '3' } });
+  const raw = JSON.parse(studio.exportStory(ref).json);
+  expect(raw.helperJsonKeys).toEqual(['arr', 'b', 'n', 'obj']);
+  for (const keys of ['n', [1], ['missing'], ['constructor'], ['n', 'n'], ['bad']]) {
+    const json = JSON.stringify({ ...raw, chatVariables: { ...raw.chatVariables, bad: 'no' }, helperJsonKeys: keys });
+    expect(() => studio.importArchive({ ...current(), json })).toThrow(/存档/);
+  }
+  for (const bad of ['"string"', '{"__proto__":{}}', '{"nested":{"constructor":1}}']) {
+    const json = JSON.stringify({ ...raw, chatVariables: { bad }, helperJsonKeys: ['bad'] });
+    expect(() => studio.importArchive({ ...current(), json })).toThrow(/存档/);
+  }
+  expect(studio.branch({ ...current(), fromFloor: 1 }).story.helperJsonKeys).toEqual(raw.helperJsonKeys);
+  const jsonl = studio.importChat({ ...current(), jsonl: '{"mes":"新故事"}' }).story;
+  expect(jsonl.chatVariables).toEqual({});
+  expect(jsonl.helperJsonKeys ?? []).toEqual([]);
+  studio.editVars({ ...current(), key: ' n ', value: '3' }, 'set');
+  expect(current().helperJsonKeys).toEqual(['arr', 'b', 'obj']);
+  studio.editVars({ ...current(), key: 'arr' }, 'delete');
+  expect(current().helperJsonKeys).toEqual(['b', 'obj']);
+  studio.editVars(current(), 'clear');
+  expect(current().helperJsonKeys).toEqual([]);
+  const json = JSON.stringify({ ...raw, chatVariables: { ...raw.chatVariables, _keep: 'false', $keep: '2' },
+    helperJsonKeys: [...raw.helperJsonKeys, '_keep', '$keep'] });
+  const saved = studio.importArchive({ ...current(), json }).story;
+  studio.helperVars({ ...saved, variables: { n: '3', _keep: '1' } });
+  expect(studio.get(saved).chatVariables).toEqual({ n: '3', _keep: 'false', $keep: '2' });
+  expect(studio.get(saved).helperJsonKeys?.slice().sort()).toEqual(['$keep', '_keep']);
+  studio.helperStore({ ...studio.get(saved), scope: 'chat', value: { n: 3, $keep: false } });
+  const after = new Studio(dir).get(saved);
+  expect(after.helperJsonKeys).toEqual(['$keep', '_keep', 'n']);
+  expect(after.chatVariables).toEqual({ n: '3', _keep: 'false', $keep: '2' });
+});
+
+it('targets persona IDs strictly and preserves uploaded avatars across both editors and restart', async () => {
+  const { studio, ref, dir } = await helperStory({ directWrite: true });
+  const first = studio.savePersona({ name: '客', description: '甲' });
+  const second = studio.savePersona({ name: '客', description: '乙' });
+  const change = (fields: object) => studio.helperLibrary({ id: ref.id, revision: studio.get(ref).revision, op: 'persona', ...fields });
+  for (const remove of [true, false]) {
+    await expect(change({ remove, name: ' 客 ' })).rejects.toThrow(/同名/);
+    for (const personaId of ['gone', '', null, 1])
+      await expect(change({ remove, name: '客', personaId })).rejects.toThrow(/人设/);
+  }
+  await expect(change({ personaId: 'gone', name: '不应新建' })).rejects.toThrow(/不存在/);
+  expect(studio.data.personas.some(p => p.name === '不应新建')).toBe(false);
+  await change({ personaId: second.id, name: '客', remove: true });
+  await expect(change({ name: '客', createOnly: true, description: '不要覆盖' })).rejects.toThrow(/同名/);
+  expect(studio.data.personas.filter(p => p.name === '客')).toEqual([first]);
+  studio.attachAvatar({ target: 'persona', personaId: first.id }, tinyPng().toString('base64'));
+  const avatar = studio.data.personas.find(p => p.id === first.id)!.avatar;
+  expect(avatar).toMatch(/png$/);
+  studio.savePersona({ ...first, name: '舟', description: '改名' });
+  await change({ personaId: first.id, description: '新说明' });
+  expect(new Studio(dir).data.personas.find(p => p.id === first.id)).toMatchObject({ name: '舟', description: '新说明', avatar });
+  await change({ name: '舟', remove: true });
+  expect(studio.data.personas.some(p => p.id === first.id)).toBe(false);
 });
