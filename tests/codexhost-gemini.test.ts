@@ -330,9 +330,9 @@ it('stops a Gemini turn by cancelling the director and disarming the bridge, so 
   expect(f.studio.get(s).floors).toEqual([]);
 });
 
-it('keeps Gemini out of direct mode, bindings, directors and model defaults, and needs it installed', async () => {
+it('keeps Gemini out of bindings, directors and model defaults, and needs a director and an install', async () => {
   const f = fixture(false);
-  await expect(f.studio.start(f.select({ dispatchMode: 'direct', thread: 'x1' }))).rejects.toThrow(/导演模式/);
+  await expect(f.studio.start(f.select({ dispatchMode: 'direct', thread: 'x1' }))).rejects.toThrow(/启动或绑定酒馆导演/);
   await expect(f.studio.start(f.select())).rejects.toThrow(/启动或绑定酒馆导演/);
   await f.bindDirector();
   await expect(f.studio.start(f.select())).rejects.toThrow('还没装好');
@@ -355,6 +355,19 @@ it('keeps Gemini out of direct mode, bindings, directors and model defaults, and
     f.host, undefined, { ready: () => true, refresh: () => {} } as unknown as GeminiApp).catalog();
   expect(catalog.harnesses.map(h => [h.id, h.ready])).toEqual([
     ['claude-code', true], ['antigravity', true], ['codex', true], ['gemini-app', true]]);
+});
+
+it('wakes Gemini for a direct-mode story through the shared director, whatever its execution mode', async () => {
+  const f = fixture();
+  await f.bindDirector();
+  f.studio.configure({ id: f.story.id, revision: f.studio.get(f.story).revision, dispatchMode: 'direct', directorMode: 'subagent' });
+  const { revision } = f.studio.get(f.story);
+  const started = await f.studio.start({ id: f.story.id, revision, harness: 'gemini-app', input: '查看船票' });
+  expect(started.pending).toMatchObject({ harness: 'gemini-app', dispatchKind: 'director', directorThread: DIRECTOR });
+  expect(started.dispatchMode).toBe('direct');
+  expect(started.bindings).toEqual({});
+  // The whole history and the role go inline, as in director mode.
+  expect(readFileSync(join(f.handoff, started.pending!.key + '.md'), 'utf8')).toContain('只续写一楼');
 });
 
 it('archives and restores floors written by Gemini', async () => {

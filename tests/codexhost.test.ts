@@ -3038,6 +3038,76 @@ it('tests models while disabled with a 6500 ms deadline, scoped credentials and 
   } finally { timeout.mockRestore(); }
 });
 
+it('writes a floor through the external API without a director or a thread, and stops, fails and restarts cleanly', async () => {
+  const { dir } = fixture(), pending = gate();
+  const runner = vi.fn<Runner>();
+  const signals: AbortSignal[] = [];
+  const proxy = vi.fn<ProxyFn>().mockImplementationOnce(async (_req, _strict, signal) => {
+    signals.push(signal!);
+    await pending.wait;
+    return chatReply('青禾接过船票，点了点头。');
+  }).mockImplementationOnce((_req, _strict, signal) => {
+    signals.push(signal!);
+    return new Promise(() => {});
+  }).mockResolvedValueOnce(proxyReply({ error: { message: privateKey } }, 500))
+    .mockImplementation(() => new Promise(() => {}));
+  const studio = new Studio(dir, runner, undefined, proxy);
+  const story = studio.create({ json: JSON.stringify(card) });
+  const turn = () => ({ id: story.id, revision: studio.get(story).revision, harness: 'external-api', input: '查看船票' });
+  await expect(studio.start(turn())).rejects.toThrow(/还没有启用/);
+  studio.saveExternalApi({ settings: externalSettings, apiKey: privateKey });
+
+  const started = await studio.start(turn());
+  const key = started.pending!.key;
+  expect(started.pending).toMatchObject({ harness: 'external-api', dispatchKind: 'external', thread: '', turnId: key,
+    model: 'shared-model', writerRole: 'story-writer', stage: 'writing' });
+  expect(started.preferredHarness).toBe('external-api');
+  expect(runner).not.toHaveBeenCalled();
+  const [request] = proxy.mock.calls[0];
+  expect(request).toMatchObject({ mode: 'generate', url: externalUrl, apiKey: privateKey });
+  const { model, messages } = (request as { payload: { model: string; messages: { role: string; content: string }[] } }).payload;
+  expect(model).toBe('shared-model');
+  expect(messages.map(m => m.role)).toEqual(['system', 'user']);
+  expect(messages[0].content).toBe(readRoleInstructions('story-writer'));
+  expect(messages[1].content).toContain('查看船票');
+  expect((await studio.sync(story)).pending?.key).toBe(key);
+
+  pending.release();
+  await vi.waitFor(async () => expect((await studio.sync(story)).floors).toHaveLength(1));
+  const written = studio.get(story);
+  expect(written.floors[0]).toMatchObject({ harness: 'external-api', model: 'shared-model', text: '青禾接过船票，点了点头。' });
+  expect(written.bindings).toEqual({});
+
+  // Stopping aborts the call; nothing is written.
+  const redraw = await studio.regenerate({ id: story.id, revision: written.revision, harness: 'external-api' });
+  expect(redraw.pending).toMatchObject({ mode: 'regenerate', dispatchKind: 'external' });
+  expect((await studio.stop({ id: story.id, key: redraw.pending!.key })).pending).toBeUndefined();
+  expect(signals[1].aborted).toBe(true);
+  expect(studio.get(story).floors[0].candidates ?? [written.floors[0]]).toHaveLength(1);
+
+  // A failed call keeps the turn until it is discarded, and says why without the key.
+  const failing = await studio.start(turn());
+  await vi.waitFor(async () => expect(studio.sync(story)).rejects.toThrow(/HTTP 500/));
+  await expect(studio.sync(story)).rejects.not.toThrow(privateKey);
+  expect(studio.discard({ id: story.id, key: failing.pending!.key }).pending).toBeUndefined();
+
+  // After a restart the call is gone: the turn is reported, never sent again.
+  await studio.start(turn());
+  const restarted = new Studio(dir, runner, undefined, proxy);
+  const calls = proxy.mock.calls.length;
+  await expect(restarted.sync(story)).rejects.toThrow(/中断/);
+  expect(proxy.mock.calls.length).toBe(calls);
+  const left = restarted.get(story).pending!;
+  expect(restarted.discard({ id: story.id, key: left.key }).pending).toBeUndefined();
+
+  // A model name the archive cannot hold is still called but not kept with the turn.
+  studio.saveExternalApi({ settings: { model: 'vendor/model' } });
+  const fresh = new Studio(dir, runner, undefined, proxy);
+  const odd = await fresh.start({ ...turn(), revision: fresh.get(story).revision });
+  expect(odd.pending).not.toHaveProperty('model');
+  expect((proxy.mock.calls.at(-1)![0] as { payload: { model: string } }).payload.model).toBe('vendor/model');
+});
+
 it('runs QRF, TableDB and RUBY asynchronously without a director, sharing payloads and committing once', async () => {
   const { dir, cc } = fixture(), pending = gate();
   const runner = vi.fn<Runner>();

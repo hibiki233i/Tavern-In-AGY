@@ -8,7 +8,7 @@ export { frameFields, resourceWrite };
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
-export const READER_VERSION = '0.11.0';
+export const READER_VERSION = '0.11.1';
 export function versionWarning(versions) {
   if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
   if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
@@ -17,15 +17,22 @@ export function versionWarning(versions) {
 }
 
 const GEMINI_HAND = 'gemini-app';
+const EXTERNAL_HAND = 'external-api';
 const HANDS = [
-  { id: 'claude-code', name: 'Claude Code' },
-  { id: 'antigravity', name: 'Antigravity' },
-  { id: 'codex', name: 'Codex' },
+  // short: the name a phone-width writer row shows; the full name stays for screen readers.
+  { id: 'claude-code', name: 'Claude Code', short: 'Claude' },
+  { id: 'antigravity', name: 'Antigravity', short: 'AGY' },
+  { id: 'codex', name: 'Codex', short: 'Codex' },
   // v0.11: woken by the director in a new background Task; it writes but never directs, binds or picks a model here.
-  { id: GEMINI_HAND, name: 'Gemini App', directorOnly: true },
+  { id: GEMINI_HAND, name: 'Gemini App', short: 'Gemini', writerOnly: true },
+  // v0.11.1: the shared external API (规划与分析), called by the backend itself with its default model.
+  { id: EXTERNAL_HAND, name: '外部 API', short: 'API', writerOnly: true },
 ];
 // Engines with CodexHost threads: the ones a story can bind, a director can run on, and models are set for.
-const THREAD_HANDS = HANDS.filter((x) => !x.directorOnly);
+const THREAD_HANDS = HANDS.filter((x) => !x.writerOnly);
+// Writers that start fresh each turn without a bound thread, so a story picks them in either dispatch mode
+// and a native-subagent director does not pin them away.
+const isWriterOnly = (id) => id === GEMINI_HAND || id === EXTERNAL_HAND;
 // The two story-scoped stage-seven tabs sit beside 本故事; the library tabs follow.
 const TABS = [
   { id: 'story', name: '本故事' },
@@ -272,6 +279,10 @@ const validFullFloors = (text) => /^\d+$/.test(String(text).trim())
 // Stage-six backends report dispatchMode; without it a story keeps the direct, bound-session flow.
 const isDirectorMode = (story) => (typeof story?.dispatchMode === 'string' ? story.dispatchMode === 'director' : false);
 const viaDirector = (pending) => pending?.dispatchKind === 'director';
+// A turn written in a bound thread, which a stop or a discarded draft unbinds; the director, Gemini and
+// the external API leave no binding behind.
+const viaBinding = (item) => !viaDirector(item) && item?.dispatchKind !== 'external'
+  && item?.harness !== GEMINI_HAND && item?.harness !== EXTERNAL_HAND;
 // A turn written by the director's native subagent: no writer thread, only the director's own.
 const viaSubagent = (pending) => viaDirector(pending) && pending?.harness !== GEMINI_HAND
   && (pending?.directorMode === 'subagent' || str(pending?.model).startsWith(SUBAGENT_PREFIX));
@@ -1900,10 +1911,10 @@ export function mount(container, api, context) {
     try { return win.localStorage?.getItem(LAST_STORY_KEY); } catch { return null; }
   }
 
-  const usable = (id) => !state.available || state.available.includes(id);
+  // The external API is ready once 规划与分析 has it switched on with an address and a model; the Host reports the rest.
+  const usable = (id) => (id === EXTERNAL_HAND ? externalReady() : !state.available || state.available.includes(id));
 
-  // Gemini App is woken by the director, so a story in direct mode offers only the thread engines.
-  const handsFor = (story) => (isDirectorMode(story) ? HANDS : THREAD_HANDS);
+  const handsFor = () => HANDS;
   const offered = (story, id) => handsFor(story).some((x) => x.id === id) && usable(id);
 
   function defaultHand(story) {
@@ -1923,12 +1934,13 @@ export function mount(container, api, context) {
     if (story.pending) return story.pending.harness;
     const draft = draftOf(story);
     if (draft && typeof draft.harness === 'string' && draft.harness) return draft.harness;
-    // A native subagent writes on the director's own engine; no other writer can be chosen.
+    // A native subagent writes on the director's own engine; of the other engines only Gemini App and
+    // the external API, which need no subagent, can still be chosen.
     const pinned = pinnedHand(story);
-    if (pinned) return pinned;
     const chosen = state.hands.get(story.id);
-    if (chosen && offered(story, chosen)) return chosen;
-    return defaultHand(story);
+    if (chosen && offered(story, chosen) && (!pinned || chosen === pinned || isWriterOnly(chosen))) return chosen;
+    const fallback = defaultHand(story);
+    return pinned && !isWriterOnly(fallback) ? pinned : fallback;
   }
 
   // ---------- director dispatch: one shared director, a fresh writer per turn
@@ -2017,12 +2029,14 @@ export function mount(container, api, context) {
   const roleName = (slug) => writerRoles().find((r) => r.slug === slug)?.name ?? slug;
   const roleLabel = (role) => (role.slug === DEFAULT_WRITER_ROLE && !role.name.includes('默认') ? `${role.name}（默认）` : role.name);
 
-  const canDispatch = (story, hand) => (isDirectorMode(story)
-    ? directorReady() && usable(hand)
-    : Boolean(story.bindings?.[hand]));
+  const canDispatch = (story, hand) => (hand === EXTERNAL_HAND ? externalReady()
+    : hand === GEMINI_HAND || isDirectorMode(story) ? directorReady() && usable(hand)
+      : Boolean(story.bindings?.[hand]));
 
   // start / regenerate / preview in director mode: no thread, the director picks the session.
   function directorParams(story, hand, extra) {
+    // Gemini App and the external API take only the role, in either dispatch mode.
+    if (isWriterOnly(hand)) return { id: story.id, revision: story.revision, harness: hand, writerRole: writerRole(story), ...extra };
     const base = { id: story.id, revision: story.revision, dispatchMode: 'director' };
     if (isSubagentMode(story)) {
       // The director's own engine writes: no model or thinking goes out, only the tier.
@@ -2042,6 +2056,18 @@ export function mount(container, api, context) {
     };
   }
 
+  // A turn's parameters: a bound thread's selection, or what the director or a fresh writer needs.
+  const turnParams = (story, hand, extra) => (isDirectorMode(story) || isWriterOnly(hand)
+    ? directorParams(story, hand, extra) : selection(extra));
+
+  // What the reader hears once a turn has gone out.
+  function sentText(story, hand, what) {
+    if (hand === EXTERNAL_HAND) return `已交给外部 API，正在${what}`;
+    if (hand === GEMINI_HAND) return `已交给酒馆导演，唤醒 Gemini App ${what}`;
+    if (!isDirectorMode(story)) return `已交给 ${handName(hand)}，正在${what}`;
+    return isSubagentMode(story) ? `已交给酒馆导演，由 ${handName(hand)} 原生子代理${what}` : `已交给酒馆导演，派 ${handName(hand)} ${what}`;
+  }
+
   // The session a director turn is waiting on: its writer once one is writing, otherwise the director.
   function pendingSession(pending) {
     const name = handName(pending.harness);
@@ -2059,8 +2085,10 @@ export function mount(container, api, context) {
   // After a call that may have cleared the bindings, the dock shows the draft, the bind field or the director card.
   const dockFocus = () => {
     const story = state.story;
+    const hand = currentHand();
+    if (hand === EXTERNAL_HAND) return 'draft';
     if (isDirectorMode(story)) return directorReady() ? 'draft' : 'director-create';
-    return story?.bindings?.[currentHand()] ? 'draft' : 'thread';
+    return hand === GEMINI_HAND || story?.bindings?.[hand] ? 'draft' : 'thread';
   };
 
   function adoptStories(stories) {
@@ -3264,7 +3292,7 @@ export function mount(container, api, context) {
         return callResident('global', { name: p.name, path: list(p.path), args: list(p.args) }, 15000);
       case 'request': {
         if (!access.requestHook && !access.generate) throw Error('本故事没有允许脚本读取请求。');
-        const params = isDirectorMode(story) ? directorParams(story, currentHand(), {}) : selection({});
+        const params = turnParams(story, currentHand(), {});
         return invoke('helper.request', { ...params, input: str(p.input) });
       }
       case 'generate': {
@@ -3724,7 +3752,7 @@ export function mount(container, api, context) {
     const directed = isDirectorMode(story);
     const planned = directed && planOf(story) ? '，带着本轮细纲' : '';
     return act(async () => {
-      const plain = directed ? directorParams(story, hand, { input: text }) : selection({ input: text });
+      const plain = turnParams(story, hand, { input: text });
       const params = await hookedParams(story, plain, false);
       const { view, seq } = await call('start', params);
       draftBox.value = '';
@@ -3732,9 +3760,7 @@ export function mount(container, api, context) {
       state.qrfFor.delete(story.id);
       applyView(view, seq);
       pendingScroll = 'bottom';
-      announce(!directed ? `已交给 ${handName(hand)}，正在写第 ${floor} 楼`
-        : isSubagentMode(story) ? `已交给酒馆导演${planned}，由 ${handName(hand)} 原生子代理写第 ${floor} 楼`
-          : `已交给酒馆导演${planned}，派 ${handName(hand)} 写第 ${floor} 楼`);
+      announce(sentText(story, hand, `写第 ${floor} 楼${planned}`));
     }, { refresh: true });
   }
 
@@ -3883,7 +3909,7 @@ export function mount(container, api, context) {
   // A stopped redraw leaves the original last floor exactly as it was; say so.
   // A director sends a fresh writer next time, so only the direct flow asks for a new session.
   function endedText(pending, verb) {
-    const rebind = viaDirector(pending) ? '' : `${handName(pending.harness)} 要重新绑定一个新会话后才能继续执笔。`;
+    const rebind = viaBinding(pending) ? `${handName(pending.harness)} 要重新绑定一个新会话后才能继续执笔。` : '';
     if (!isRedraft(pending)) return `${verb}本轮。${rebind}`;
     return `${verb}重抽，原来的第 ${lastIndex(state.story)} 楼没有变化。${rebind}`;
   }
@@ -3967,7 +3993,7 @@ export function mount(container, api, context) {
     const hand = currentHand();
     const last = story?.floors?.at(-1);
     if (!story || sendHeld(story) || !last || !canDispatch(story, hand)) return;
-    const directed = isDirectorMode(story);
+    const directed = isDirectorMode(story) || isWriterOnly(hand);
     void act(async () => {
       let params;
       if (directed) {
@@ -3980,9 +4006,7 @@ export function mount(container, api, context) {
       const { view, seq } = await call('regenerate', params);
       applyView(view, seq);
       pendingScroll = 'bottom';
-      announce(!directed ? `已交给 ${handName(hand)}，正在重抽第 ${last.index} 楼`
-        : isSubagentMode(story) ? `已交给酒馆导演，由 ${handName(hand)} 原生子代理重抽第 ${last.index} 楼`
-          : `已交给酒馆导演，派 ${handName(hand)} 重抽第 ${last.index} 楼`);
+      announce(sentText(story, hand, `重抽第 ${last.index} 楼`));
     }, { refresh: true });
   }
 
@@ -4181,7 +4205,7 @@ export function mount(container, api, context) {
     if (!story || !draft || state.busy) return;
     const name = handName(draft.harness);
     const safe = draft.mode === 'regenerate' ? `原来的第 ${lastIndex(story)} 楼没有变化` : '正式剧情没有变化';
-    const rebind = isDirectorMode(story) ? '' : `${name} 要重新绑定一个新会话后才能继续执笔。`;
+    const rebind = isDirectorMode(story) || !viaBinding(draft) ? '' : `${name} 要重新绑定一个新会话后才能继续执笔。`;
     state.salvaging = 'discard';
     void act(async () => {
       const { view, seq } = await call('draft.discard', { id: story.id, revision: story.revision });
@@ -4251,9 +4275,7 @@ export function mount(container, api, context) {
     const story = state.story;
     void act(async () => {
       // A director-mode preview needs no bound thread; the writer choices shape the prompt instead.
-      const params = isDirectorMode(story)
-        ? directorParams(story, currentHand(), { input: text })
-        : selection({ input: text });
+      const params = turnParams(story, currentHand(), { input: text });
       let result;
       try {
         const detail = await invoke('previewDetail', params);
@@ -7315,7 +7337,8 @@ export function mount(container, api, context) {
       ? h('div', { class: 'ts-confirm', role: 'group', 'aria-label': '确认放弃草稿' },
         h('p', {
           text: `放弃这份草稿？${redraft ? `原来的第 ${n} 楼` : '正式剧情'}不会有任何变化`
-            + (isDirectorMode(story) ? '，下一轮导演会派新的写手接着写。' : `，${name} 的专用会话会解除绑定，之后要重新绑定一个新会话。`),
+            + (isDirectorMode(story) ? '，下一轮导演会派新的写手接着写。'
+              : viaBinding(draft) ? `，${name} 的专用会话会解除绑定，之后要重新绑定一个新会话。` : '。'),
         }),
         h('div', { class: 'ts-row ts-row-end' },
           h('button', { class: 'ts-btn', type: 'button', 'data-focus': 'salvage-keep', onclick: cancelDiscardDraft, text: '保留' }),
@@ -7833,16 +7856,27 @@ export function mount(container, api, context) {
       // With the mode switch beside it, the visible heading moves into that row; the legend still names the group.
       h('legend', { class: modes ? 'ts-sr' : null, text: heading }),
       h('div', { class: 'ts-hand-row' }, handsFor(story).map((x) => {
-        const off = !usable(x.id);
-        const pinned = Boolean(native) && x.id !== native;
         const gemini = x.id === GEMINI_HAND;
+        const external = x.id === EXTERNAL_HAND;
+        // Gemini is woken by the director, which a direct-mode story may not have started.
+        const waiting = gemini && usable(x.id) && !directed && !directorReady();
+        const off = !usable(x.id) || waiting;
+        const pinned = Boolean(native) && x.id !== native && !isWriterOnly(x.id);
         // With a director every ready writer can be sent at once; the pill names its chosen model.
-        const model = !off && directed && !native && !gemini ? shortModel(writerPick(story, x.id).model) : '';
+        const model = !off && directed && !native && !isWriterOnly(x.id) ? shortModel(writerPick(story, x.id).model) : '';
         let status;
-        let title = model ? `${x.name}，模型 ${model}` : null;
-        if (off) {
-          status = h('span', { class: 'ts-hand-state', text: gemini ? '未安装' : '不可用' });
+        let title = model ? `${x.name}，模型 ${model}` : x.name;
+        if (waiting) {
+          status = h('span', { class: 'ts-hand-state', text: '需要导演' });
+          title = 'Gemini App 由酒馆导演唤醒。先在「通用设定 → 酒馆导演」里启动导演，直连模式的故事也能选它。';
+        } else if (off) {
+          status = h('span', { class: 'ts-hand-state', text: gemini ? '未安装' : external ? '未启用' : '不可用' });
           if (gemini) title = '先在「通用设定 → Gemini App」里安装，并在 Gemini 里关联 tavern-studio 本地 MCP。';
+          if (external) title = '先在「规划与分析 → 后台执行器与外部 API」里启用外部 API，并填好接口地址和默认模型。';
+        } else if (external) {
+          const name = str(state.lib.externalApi?.settings?.model);
+          status = h('span', { class: 'ts-hand-state', text: shortModel(name) || '已启用' });
+          title = `书房后端直接调用外部 API（${name}，${hostOf(state.lib.externalApi?.settings?.url)}）写这一楼，不经过导演。`;
         } else if (pinned) {
           status = h('span', { class: 'ts-hand-state', text: '此模式不可切换' });
           title = `原生子代理模式固定由导演所在的 ${handName(native)} 执笔；切回「跨引擎子会话」才能换后端。`;
@@ -7874,6 +7908,7 @@ export function mount(container, api, context) {
             },
           }),
           h('span', { class: 'ts-hand-name', text: x.name }),
+          h('span', { class: 'ts-hand-short', 'aria-hidden': 'true', text: x.short }),
           status);
       })));
     if (!modes) return set;
@@ -7979,7 +8014,9 @@ export function mount(container, api, context) {
     const name = handName(hand);
     const total = lastIndex(story);
     const directed = isDirectorMode(story);
-    const binding = directed ? null : story.bindings[hand];
+    // Gemini App and the external API write without a bound thread in either mode.
+    const fresh = directed || isWriterOnly(hand);
+    const binding = fresh ? null : story.bindings[hand];
     const job = jobOf(story);
     // A send waiting on its plan keeps the very action it was planned for.
     const planning = state.autoSend?.storyId === story.id;
@@ -7989,7 +8026,7 @@ export function mount(container, api, context) {
     draftBox.disabled = state.busy || planning;
     sendBtn = h('button', {
       class: 'ts-primary', type: 'button', 'data-hand': hand, 'data-focus': 'send',
-      disabled: sendHeld(story) || !draftBox.value.trim() || (directed && !canDispatch(story, hand)),
+      disabled: sendHeld(story) || !draftBox.value.trim() || !canDispatch(story, hand),
       onclick: () => { void send(); },
       title: qrf && !plan ? '先规划本轮细纲，再交给导演续写（⌘/Ctrl + Enter）' : '⌘/Ctrl + Enter',
       text: state.busy ? '正在发送…' : planning ? '细纲规划中…' : `交给 ${name} 续写`,
@@ -8019,10 +8056,10 @@ export function mount(container, api, context) {
         redraftButton(story, hand),
         sendBtn);
     return h('div', { class: 'ts-write' },
-      directed ? writerBar(story, hand) : h('p', { class: 'ts-thread' },
+      fresh ? writerBar(story, hand) : h('p', { class: 'ts-thread' },
         h('span', { text: `写作会话 ${binding.thread.slice(0, 8)}` }),
         threadButton(binding.thread, '打开')),
-      directed ? rolesTip() : null,
+      fresh ? rolesTip() : null,
       plan ? planSlip(story, plan) : null,
       draftBox,
       qrf ? qrfLine(story, plan, planning) : null,
@@ -8129,6 +8166,18 @@ export function mount(container, api, context) {
       })));
   }
 
+  // Gemini picks its model in its own window and the external API uses the default model set in
+  // 规划与分析: either reads as a fixed value where the model select would be.
+  function fixedModel(hand) {
+    const external = hand === EXTERNAL_HAND;
+    const model = str(state.lib.externalApi?.settings?.model);
+    const text = external ? `外部 API：${model || '未设置模型'}` : '模型：在 Gemini 里选';
+    return h('select', {
+      class: 'ts-choice ts-writer-model ts-writer-tier is-fixed', 'aria-label': '写手模型', 'data-focus': 'writer-model', disabled: true,
+      title: external ? '用「规划与分析 → 全局外部 API 设置」里的默认模型，在那里更换' : 'Gemini App 用它自己窗口里选中的模型',
+    }, h('option', { value: '', text }));
+  }
+
   // Native-subagent mode: one tier select takes the place of model and thinking. An Antigravity
   // director offers four tiers; any other engine's subagent inherits, shown fixed rather than as a choice.
   function tierSelect(story) {
@@ -8150,6 +8199,7 @@ export function mount(container, api, context) {
 
   // Director mode: model, thinking depth and writer role for the next turn, one compact line.
   function writerBar(story, hand) {
+    if (isWriterOnly(hand)) return writerRow(story, hand, fixedModel(hand), null);
     if (isSubagentMode(story)) return writerRow(story, hand, tierSelect(story), null);
     const pick = writerPick(story, hand);
     const models = modelsOf(hand);
@@ -8197,10 +8247,11 @@ export function mount(container, api, context) {
     const thread = state.director?.thread;
     return h('div', {
       class: `ts-writer-bar${depth ? '' : ' is-plain'}`, role: 'group',
-      'aria-label': isSubagentMode(story) ? `${handName(hand)} 原生子代理设置` : `${handName(hand)} 写手设置`,
+      'aria-label': isSubagentMode(story) && !isWriterOnly(hand) ? `${handName(hand)} 原生子代理设置` : `${handName(hand)} 写手设置`,
     },
     model, depth, role,
-    openThread && thread ? h('button', {
+    // The external API never goes through the director, so its session has nothing to show for it.
+    openThread && thread && hand !== EXTERNAL_HAND ? h('button', {
       class: 'ts-mini ts-writer-link', type: 'button', 'data-focus': 'director-open',
       title: `在 CodexHost 打开酒馆导演的会话（${thread.slice(0, 8)}）`, onclick: () => openThread(thread), text: '导演会话',
     }) : null);
@@ -8299,7 +8350,8 @@ export function mount(container, api, context) {
     const session = pendingSession(pending);
     const model = pendingModel(pending);
     // A director spends no bound session: abandoning a turn only means sending it again.
-    const after = directed ? `放弃${round}后可以直接重新发送。` : `放弃${round}后，要为 ${name} 重新绑定一个新会话。`;
+    const after = directed || pending.dispatchKind === 'external' ? `放弃${round}后可以直接重新发送。`
+      : `放弃${round}后，要为 ${name} 重新绑定一个新会话。`;
     const sessions = () => [
       threadButton(session.thread, session.label),
       session.extra ? threadButton(session.extra, '导演会话') : null,
@@ -8376,7 +8428,11 @@ export function mount(container, api, context) {
             }) : null)));
     }
     let waiting;
-    if (!directed) {
+    if (pending.dispatchKind === 'external') {
+      waiting = redraft
+        ? `外部 API${model} 正在重抽第 ${n} 楼，写好后会作为新候选出现在上方。${safe}`
+        : `外部 API${model} 正在写第 ${n + 1} 楼，写完后会自动出现在上方。最长等 3 分钟，超时会报错。`;
+    } else if (!directed) {
       waiting = redraft
         ? `${name} 正在重抽第 ${n} 楼，写好后会作为新候选出现在上方。${safe}`
         : `${name} 正在写第 ${n + 1} 楼。写完后会自动出现在上方。`;
@@ -8426,20 +8482,21 @@ export function mount(container, api, context) {
     applyDock();
     const hand = currentHand();
     const directed = isDirectorMode(story);
-    // Until a director exists its card is the only thing to do here, so the writer row waits.
-    const setup = directed && !held(story) && !directorReady();
+    // Until a director exists its card is the only thing to do here, so the writer row waits, unless the
+    // external API, which needs no director, is there to pick instead.
+    const setup = directed && hand !== EXTERNAL_HAND && !held(story) && !directorReady();
     let panel;
     if (story.pending) panel = pendingPanel(story);
     else if (draftOf(story)) panel = heldPanel(story);
     else if (setup) panel = directorSetupPanel();
-    else if (!directed && !story.bindings?.[hand]) panel = bindPanel(hand);
+    else if (!directed && !isWriterOnly(hand) && !story.bindings?.[hand]) panel = bindPanel(hand);
     else panel = writePanel(story, hand);
     dock.dataset.hand = setup ? state.defaultDirector.harness : hand;
     const job = jobOf(story);
     // The body scrolls inside a dock set shorter than its content; the grip stays on the top edge.
     dockBody.replaceChildren(h('div', { class: 'ts-measure' },
       job ? jobBar(story, job) : null,
-      setup ? null : handPicker(story, hand, turnHeld(story)), panel));
+      setup && !externalReady() ? null : handPicker(story, hand, turnHeld(story)), panel));
     if (dock.firstChild !== dockGrip || dock.lastChild !== dockBody) dock.replaceChildren(dockGrip, dockBody);
     keepDockEnd();
   }
@@ -10566,7 +10623,7 @@ export function mount(container, api, context) {
       h('div', { class: 'ts-entries' },
         toggleRow({
           focus: 'extapi-enabled', checked: v.enabled, title: '启用外部 OpenAI 兼容 API',
-          meta: '所有故事共用这一套设置；只有把后台执行器设为「外部 API」的故事才会调用它。',
+          meta: '所有故事共用这一套设置。把后台执行器设为「外部 API」的故事用它跑后台任务；在底栏选「外部 API」执笔时，也用它写正文。',
           onchange: (on) => { v.enabled = on; sync(); },
         })),
       fieldRow('接口地址', id('url'), field('url', { type: 'url', inputmode: 'url', placeholder: 'https://api.openai.com/v1' }),

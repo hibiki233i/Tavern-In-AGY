@@ -43,6 +43,7 @@ git log --left-right --oneline main...origin/main
 
 ## 同步记录
 
+- Host v0.11.1（基于 bea93e0）让 Gemini App 和外部 API 都能在底栏选为写手。Gemini 不再受「原生子代理」模式锁定，直连模式的故事也能选它（仍由共享导演唤醒）。外部 API 是新的第五个写手 `external-api`：书房后端用「规划与分析」里的全局外部 API 设置和默认模型直接请求，角色指令作为 system 消息，不需要导演或绑定会话；调用只在内存里，停止即中止请求，后端重启后这一轮报中断、不会重发。手机宽度下写手用短名排成一行。验证入口见 tests/codexhost.test.ts（外部 API 写手）、tests/codexhost-gemini.test.ts（直连模式唤醒 Gemini）和 tests/host-browser.mjs（写手选择）。AGY 保持 v0.10.0，本次未合并 upstream/main。
 - Host v0.11.0（基于 03eca73，合并了 v0.10.3–v0.10.5）新增 Gemini App 写手：导演运行本地 AX 助手，在 Gemini 里后台新建一个 Task 对话，把整轮材料作为消息发出；Gemini 通过本地 MCP `tavern-studio` 交回正文，bridge 只返回状态码以免被 Gemini 当成注入拦下（permission_denied）。助手 v2 能停止本轮的 Gemini 任务、约一分钟内发现结束未交稿、在上一轮酒馆任务未结束时照常新建对话；另有按天任务计数和孤立交接文件清理。新 RPC 为 gemini.status、gemini.setup、gemini.probe，bridge 和 Swift 源码嵌在 backend.mjs 里，包仍为 6 个文件。阅读器底部栏可拖动调整高度；手机上执笔者排成一行、输入框 16px、新增「全屏」（无元素全屏时用覆盖层并跟随软键盘）。设计与联调记录见 docs/gemini-app/PLAN.md，验证入口见 tests/codexhost-gemini.test.ts 和 tests/host-browser.mjs。AGY 保持 v0.10.0，本次未合并 upstream/main。
 - Host v0.10.5（基于 582b5b2）修复助手写入请求携带未定义的可选字段导致 MVU 全局变量初始化失败。tests/host-browser.mjs 检查传输前的未定义字段，并验证全局变量重启后仍可读取。AGY 保持 v0.10.0，本次未合并 upstream/main 或 Gemini 分支。
 - Host v0.10.4（基于 918926e）在助手沙箱加载外部模块前提供 Vue 3 运行时与 YAML，通过现有写入队列支持 SillyTavern.saveChat，修复 MVU 启动报错。浏览器回归见 tests/host-browser.mjs。AGY 保持 v0.10.0，本次未合并 upstream/main。

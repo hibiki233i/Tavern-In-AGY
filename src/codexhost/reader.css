@@ -24,6 +24,7 @@
   --ts-azurite: #74a0c9;
   --ts-malachite: #66b093;
   --ts-amethyst: #ad94d6;
+  --ts-umber: #c99467;
   --ts-cinnabar: #e07259;
   --ts-on-pigment: #1d1b17;
   --ts-wash: rgba(238, 230, 215, 0.045);
@@ -68,6 +69,7 @@
   --ts-azurite: #2b5c8a;
   --ts-malachite: #216f57;
   --ts-amethyst: #6b4a94;
+  --ts-umber: #85522a;
   --ts-cinnabar: #ab3d28;
   --ts-on-pigment: #f4f5f0;
   --ts-wash: rgba(20, 18, 14, 0.04);
@@ -84,6 +86,7 @@
 .ts-root [data-hand="antigravity"] { --hand: var(--ts-azurite); }
 .ts-root [data-hand="codex"] { --hand: var(--ts-malachite); }
 .ts-root [data-hand="gemini-app"] { --hand: var(--ts-amethyst); }
+.ts-root [data-hand="external-api"] { --hand: var(--ts-umber); }
 .ts-root [data-hand="card"] { --hand: var(--ts-card); }
 .ts-root [data-hand="imported"] { --hand: var(--ts-ink-muted); }
 
@@ -1176,7 +1179,7 @@
 
 .ts-hand-row {
   display: grid;
-  /* Four writers in director mode: one row while each pill keeps about 96px, three in a sidebar. */
+  /* Five writers: one row while each pill keeps about 96px, wrapping in a sidebar. */
   grid-template-columns: repeat(auto-fit, minmax(min(96px, 100%), 1fr));
   border: 1px solid var(--ts-rule);
   border-radius: 6px;
@@ -1226,6 +1229,10 @@
   white-space: nowrap;
 }
 
+.ts-hand-short {
+  display: none;
+}
+
 .ts-hand-state {
   overflow: hidden;
   color: var(--ts-ink-muted);
@@ -1246,7 +1253,7 @@
   opacity: 1;
 }
 
-.ts-hand:has(input:checked) .ts-hand-name {
+.ts-hand:has(input:checked) :is(.ts-hand-name, .ts-hand-short) {
   color: var(--ts-ink-bright);
 }
 
@@ -1259,7 +1266,7 @@
   cursor: not-allowed;
 }
 
-.ts-hand:has(input:disabled:not(:checked)) .ts-hand-name {
+.ts-hand:has(input:disabled:not(:checked)) :is(.ts-hand-name, .ts-hand-short) {
   color: var(--ts-ink-muted);
 }
 
@@ -4224,8 +4231,27 @@ textarea.ts-helper-code {
 /* A phone-width reader: the writers fit one short row, named only; the select below them and each
    pill's title still say which model is chosen. */
 @container ts (max-width: 480px) {
+  /* Five short names fit a 375px phone on one row. */
   .ts-hand-row {
-    grid-template-columns: repeat(auto-fit, minmax(min(72px, 100%), 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(60px, 100%), 1fr));
+  }
+
+  .ts-hand-name {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .ts-hand-short {
+    display: block;
+    overflow: hidden;
+    color: var(--ts-ink);
+    font-size: 12.5px;
+    font-weight: 500;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .ts-hand {

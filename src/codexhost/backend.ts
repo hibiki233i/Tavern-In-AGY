@@ -34,7 +34,7 @@ import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrar
   IMAGE_DEFAULTS, IMAGE_HARNESSES, normalizeImageSettings, type ImageTarget,
   type Card, type Candidate, type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig,
   CONTEXT_LIMITS, SUMMARY_PROMPT_BYTES, UNKNOWN_TAG_MODES, STORY_DEFAULT_KEYS, type NewStoryDefaults,
-  BACKGROUND_DEFAULTS, BACKGROUND_TIER_DEFAULT, GEMINI_APP, THREAD_HARNESSES, isThreadHarness, type ThreadHarness } from './store.js';
+  BACKGROUND_DEFAULTS, BACKGROUND_TIER_DEFAULT, EXTERNAL_API, GEMINI_APP, THREAD_HARNESSES, isThreadHarness, type ThreadHarness } from './store.js';
 import { armRequest, axFailure, GEMINI_FILES, GEMINI_MESSAGE_RESERVE, GEMINI_REQUEST, GeminiApp, geminiEnded, geminiMessage,
   geminiOutcome, geminiTitle, newNonce, SENT_STAGES, type GeminiUsageEvent } from './gemini.js';
 import { applyMessageOp, chatParts, chatVariablesFrom, generationTask, helperAccessOf, imageHostsOf, loreEntryFrom, messageRefs,
@@ -42,7 +42,7 @@ import { applyMessageOp, chatParts, chatVariablesFrom, generationTask, helperAcc
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
   readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
-export const HOST_VERSION = '0.11.0';
+export const HOST_VERSION = '0.11.1';
 function hostVersions() {
   try {
     const { version } = JSON.parse(readFileSync(new URL('./manifest.json', import.meta.url), 'utf8'));
@@ -246,6 +246,7 @@ function target(h: string): Harness {
 /** An engine with CodexHost threads: directors, bindings, models and delegated work. */
 function threadTarget(h: string): ThreadHarness {
   if (h === GEMINI_APP) throw Error('Gemini App 只能写正文，不能用作导演、绑定会话或设置模型。');
+  if (h === EXTERNAL_API) throw Error('外部 API 只能写正文，不能用作导演或绑定会话。');
   if (!isThreadHarness(h)) throw Error('不支持此后端。');
   return h;
 }
@@ -2104,10 +2105,10 @@ export class Studio {
   // A director's writer starts fresh every turn, so its history fills what the task file allows, less
   // the role instructions that may be written in front of it. A bound thread keeps the short window.
   private writerBudget(s: Story, p: Dispatch) {
-    if (!(p.dispatchMode === 'director' || (!p.thread && s.dispatchMode === 'director'))) return {};
-    // Gemini gets the role instructions inline and the message's own frame around the task.
-    const gemini = p.harness === GEMINI_APP;
-    const inline = gemini || (p.directorMode ?? s.directorMode) === 'subagent';
+    // Gemini and the external API start fresh every turn in either dispatch mode, with the role inline.
+    const gemini = p.harness === GEMINI_APP, fresh = gemini || p.harness === EXTERNAL_API;
+    if (!fresh && !(p.dispatchMode === 'director' || (!p.thread && s.dispatchMode === 'director'))) return {};
+    const inline = fresh || (p.directorMode ?? s.directorMode) === 'subagent';
     const writerRole = p.writerRole ?? s.writerRole ?? 'story-writer';
     let reserve = gemini ? GEMINI_MESSAGE_RESERVE : 0;
     if (inline || writerRole === 'story-writer') {
@@ -2153,8 +2154,7 @@ export class Studio {
     const retry = p.regenerate === true;
     if (retry && !s.floors.length) throw Error('暂无可重抽的楼层。');
     const input = retry ? s.floors.at(-1)!.input : editedText(p.input ?? '', 64, '行动');
-    const director = p.dispatchMode === 'director' || (!p.thread && s.dispatchMode === 'director');
-    const { parts, matchedLore } = await this.composeTurn(s, input, retry, director ? this.writerBudget(s, p) : {});
+    const { parts, matchedLore } = await this.composeTurn(s, input, retry, this.writerBudget(s, p));
     return { id: s.id, revision: s.revision, parts, matchedLore: matchedLore.length };
   }
   private async dispatch(p: Dispatch, mode: 'append' | 'regenerate') {
@@ -2165,10 +2165,9 @@ export class Studio {
     const input = retry ? s.floors.at(-1)!.input : p.input ?? '';
     if (p.dispatchMode !== undefined) dispatchMode(p.dispatchMode);
     const directed = p.dispatchMode === 'director' || (!p.thread && s.dispatchMode === 'director');
-    if (h === GEMINI_APP) {
-      if (!directed) throw Error('Gemini App 由酒馆导演唤醒，请切换到导演模式。');
-      return this.dispatchGemini(s, p, mode, input, run);
-    }
+    // Neither needs a bound thread, so a story picks them in either dispatch mode.
+    if (h === GEMINI_APP) return this.dispatchGemini(s, p, mode, input, run);
+    if (h === EXTERNAL_API) return this.dispatchExternal(s, p, mode, input);
     if (directed) return this.dispatchDirector(s, p, h, mode, input, run);
     const binding = s.bindings[h];
     if (!binding || binding.thread!==localThreadId(p.thread)) throw Error('请先绑定专用会话。');
@@ -2239,6 +2238,47 @@ export class Studio {
         ack.turnId === current.turn?.turnId || ack.status !== 'running')
       throw Error('发送状态不明，请检查导演会话。');
     return this.save({ ...reserved, pending: { ...pending, turnId: ack.turnId, directorTurnId: ack.turnId } });
+  }
+  // v0.11.1: the backend sends the turn to the shared external API itself, with the writer role as the
+  // system message. The call lives only in memory, so a restart loses it: the turn is then discarded,
+  // never sent twice.
+  private async dispatchExternal(s: Story, p: Dispatch, mode: Draft['mode'], input: string) {
+    const settings = normalizeExternalApi(this.data.externalApi, {});
+    if (!settings.enabled) throw Error('外部 API 还没有启用，请先在「规划与分析 → 全局外部 API 设置」里打开。');
+    if (!settings.url || !settings.model) throw Error('外部 API 还缺少接口地址或默认模型。');
+    const apiKey = readApiKey(this.dir);
+    const writerRole = writerSlug(p.writerRole ?? s.writerRole ?? 'story-writer');
+    ensureManagedRoles(this.codexhostDir);
+    const { prompt, matchedLore, takeover } = await this.composeTurn(s, input, mode === 'regenerate',
+      this.writerBudget(s, p), p.promptParts);
+    let instructions = readRoleInstructions(writerRole, this.codexhostDir);
+    // As for a director's inline writer: the table takes over the summary, so the role does not ask for one.
+    if (takeover && writerRole === 'story-writer')
+      instructions = instructions.replace('、<memory_summary>本楼摘要</memory_summary>', '');
+    if (Buffer.byteLength(instructions) + Buffer.byteLength(prompt) > REPLY_LIMIT)
+      throw Error('角色指令与本轮任务合计超过 256 KiB，请精简。');
+    if (this.get(s) !== s) throw Error('存档已变更，请刷新。');
+    const key = randomUUID();
+    // Only a model name the archive format accepts is kept with the floor; the call uses it either way.
+    // The key stands in for a receipt: the call starts here, so nothing can be lost between send and ack.
+    const pending: Pending = { key, mode, input, player: s.player, harness: EXTERNAL_API, thread: '', turnId: key, dispatchKind: 'external',
+      stage: 'writing', writerRole, ...(MODEL_OPTION.test(settings.model) && { model: settings.model }),
+      startedAt: Date.now(), matchedLoreCount: matchedLore.length };
+    const saved = this.save({ ...s, pending, preferredHarness: EXTERNAL_API, writerRole });
+    const messages: ExternalTask['messages'] = instructions
+      ? [{ role: 'system', content: instructions }, { role: 'user', content: prompt }]
+      : [{ role: 'user', content: prompt }];
+    this.externalRuns.start(key, { messages, settings, apiKey }, this.proxy);
+    return saved;
+  }
+  private syncExternal(current: Story, req: Pending) {
+    const run = this.externalRuns.peek(req.key);
+    if (!run) throw Error('外部 API 的这一轮已经中断（书房后端可能重启过），未写入。请放弃本轮后重试。');
+    if (run.status === 'running') return current;
+    if (run.status === 'failed') throw Error(`${run.error}未写入，可以放弃本轮后重试。`);
+    const saved = this.completeTurn(current, req, '', req.key, run.text, true);
+    this.externalRuns.take(req.key);
+    return saved;
   }
   private async directorPreflight(director: NonNullable<Library['director']>, run: Runner) {
     const current = await run(['thread', 'read', director.thread]);
@@ -2810,6 +2850,7 @@ export class Studio {
       if (this.activeStops.has(req.key)) return s;
       throw Error('停止结果未确认，请重试停止或放弃本轮。');
     }
+    if (req.dispatchKind === 'external') return this.syncExternal(s, req);
     // A lost director ack is recoverable by task name / turn key without replaying the send.
     if (req.dispatchKind === 'director') return this.syncDirector(p, req, run, started);
     if (!req.turnId) throw Error('未收到发送回执，请先检查原线程，必要时放弃本轮。');
@@ -2971,11 +3012,13 @@ export class Studio {
     if (Buffer.byteLength(rawText) > REPLY_LIMIT) throw Error('结果超过 256 KiB，未写入。');
     const directed = req.dispatchKind === 'director';
     const { key, harness, input, matchedLoreCount, mode = 'append', startedAt, player = current.player } = req;
+    // Only a bound thread moves its cursor; a director's writer or the external API leaves the bindings alone.
+    const bound = !directed && req.dispatchKind !== 'external' && isThreadHarness(harness);
     const turn: Turn = { key, harness, thread, turnId, input, player, ...writerMetadata(req),
       ...(matchedLoreCount === undefined ? {} : { matchedLoreCount }),
       ...(startedAt === undefined ? {} : { durationMs: Math.max(0, Date.now() - startedAt) }) };
     const next = { ...current, pending: undefined, revision: current.revision + 1,
-      bindings: directed ? current.bindings : { ...current.bindings, [harness]: { thread, cursor: turnId } } };
+      bindings: bound ? { ...current.bindings, [harness]: { thread, cursor: turnId } } : current.bindings };
     let saved: Story;
     try {
       const floors = completedFloors(current, mode, { ...turn, startedAt }, rawText);
@@ -2985,7 +3028,7 @@ export class Studio {
       // Direct Studio callers can still retry a rejected read-only write on the same turn.
       if (error.protectedPath && !recoverProtectedPaths) throw error;
       const draft: Draft = { ...turn, mode, rawText, proseText: stripUpdates(rawText), reason: error.message,
-        ...(directed && { dispatchKind: 'director' }) };
+        ...(directed && { dispatchKind: 'director' }), ...(req.dispatchKind === 'external' && { dispatchKind: 'external' }) };
       saved = this.save({ ...next, draft });
     }
     // The native output is the only copy until a floor or recoverable draft is durable.
@@ -3062,6 +3105,8 @@ export class Studio {
     const s = this.get(p), req = s.pending;
     if (!req) return s;
     if (p.key && p.key!==req.key) throw Error('回合已更新。');
+    // The external call is ours: aborting it is the stop, and nothing else can still answer.
+    if (req.dispatchKind === 'external') return this.discard({ id: p.id, key: req.key });
     if (!req.turnId && req.dispatchKind !== 'director') throw Error('未收到发送回执，请先检查原线程，必要时放弃本轮。');
     if (this.activeStops.has(req.key)) throw Error('正在停止本轮。');
     // Fence in-flight polls before the first await. An uncertain cancellation stays fenced on restart.
@@ -3086,6 +3131,10 @@ export class Studio {
   discard(p:{id:string;key:string}) {
     const s=this.get(p);
     if (!s.pending || s.pending.key!==p.key) throw Error('回合已更新。');
+    if (s.pending.dispatchKind === 'external') {
+      this.externalRuns.abort(s.pending.key);
+      return this.save({ ...s, pending: undefined });
+    }
     if (s.pending.dispatchKind === 'director') {
       this.removeHandoff(s.pending);
       return this.save({ ...s, pending: undefined });

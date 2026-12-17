@@ -18,8 +18,10 @@ export const THREAD_HARNESSES = ['claude-code', 'antigravity', 'codex'] as const
 export type ThreadHarness = typeof THREAD_HARNESSES[number];
 /** v0.11: the Gemini App's Task mode, woken by the director and handing its text back over a local MCP. */
 export const GEMINI_APP = 'gemini-app' as const;
+/** v0.11.1: the shared OpenAI-compatible external API, called by the backend itself; no director, no thread. */
+export const EXTERNAL_API = 'external-api' as const;
 /** Every engine a floor can be written by. */
-export const harnesses = [...THREAD_HARNESSES, GEMINI_APP] as const;
+export const harnesses = [...THREAD_HARNESSES, GEMINI_APP, EXTERNAL_API] as const;
 export type Harness = typeof harnesses[number];
 export const isThreadHarness = (h: unknown): h is ThreadHarness => THREAD_HARNESSES.includes(h as ThreadHarness);
 export type DirectorMode = 'thread' | 'subagent';
@@ -29,7 +31,8 @@ export type WriterConfig = { model?: string; thinking?: string };
 export type DirectorBinding = WriterConfig & { thread: string; harness: ThreadHarness; createdAt: number };
 type WriterMetadata = WriterConfig & { writerRole?: string; writerThread?: string };
 export type Pending = WriterMetadata & {
-  dispatchKind?: 'direct' | 'director'; stage?: 'dispatching' | 'writing';
+  /** external: the backend's own call to the external API, kept in memory only. */
+  dispatchKind?: 'direct' | 'director' | 'external'; stage?: 'dispatching' | 'writing';
   directorMode?: DirectorMode; outputFile?: string;
   directorThread?: string; directorTurnId?: string; directorHarness?: Harness;
   writerTurnId?: string; writerTaskName?: string; handoffFile?: string;

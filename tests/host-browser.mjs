@@ -500,3 +500,42 @@ test('on a phone without element full screen the reader covers the screen and it
   const back = await page.locator('.ts-root').boundingBox();
   assert.deepEqual([Math.round(back.x), Math.round(back.y)], [30, 90]);
 });
+
+test('Gemini App and the external API can be picked as writers, the API even before a director exists', async t => {
+  const story = await rpc.create({json:JSON.stringify({data:{name:'渡口',first_mes:'hi'}})});
+  await rpc['externalApi.save']({settings:{enabled:true,url:'https://models.example.org/v1',model:'shared-model'}});
+  const {page} = await reader(t,story);
+  const hand = id => page.locator(`.ts-hand[data-hand="${id}"]`);
+  await hand('external-api').waitFor();
+  // The Host reports no engines here: Gemini reads as not installed, the API as ready with its model.
+  assert.equal(await hand('gemini-app').locator('input').isDisabled(), true);
+  assert.equal(await hand('gemini-app').locator('.ts-hand-state').textContent(), '未安装');
+  assert.equal(await hand('external-api').locator('input').isDisabled(), false);
+  assert.match(await hand('external-api').textContent(), /shared-model/);
+  // No engine is ready and no director exists, so the writer that needs neither is the one picked.
+  assert.equal(await hand('external-api').locator('input').isChecked(), true);
+  await hand('external-api').click();
+  const send = page.getByRole('button',{name:'交给 外部 API 续写',exact:true});
+  await send.waitFor();
+  assert.equal(await page.locator('.ts-writer-model').inputValue(), '');
+  assert.equal(await page.locator('.ts-writer-model option').textContent(), '外部 API：shared-model');
+  await page.locator('.ts-draft').fill('查看船票');
+  // The start call is refused here, so no request ever leaves for the model.
+  await send.click();
+  await page.locator('.ts-notice').filter({hasText:'Blocked RPC start'}).waitFor();
+  const {params} = calls.find(c => c.method === 'start');
+  assert.deepEqual(Object.keys(params).sort(), ['harness','id','input','revision','writerRole']);
+  assert.equal(params.harness, 'external-api');
+  // The choice survives a reload.
+  await page.reload();
+  await page.getByRole('button',{name:'交给 外部 API 续写',exact:true}).waitFor();
+  // On a phone-width sidebar all five fit one row under short names, still named in full for a screen reader.
+  const side = await reader(t,story,true);
+  await side.page.setViewportSize({width:375,height:700});
+  const pills = side.page.locator('.ts-hand');
+  await pills.last().waitFor();
+  const rows = new Set(await pills.evaluateAll(els => els.map(el => Math.round(el.getBoundingClientRect().top))));
+  assert.equal(rows.size, 1);
+  assert.deepEqual(await pills.locator('.ts-hand-short').allTextContents(), ['Claude','AGY','Codex','Gemini','API']);
+  await side.page.getByRole('radio',{name:'外部 API'}).waitFor();
+});
