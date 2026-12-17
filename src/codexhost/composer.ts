@@ -28,6 +28,12 @@ export async function ensureHostEjsLoaded(): Promise<void> {
   renderTemplate = mod.renderHostEjsTemplate;
 }
 
+/** EjsTemplate.evaltemplate() for helper scripts: the same QuickJS sandbox, no host access. */
+export async function renderHostEjs(template: string, context: import('./ejs-sandbox.js').HostEjsContext): Promise<string> {
+  await ensureHostEjsLoaded();
+  return renderTemplate!(template, context);
+}
+
 export function isHostEjsLoaded(): boolean {
   return !!renderTemplate;
 }

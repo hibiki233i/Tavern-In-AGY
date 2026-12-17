@@ -279,3 +279,90 @@ it('shares emitted events and globals with the other frames, calling a remote gl
   receive({ type: 'ts:call', payload: { id: 3, method: 'global', params: { name: 'Shared', path: ['add'], args: [2, 3] } } });
   await vi.waitFor(() => expect(rpcs().at(-1)).toEqual({ id: 0, method: 'callResult', params: { id: 3, result: 5 } }));
 });
+
+it('sends chat, global, regex, character, persona, script and import writes to the reader and keeps them readable', async () => {
+  const { api, rpcs, answer } = opened({ directWrite: true }, {
+    lore: { chat: null, global: ['g'], all: ['one', 'g'], recursive: true, wholeWords: false },
+    personas: [{ id: 'p1', name: 'A', description: 'me', isDefault: true }, { id: 'p2', name: 'C', description: '' }],
+    presetNames: ['P', 'Q'], regex: { global: [], preset: [], character: [] },
+    scriptTrees: { global: [{ id: 'x', name: 'X', content: 'c', enabled: true, button: { enabled: true, buttons: [] } }], preset: [], character: [] },
+  });
+  const done = async (n: number, call: Promise<unknown>, result: unknown = true) => {
+    await vi.waitFor(() => expect(rpcs()).toHaveLength(n));
+    answer(n, result);
+    return call;
+  };
+  expect(api.getChatWorldbookName('current')).toBeNull();
+  expect(api.getGlobalWorldbookNames()).toEqual(['g']);
+  expect(api.getLorebookSettings()).toMatchObject({ selected_global_lorebooks: ['g'], recursive: true, match_whole_words: false });
+  expect(await done(1, api.getOrCreateChatWorldbook('current'), { name: 'B 聊天' })).toBe('B 聊天');
+  expect(rpcs()[0]).toMatchObject({ method: 'library', params: { op: 'chatBook', create: true } });
+  expect(await api.getOrCreateChatWorldbook('current')).toBe('B 聊天');
+  expect(rpcs()).toHaveLength(1);
+  expect(api.getChatWorldbookName('current')).toBe('B 聊天');
+  await done(2, api.rebindGlobalWorldbooks(['one']));
+  expect(api.getGlobalWorldbookNames()).toEqual(['one']);
+  const regex = { script_name: 'r', find_regex: 'a', replace_string: 'b', enabled: true };
+  await done(3, api.replaceTavernRegexes([regex], { type: 'global' }));
+  expect(rpcs()[2].params).toEqual({ op: 'regex', type: 'global', regexes: [regex] });
+  expect(api.getTavernRegexes({ type: 'global' })).toEqual([regex]);
+  await done(4, api.replaceCharacter('current', { description: '新' }));
+  expect(rpcs()[3].params).toEqual({ op: 'character', patch: { description: '新' } });
+  await expect(api.replaceCharacter('别人', {})).rejects.toThrow(/当前角色/);
+  await expect(api.deleteCharacter('current')).rejects.toThrow(/周目/);
+  expect(api.getPersonaNames()).toEqual(['A', 'C']);
+  expect(api.getPersona('p2')).toMatchObject({ avatar_id: 'p2', name: 'C' });
+  await done(5, api.replacePersona('p2', { description: '改' }));
+  expect(rpcs()[4].params).toEqual({ op: 'persona', personaId: 'p2', name: 'C', description: '改' });
+  await done(6, api.deletePersona('p2'));
+  expect(rpcs()[5].params).toMatchObject({ op: 'persona', remove: true, personaId: 'p2' });
+  expect(api.getScriptTrees({ type: 'global' })[0]).toMatchObject({ type: 'script', id: 'x', name: 'X', enabled: true });
+  const trees = [{ type: 'script', name: 'Y', content: 'y', enabled: false }];
+  await done(7, api.replaceScriptTrees(trees, { type: 'global' }));
+  expect(api.getScriptTrees({ type: 'global' })).toEqual(trees);
+  await done(8, api.importRawWorldbook('w.json', '{}'));
+  expect(rpcs()[7].params).toEqual({ op: 'import', kind: 'worldbook', name: 'w.json', content: '{}' });
+  await done(9, api.renamePreset('P', 'R'));
+  expect(rpcs()[8]).toMatchObject({ method: 'preset', params: { op: 'rename', name: 'P', newName: 'R' } });
+  expect(api.getPresetNames()).toEqual(['P', 'Q']);
+  const rotated = api.rotateChatMessages(3, 4, 5);
+  await done(10, Promise.resolve());
+  expect(rpcs()[9].params).toEqual({ change: { op: 'delete', ids: [4] } });
+  await done(11, rotated);
+  expect(rpcs()[10].params).toEqual({ change: { op: 'create', before: 3, messages: [{ role: 'assistant', name: 'B', message: 'answer' }] } });
+  await expect(api.rotateChatMessages(0, 3, 5)).rejects.toThrow(/开场白/);
+});
+
+it('applies macro-likes and variable schemas, plays audio in the frame, and renders EJS through the reader', async () => {
+  class FakeAudio { src = ''; paused = true; muted = false; volume = 1; currentTime = 0; duration = 0;
+    listeners: Record<string, () => void> = {};
+    addEventListener(name: string, fn: () => void) { this.listeners[name] = fn; }
+    play() { this.paused = false; return Promise.resolve(); }
+    pause() { this.paused = true; } }
+  vi.stubGlobal('Audio', FakeAudio);
+  const { api, child, rpcs, answer } = opened({ directWrite: true });
+  const { unregister } = api.registerMacroLike(/<<(\w+)>>/, (_: unknown, __: string, word: string) => word.toUpperCase());
+  expect(api.substitudeMacros('{{user}} <<hi>> <<yo>>')).toBe('A HI YO');
+  unregister();
+  expect(api.substitudeMacros('<<hi>>')).toBe('<<hi>>');
+  api.registerVariableSchema(child.z.object({ hp: child.z.number() }), { type: 'global' });
+  expect(() => api.replaceVariables({ hp: 'x' }, { type: 'global' })).toThrow(/结构/);
+  api.replaceVariables({ hp: 3 }, { type: 'global' });
+  expect(api.getVariables({ type: 'global' })).toEqual({ hp: 3 });
+  api.playAudio('bgm', { url: 'data:audio/mp3;base64,AA' });
+  expect(api.getAudioList('bgm').map((x: any) => x.url)).toEqual(['data:audio/mp3;base64,AA']);
+  expect(api.getCurrentAudio('bgm')).toMatchObject({ src: 'data:audio/mp3;base64,AA', playing: true });
+  api.pauseAudio('bgm');
+  expect(api.getCurrentAudio('bgm').playing).toBe(false);
+  api.setAudioSettings('bgm', { volume: 20, mode: 'shuffle' });
+  expect(api.getAudioSettings('bgm')).toMatchObject({ volume: 20, mode: 'shuffle', enabled: true });
+  expect(() => api.playAudio('voice', { url: 'x' })).toThrow(/bgm/);
+  expect(api.formatAsDisplayedMessage('**粗** <b>', { message_id: 4 })).toBe('<strong>粗</strong> &lt;b&gt;');
+  expect(api.builtin_prompt_default_order).toContain('chat_history');
+  expect(child.default_preset.prompts.map((p: any) => p.id)).toContain('chatHistory');
+  const rendered = child.EjsTemplate.evaltemplate('<%= 1 %>', { a: 1 });
+  await vi.waitFor(() => expect(rpcs()).toHaveLength(1));
+  expect(rpcs()[0]).toMatchObject({ method: 'ejs', params: { template: '<%= 1 %>', context: { a: 1 } } });
+  answer(1, { text: '1' });
+  expect(await rendered).toBe('1');
+});

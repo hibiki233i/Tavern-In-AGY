@@ -16,7 +16,7 @@
 | --- | --- |
 | 允许脚本发起生成 | generate()、generateRaw()、generateQuietPrompt() 可用。请求由阅读器按当前故事组装（世界书、预设、历史与输入），再作为后台任务交给本故事的后台执行方（导演代理或外部 API）。结果只交还脚本，不写入楼层。stopGenerationById / stopAllGeneration 会停止该任务。同一时间只有一个后台任务。 |
 | 允许脚本改写发送前的请求 | 每次续写或重抽前，阅读器把真实请求交给常驻助手，依次触发 GENERATION_AFTER_COMMANDS、CHAT_COMPLETION_PROMPT_READY、CHAT_COMPLETION_SETTINGS_READY、GENERATE_AFTER_DATA，并按深度插入 injectPrompts 的内容。改写后的消息就是实际发出的请求。5 秒内没有回应时按原样发送并提示。 |
-| 允许脚本直接写入 | 聊天变量、消息变量、setChatMessages / createChatMessages / deleteChatMessages（含候选）、世界书和预设写入直接生效，不再逐条确认。未打开时，这些写入会在面板里弹出「确认写入」，110 秒内未确认则失效。开场白正文不能改。 |
+| 允许脚本直接写入 | 聊天变量、消息变量、setChatMessages / createChatMessages / deleteChatMessages（含候选）、世界书、预设、正则、当前角色卡、人设、聊天和全局世界书、导入写入直接生效，不再逐条确认。未打开时，这些写入会在面板里弹出「确认写入」，110 秒内未确认则失效。开场白正文不能改。**替换脚本库（replaceScriptTrees）始终要逐次确认**，因为脚本能借此给自己装上新脚本。 |
 | 允许脚本注册的工具被调用 | registerFunctionTool 注册的工具可在脚本发起的生成中被模型调用。调用走文本协议 `<tool_call name="工具名">{参数}</tool_call>`，最多 5 轮。主线续写不经过工具。 |
 | 离开书房时保持常驻助手运行 | 切到其他页面时常驻助手不关闭，面板隐藏。整个 CodexHost 页面关闭后脚本仍会停止。 |
 | 仿照原版酒馆的页面结构 | 在脚本页面里放一份隐藏的 #sheld #chat .mes[mesid] .mes_text、#send_textarea、#extensions_settings，内容随快照刷新。改动它不影响阅读器。 |
@@ -33,9 +33,14 @@
 | 消息 | getChatMessages 支持范围、负数、角色筛选、开场白候选和当前已载入的消息。用户行动和角色回复分开编号。打开直接写入后可增删改消息和候选。 |
 | 事件 | 支持监听、单次监听、排序、移除、脚本按钮、状态变化、生成起止及消息增删改和切换候选通知。事件来自阅读器观察到的快照差异，快速完成的任务可能没有中间状态。无流式 token 事件。 |
 | 变量与 MVU | 全局、角色、脚本、扩展变量自动持久化；聊天、消息和预设变量在直接写入或确认后保存。Host 聊天变量以字符串持久化，复杂值转成 JSON 文本，读回时还原。Mvu.parseMessage 复用项目的 MVU 解析器。 |
-| 世界书与预设 | 读取当前绑定资源；写入支持替换、新建、删除、增删条目、改绑和旧版 Lorebook 接口，以及预设替换、新建、删除和载入。 |
+| 世界书与预设 | 读取当前绑定资源；写入支持替换、新建、删除、增删条目、改绑和旧版 Lorebook 接口，以及预设替换、新建、删除、改名和载入。 |
+| 聊天与全局世界书 | 聊天世界书是本周目绑定的一本资料库世界书，getOrCreateChatWorldbook 会新建并绑定。全局世界书对所有故事生效，在「本故事」的世界书列表里标成「全局」，可随时点「取消全局」。getLorebookSettings 只有全局世界书、递归和整词匹配是真实设置，其余字段为固定默认值。 |
+| 正则、角色、人设 | replaceTavernRegexes 按全局 / 预设 / 角色卡整类替换。角色接口只能改当前角色卡（名称、描述、开场白、性格、场景、示例、系统提示、后置指令、正则、脚本、变量、主世界书）；createCharacter / importRawCharacter 会新建一个故事；deleteCharacter 会拒绝，因为这里一个角色对应多个周目。人设可新建、改写、删除（当前默认人设不能删）。头像路径接口返回 null。 |
+| 脚本树与导入 | getScriptTrees 读全局、预设、角色卡脚本；保存时文件夹会展开成平铺列表。importRawPreset / Worldbook / TavernRegex / Chat 走书房原有的导入解析，聊天记录导入为新周目。 |
+| 宏、变量结构、显示 | registerMacroLike 在内置宏之后替换。registerVariableSchema 用 zod 结构检查写入对应作用域的变量，不符时报错。formatAsDisplayedMessage 应用显示正则和简单的粗体、斜体、换行，不是完整的 Markdown 渲染。retrieveDisplayedMessage 在打开页面结构时取对应楼层节点，否则返回一个只含文本的游离节点。refreshOneMessage 重绘阅读器，reloadIframe 只对常驻助手有效。 |
+| 音频与 EJS | 背景音乐和音效在脚本页面里播放，链接要是 data:、blob: 或已允许的联网主机。浏览器可能拦截没有点击过的自动播放。EjsTemplate.evaltemplate 在后端的 EJS 沙箱里按当前状态渲染，额外上下文会作为变量交给 getvar()。 |
 | generateRaw | ordered_prompts 支持 chat_history、user_input、角色描述、性格、场景、示例对话、人设和自定义条目；world_info 类内置项跳过。没有 user_input 的 generate 以「（继续）」作为输入。 |
-| 仍不支持 | 主线续写的工具调用、流式输出、操作扩展、读写本地文件、原版酒馆的真实 DOM 与设置面板。 |
+| 仍不支持 | 主线续写的工具调用、流式输出、操作扩展（安装、更新、卸载）、读写酒馆文件、跨周目读取聊天记录（getChatHistoryBrief / Detail）、getScriptWorldbookName、原版酒馆的真实 DOM 与设置面板。getModelList 从脚本页面直接请求，只有允许了该主机才能用；getProxyPresetNames 返回空列表。 |
 
 ## 传输与排查
 
@@ -53,4 +58,4 @@ node scripts/audit-host-helpers.mjs /path/to/JS-Slash-Runner/@types preset.json 
 
 扫描只输出汇总。references 按包含对应标识符的脚本数统计，possible 包含字符串等低置信度命中。重名局部函数可能被计入，动态拼接的调用可能遗漏。missing 是引用中未列在[接口清单](codexhost-helper-api.json)的名字。工具不运行导入的脚本。
 
-以类型版本 123caa0 的 function 和 iframe 目录为基准，去重后有 165 个 declare function 名称。兼容层清单现有 101 个名称（此前匹配 71 个），新增部分请重新扫描核对。计数不代表行为完全一致。清单由 tests/codexhost-helper-runtime.test.ts 与实际运行时核对。生成相关接口在开关关闭时会报错，但仍计入清单。同步时还应检查 tests/codexhost.test.ts 的分片、授权开关、版本冲突和变量写回测试。
+以类型版本 123caa0 的 function 和 iframe 目录为基准，去重后有 165 个 declare function 名称。兼容层清单现有 155 个名称（0.10.0 前为 101 个），对照 JS-Slash-Runner 95e7051 还缺 14 个，都在上表「仍不支持」里。另提供 EjsTemplate、default_preset、builtin_prompt_default_order 等全局对象。计数不代表行为完全一致。清单由 tests/codexhost-helper-runtime.test.ts 与实际运行时核对。生成相关接口在开关关闭时会报错，但仍计入清单。同步时还应检查 tests/codexhost.test.ts 的分片、授权开关、版本冲突和变量写回测试。

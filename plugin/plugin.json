@@ -1,7 +1,7 @@
 {
   "name": "tavern-in-agy",
   "displayName": "TavernInAGY",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "description": "Interactive fiction and character-card roleplay studio plugin for Antigravity with PNG/JSON character cards, World Info, presets, and a side-pane reader.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

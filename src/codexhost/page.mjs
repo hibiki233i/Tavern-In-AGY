@@ -4,7 +4,7 @@
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
-export const READER_VERSION = '0.9.1';
+export const READER_VERSION = '0.10.0';
 export function versionWarning(versions) {
   if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
   if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
@@ -1077,7 +1077,7 @@ export function sandboxPolicy(scripts, hosts = []) {
   // Opt-in per story: https hosts the story listed may serve scripts, styles, fonts, pictures and fetches.
   const net = hosts.map((host) => ` https://${host}`).join('');
   return `default-src 'none'; style-src 'unsafe-inline'${net}; `
-    + `script-src ${scripts}${net}; img-src data:${net}; font-src data:${net}; connect-src ${net ? net.trim() : "'none'"}; `
+    + `script-src ${scripts}${net}; img-src data:${net}; media-src data: blob:${net}; font-src data:${net}; connect-src ${net ? net.trim() : "'none'"}; `
     + "frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
 }
 
@@ -2869,11 +2869,42 @@ export function mount(container, api, context) {
       case 'preset': {
         const op = str(p.op);
         const title = op === 'load' ? `改用预设「${str(p.name)}」` : op === 'delete' ? `删除预设「${str(p.name)}」`
+          : op === 'rename' ? `把预设「${str(p.name)}」改名为「${str(p.newName)}」`
           : `${op === 'create' ? '新建' : '改写'}预设「${str(p.name)}」`;
         const extra = await reviewedUnless(token, title, JSON.stringify(p.preset ?? { name: p.name }, null, 2));
         await helperSave('helper.preset', { ...p, ...extra });
         return true;
       }
+      case 'library': {
+        const op = str(p.op);
+        const titles = {
+          chatBook: p.create === true ? '新建并绑定本周目的聊天世界书' : p.name === null ? '解除本周目的聊天世界书' : `把「${str(p.name)}」设为本周目的聊天世界书`,
+          globalBooks: '更换全局世界书', loreSettings: '修改世界书设置',
+          regex: `替换${{ global: '全局', preset: '预设', character: '角色卡' }[str(p.type)] ?? ''}正则`,
+          character: '修改当前角色卡', createCharacter: '导入新角色卡（会新建一个故事）',
+          persona: p.remove === true ? `删除人设「${str(p.name)}」` : `保存人设「${str(p.name)}」`,
+          scripts: `替换${{ global: '全局', preset: '预设', character: '角色卡' }[str(p.type)] ?? ''}助手脚本`,
+          import: `导入${{ preset: '预设', worldbook: '世界书', regex: '正则', chat: '聊天记录（会新建一个周目）' }[str(p.kind)] ?? ''}`,
+        };
+        if (!titles[op]) throw Error('助手操作无效。');
+        const detail = op === 'scripts'
+          ? list(p.scripts).map((x) => `${objOf(x).enabled === true ? '启用' : '停用'} · ${str(objOf(x).name)}\n${str(objOf(x).content).slice(0, 4000)}`).join('\n\n')
+          : JSON.stringify(op === 'import' || op === 'createCharacter'
+            ? { name: p.name, bytes: byteLength(str(p.content ?? p.json ?? p.png)) } : p, null, 2);
+        // A script that rewrites the script library could widen its own reach: always the player's call.
+        const extra = op === 'scripts' ? (await helperConfirm(token, titles[op], detail), { reviewed: true })
+          : await reviewedUnless(token, titles[op], detail);
+        return helperSave('helper.library', { ...p, ...extra });
+      }
+      case 'ejs':
+        return invoke('helper.ejs', { id: story.id, template: p.template, context: p.context });
+      case 'reload':
+        if (!slot.resident || resident !== slot) throw Error('只有常驻助手可以重新加载。');
+        win.setTimeout(() => { if (!disposed && resident === slot) startAssistant(slot.expanded); }, 0);
+        return true;
+      case 'refresh':
+        render();
+        return true;
       default:
         throw Error('不支持的助手调用。');
     }
@@ -8220,16 +8251,25 @@ export function mount(container, api, context) {
       })) : row);
     }
     for (const book of books) {
-      rows.push(toggleRow({
+      const tags = [...(book.id === story.helperChatLorebookId ? ['聊天'] : []), ...(book.global ? ['全局'] : [])];
+      const row = toggleRow({
         focus: `story-book-${book.id}`, checked: chosen.has(book.id), title: book.name || '未命名',
-        meta: `${book.entryCount ?? 0} 条词条`,
+        ...(tags.length && { tags }), meta: `${book.entryCount ?? 0} 条词条${book.global ? ' · 所有故事都在用' : ''}`,
         onchange: (on) => {
           if (state.busy) return;
           const next = books.map((b) => b.id).filter((id) => (id === book.id ? on : chosen.has(id)));
           story.lorebookIds = next;
           configure({ lorebookIds: next }, on ? `已为本故事启用世界书「${book.name}」。` : `已停用世界书「${book.name}」。`);
         },
-      }));
+      });
+      // A script can make a worldbook global; the player can always take that back here.
+      rows.push(book.global ? h('div', { class: 'ts-entry-line' }, row, h('button', {
+        class: 'ts-mini', type: 'button', 'data-focus': `story-book-global-${book.id}`, text: '取消全局',
+        onclick: () => void act(async () => {
+          const result = await invoke('lorebook.setGlobal', { id: book.id, global: false });
+          if (Array.isArray(result?.lorebooks)) state.lib.lorebooks = result.lorebooks;
+        }),
+      })) : row);
     }
     // A card without a lorebook of its own can start one here; its entries live in the card.
     const startOwn = cardBook && !embedded ? h('p', { class: 'ts-hint' }, '这张卡没有自带世界书。',

@@ -15,6 +15,22 @@ const markers = ['worldInfoBefore', 'personaDescription', 'charDescription', 'ch
   'scenario', 'worldInfoAfter', 'dialogueExamples', 'chatHistory'];
 const placement = { user_input: 1, ai_output: 2, slash_command: 3, world_info: 5, reasoning: 6 };
 
+// Tavern Helper's default_preset: SillyTavern's placeholder prompts in their usual order, no content of its own.
+const MARKER_NAMES = ['World Info (before) - 角色定义之前', 'Persona Description - 玩家描述', 'Char Description - 角色描述',
+  'Char Personality - 角色性格', 'Scenario - 情景', 'World Info (after) - 角色定义之后', 'Chat Examples - 对话示例',
+  'Chat History - 聊天记录'];
+function defaultPreset() {
+  return {
+    settings: { max_context: 2000000, max_completion_tokens: 300, reply_count: 1, should_stream: false, temperature: 1,
+      frequency_penalty: 0, presence_penalty: 0, repetition_penalty: 1, top_p: 1, min_p: 0, top_k: 0, top_a: 0, seed: -1,
+      squash_system_messages: false, reasoning_effort: 'auto', request_thoughts: false, request_images: false,
+      enable_function_calling: false, enable_web_search: false, allow_sending_images: 'disabled', allow_sending_videos: false,
+      character_name_prefix: 'none', wrap_user_messages_in_quotes: false },
+    prompts: markers.map((id, i) => ({ id, name: MARKER_NAMES[i], enabled: true, position: { type: 'relative' }, role: 'system' })),
+    prompts_unused: [], extensions: { tavern_helper: { scripts: [], variables: {} } },
+  };
+}
+
 function memoryStorage() {
   const data = new Map();
   return {
@@ -296,6 +312,7 @@ export function startHelper(initial, resources, scripts) {
     const getVariables = option => readScope(keyOf(option, id));
     function replaceVariables(value, option) {
       if (table(value) !== value) throw TypeError('变量必须是对象。');
+      value = checkedVariables(value, option);
       const key = keyOf(option, id);
       if (key === 'combined') {
         const { stat_data, ...chat } = value;
@@ -335,7 +352,11 @@ export function startHelper(initial, resources, scripts) {
       lastUserMessage: s.messages.findLast(m => m.role === 'user')?.message,
       lastCharMessage: s.messages.at(-1).message, lastMessage: s.messages.at(-1).message, lastMessageId: last() };
   }
-  const substitute = text => evaluateMacros(String(text), macroContext());
+  // registerMacroLike(): a script's own {{…}}-style replacements, run after the built-in macros.
+  const macroLikes = [];
+  const substitute = text => macroLikes.reduce((out, { regex, replace }) => out.replace(regex, (match, ...rest) => {
+    try { return String(replace({}, match, ...rest)); } catch (error) { report(error); return match; }
+  }), evaluateMacros(String(text), macroContext()));
   const buttonEvent = (id, name) => JSON.stringify(['button', id, name]);
   const buttons = new Map();
   for (const script of scripts) {
@@ -478,6 +499,373 @@ export function startHelper(initial, resources, scripts) {
       return readPreset(name);
     },
     setPreset: async (name, partial) => writePreset('replace', name, lodash.merge(readPreset(name), partial)),
+  };
+
+  // ---------- library writes beyond worldbook entries and presets. Each goes through the reader like the rest.
+  const lore = table(resources.lore);
+  let chatBook = typeof lore.chat === 'string' ? lore.chat : null;
+  let globalBooks = Array.isArray(lore.global) ? [...lore.global] : [];
+  const loreFlags = { recursive: lore.recursive !== false, match_whole_words: lore.wholeWords !== false };
+  const library = op => params => rpc('library', { op, ...params });
+  const requireRead = () => { if (!resources.character) throw Error('请在助手面板允许读取当前资源。'); };
+  const currentChat = name => {
+    if (name !== undefined && name !== 'current') throw Error('只能操作当前聊天。');
+  };
+  async function getOrCreateChatWorldbook(chat = 'current', name) {
+    currentChat(chat);
+    if (chatBook) return chatBook;
+    const result = await library('chatBook')({ create: true, ...(typeof name === 'string' && { name }) });
+    chatBook = result?.name ?? null;
+    if (chatBook) bookEdits.set(chatBook, []);
+    return chatBook;
+  }
+  async function rebindChatWorldbook(chat = 'current', name) {
+    currentChat(chat);
+    await library('chatBook')({ name: name ?? null });
+    chatBook = name ?? null;
+  }
+  async function rebindGlobalWorldbooks(names) {
+    if (!Array.isArray(names)) throw TypeError('需要世界书名称列表。');
+    await library('globalBooks')({ names });
+    globalBooks = [...new Set(names.map(String))];
+  }
+  const lorebookSettings = () => ({ selected_global_lorebooks: [...globalBooks], scan_depth: 2, context_percentage: 25,
+    budget_cap: 0, min_activations: 0, max_depth: 0, max_recursion_steps: 0, insertion_strategy: 'character_first',
+    include_names: true, recursive: loreFlags.recursive, case_sensitive: false, match_whole_words: loreFlags.match_whole_words,
+    use_group_scoring: false, overflow_alert: false });
+  function setLorebookSettings(settings = {}) {
+    const next = table(settings);
+    library('loreSettings')({ settings: next }).then(() => {
+      if (Array.isArray(next.selected_global_lorebooks)) globalBooks = next.selected_global_lorebooks.map(String);
+      for (const key of ['recursive', 'match_whole_words']) if (typeof next[key] === 'boolean') loreFlags[key] = next[key];
+    }, report);
+  }
+
+  // Regexes in Tavern Helper's own shape, replaced a whole kind at a time.
+  const regexEdits = new Map();
+  function getTavernRegexes(option = {}) {
+    const type = table(option).type;
+    if (type && regexEdits.has(type)) return copy(regexEdits.get(type));
+    const all = resource.getTavernRegexes(option);
+    if (type) return all;
+    return [...['global', 'preset', 'character'].flatMap(kind => regexEdits.has(kind) ? copy(regexEdits.get(kind))
+      : resource.getTavernRegexes({ type: kind }))];
+  }
+  async function replaceTavernRegexes(regexes, option = {}) {
+    const type = table(option).type ?? 'character';
+    if (!Array.isArray(regexes)) throw TypeError('需要正则列表。');
+    await library('regex')({ type, regexes });
+    regexEdits.set(type, copy(regexes));
+  }
+  const updateTavernRegexesWith = (fn, option = {}) =>
+    resolveUpdate(fn(getTavernRegexes(option)), async next => { await replaceTavernRegexes(next, option); return getTavernRegexes(option); });
+
+  // The current character: its card text, regexes, scripts and variables.
+  const isCurrent = name => [undefined, 'current', s.charName, s.cardId].includes(name);
+  function characterPatch(character) {
+    const c = table(character), patch = {};
+    if (typeof c.name === 'string') patch.name = c.name;
+    if (typeof c.description === 'string') patch.description = c.description;
+    if (Array.isArray(c.first_messages)) {
+      const [first = '', ...rest] = c.first_messages.map(String);
+      patch.firstMessage = first;
+      patch.alternateGreetings = rest;
+    }
+    for (const [from, to] of [['personality', 'personality'], ['scenario', 'scenario'], ['mes_example', 'messageExample'],
+      ['system_prompt', 'systemPrompt'], ['post_history_instructions', 'postHistoryInstructions']])
+      if (typeof c[from] === 'string') patch[to] = c[from];
+    return patch;
+  }
+  async function replaceCharacter(name, character) {
+    if (!isCurrent(name)) throw Error('只能修改当前角色。其它角色在这里是另外的故事。');
+    const c = table(character), extensions = table(c.extensions), helper = table(extensions.tavern_helper);
+    const patch = characterPatch(c);
+    if (Object.keys(patch).length) await library('character')({ patch });
+    if (Array.isArray(extensions.regex_scripts)) await replaceTavernRegexes(extensions.regex_scripts, { type: 'character' });
+    if (Array.isArray(helper.scripts)) await replaceScriptTrees(helper.scripts, { type: 'character' });
+    if (table(helper.variables) === helper.variables) api.replaceVariables(helper.variables, { type: 'character' });
+    if (c.worldbook !== undefined) await rpc('worldbook', { op: 'bind', primary: c.worldbook ?? null,
+      additional: resource.getCharWorldbookNames().additional });
+  }
+  async function createCharacter(name, character = {}) {
+    if (isCurrent(name)) throw Error('已有同名角色。');
+    const c = table(character), first = Array.isArray(c.first_messages) ? c.first_messages.map(String) : [];
+    const data = { name: String(name).replace(/\.png$/i, ''), description: String(c.description ?? ''),
+      first_mes: first[0] ?? '', alternate_greetings: first.slice(1), creator: String(c.creator ?? ''),
+      creator_notes: String(c.creator_notes ?? ''), character_version: String(c.version ?? ''),
+      extensions: plain(table(c.extensions)) };
+    await library('createCharacter')({ json: JSON.stringify({ spec: 'chara_card_v2', spec_version: '2.0', data }) });
+    return true;
+  }
+
+  // Personas, read from the expanded bundle when the player allowed it.
+  const personaList = () => Array.isArray(resources.personas) ? resources.personas
+    : [{ id: s.personaId, name: s.userName, description: resources.persona ?? '' }];
+  const personaOf = id => {
+    const key = id === 'current' || id === undefined ? s.personaId : id;
+    const found = personaList().find(p => p.id === key || p.name === key);
+    if (!found) throw Error('人设不存在。');
+    return found;
+  };
+  const personaShape = p => ({ avatar_id: p.id, name: p.name, title: '', description: p.description ?? '',
+    position: 0, depth: 2, role: 0, lorebook: '', connections: [], is_default: !!p.isDefault });
+  async function savePersonaAs(old, persona) {
+    const v = table(persona);
+    const name = typeof v.name === 'string' ? v.name : old?.name;
+    const description = typeof v.description === 'string' ? v.description : old?.description ?? '';
+    await library('persona')({ ...(old?.id && { personaId: old.id }), name, description });
+  }
+  const personas = {
+    getPersonaNames: () => personaList().map(p => p.name), getPersonaIds: () => personaList().map(p => p.id).filter(Boolean),
+    getPersona: (id = 'current') => { requireRead(); return personaShape(personaOf(id)); },
+    getPersonaAvatarPath: () => null,
+    async createPersona(name, persona = {}) {
+      if (personaList().some(p => p.name === name)) throw Error('已有同名人设。');
+      await savePersonaAs(null, { ...table(persona), name });
+      return true;
+    },
+    async createOrReplacePersona(name, persona = {}) {
+      await savePersonaAs(personaList().find(p => p.name === name) ?? null, { ...table(persona), name });
+      return true;
+    },
+    replacePersona: async (id, persona) => { await savePersonaAs(personaOf(id), persona); },
+    async updatePersonaWith(id, fn) {
+      const next = await fn(personaShape(personaOf(id)));
+      await savePersonaAs(personaOf(id), next);
+      return next;
+    },
+    async deletePersona(id) {
+      const p = personaOf(id);
+      await library('persona')({ remove: true, personaId: p.id, name: p.name });
+      return true;
+    },
+  };
+
+  // Script trees: folders are flattened when saved, as CodexHost keeps one list per source.
+  const scriptEdits = new Map();
+  function getScriptTrees({ type = 'character' } = {}) {
+    if (scriptEdits.has(type)) return copy(scriptEdits.get(type));
+    requireRead();
+    const list = table(resources.scriptTrees)[type] ?? [];
+    return list.map(x => ({ type: 'script', enabled: x.enabled === true, name: x.name, id: x.id, content: x.content,
+      info: x.info ?? '', button: { enabled: x.button?.enabled !== false, buttons: copy(x.button?.buttons ?? []) }, data: copy(x.data ?? {}) }));
+  }
+  async function replaceScriptTrees(trees, { type = 'character' } = {}) {
+    if (!Array.isArray(trees)) throw TypeError('需要脚本列表。');
+    await library('scripts')({ type, scripts: trees });
+    scriptEdits.set(type, copy(trees));
+  }
+  const updateScriptTreesWith = (fn, option = {}) =>
+    resolveUpdate(fn(getScriptTrees(option)), async next => { await replaceScriptTrees(next, option); return getScriptTrees(option); });
+
+  // Raw imports: the same parsers as the reader's own import buttons.
+  const asText = async content => typeof content === 'string' ? content : await content.text();
+  const ok = () => (typeof Response === 'function' ? new Response(null, { status: 200 }) : { ok: true, status: 200 });
+  const imports = {
+    async importRawCharacter(filename, content) {
+      if (/\.png$/i.test(String(filename)) || content?.type === 'image/png') {
+        const bytes = new Uint8Array(await content.arrayBuffer());
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        await library('createCharacter')({ png: btoa(binary) });
+      } else await library('createCharacter')({ json: await asText(content) });
+      return ok();
+    },
+    importRawChat: async (filename, content) => { await library('import')({ kind: 'chat', name: filename, content: await asText(content) }); return ok(); },
+    importRawPreset: async (filename, content) => { await library('import')({ kind: 'preset', name: filename, content: await asText(content) }); return true; },
+    importRawWorldbook: async (filename, content) => { await library('import')({ kind: 'worldbook', name: filename, content: await asText(content) }); return ok(); },
+    importRawTavernRegex(filename, content) {
+      // Synchronous in Tavern Helper. Here the save waits for the reader, so failures go to the log.
+      library('import')({ kind: 'regex', name: filename, content: String(content) }).catch(report);
+      return true;
+    },
+  };
+
+  // Background music and sound effects, played inside this frame. Links must be data:, blob: or an allowed host.
+  const audio = Object.fromEntries(['bgm', 'ambient'].map(type => [type, { list: [], index: -1, player: null,
+    settings: { enabled: true, mode: type === 'bgm' ? 'repeat_all' : 'play_one_and_stop', muted: false, volume: 50 } }]));
+  const audioOf = type => {
+    if (!audio[type]) throw Error('音频类型只能是 bgm 或 ambient。');
+    return audio[type];
+  };
+  const titled = item => ({ title: String(item?.title || String(item?.url ?? '').split(/[/?#]/).filter(Boolean).at(-1) || ''), url: String(item?.url ?? '') });
+  function audioPlayer(type) {
+    const a = audioOf(type);
+    if (a.player || typeof Audio !== 'function') return a.player;
+    a.player = new Audio();
+    a.player.addEventListener('ended', () => {
+      const { mode } = a.settings, n = a.list.length;
+      if (!n || mode === 'play_one_and_stop') return;
+      const next = mode === 'repeat_one' ? a.index : mode === 'shuffle' ? Math.floor(Math.random() * n) : (a.index + 1) % n;
+      start(type, next);
+    });
+    return a.player;
+  }
+  function start(type, index) {
+    const a = audioOf(type), player = audioPlayer(type), item = a.list[index];
+    if (!player || !item || !a.settings.enabled) return;
+    a.index = index;
+    if (player.src !== item.url) player.src = item.url;
+    player.muted = a.settings.muted;
+    player.volume = Math.min(1, Math.max(0, a.settings.volume / 100));
+    player.play()?.catch?.(report);
+  }
+  const audios = {
+    playAudio(type, item) {
+      const a = audioOf(type), next = titled(item);
+      let index = a.list.findIndex(x => x.url === next.url);
+      if (index < 0) index = a.list.push(next) - 1;
+      start(type, index);
+    },
+    pauseAudio: type => { audioOf(type).player?.pause(); },
+    getAudioList: type => copy(audioOf(type).list),
+    replaceAudioList(type, list) {
+      const a = audioOf(type), playing = a.list[a.index]?.url;
+      a.list = (Array.isArray(list) ? list : []).map(titled).filter(x => x.url);
+      a.index = a.list.findIndex(x => x.url === playing);
+      if (a.index < 0) a.player?.pause();
+    },
+    appendAudioList(type, list) {
+      const a = audioOf(type);
+      for (const item of (Array.isArray(list) ? list : []).map(titled)) if (item.url && !a.list.some(x => x.url === item.url)) a.list.push(item);
+    },
+    getAudioSettings: type => copy(audioOf(type).settings),
+    setAudioSettings(type, settings) {
+      const a = audioOf(type), next = table(settings);
+      if (typeof next.enabled === 'boolean') a.settings.enabled = next.enabled;
+      if (['repeat_one', 'repeat_all', 'shuffle', 'play_one_and_stop'].includes(next.mode)) a.settings.mode = next.mode;
+      if (typeof next.muted === 'boolean') a.settings.muted = next.muted;
+      if (Number.isFinite(next.volume)) a.settings.volume = Math.min(100, Math.max(0, next.volume));
+      if (a.player) { a.player.muted = a.settings.muted; a.player.volume = a.settings.volume / 100; }
+      if (!a.settings.enabled) a.player?.pause();
+    },
+    getCurrentAudio(type) {
+      const a = audioOf(type), item = a.list[a.index], p = a.player;
+      return { src: item?.url ?? '', title: item?.title ?? '', playing: !!p && !p.paused,
+        progress: p?.duration ? Math.round(p.currentTime / p.duration * 100) : 0 };
+    },
+  };
+
+  // Displayed messages: the display regexes and a light Markdown pass, as text a script can put in its own page.
+  const escapeHtml = text => text.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+  function formatAsDisplayedMessage(text, { message_id = 'last' } = {}) {
+    const id = message_id === 'last_user' ? s.messages.findLast(m => m.role === 'user')?.message_id
+      : message_id === 'last_char' ? s.messages.findLast(m => m.role !== 'user')?.message_id : normalize(message_id);
+    const row = s.messages.find(m => m.message_id === id);
+    if (!row) throw Error('消息不存在。');
+    const depth = last() - id;
+    const rules = Object.values(resources.regex ?? {}).flat();
+    const regexed = applyRegexScripts(substitute(text), rules,
+      { placement: row.role === 'user' ? 1 : 2, target: 'display', depth, macroCtx: macroContext() });
+    return escapeHtml(regexed).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/\*(.+?)\*/g, '<em>$1</em>')
+      .replace(/\n/g, '<br>');
+  }
+  function retrieveDisplayedMessage(id) {
+    const index = normalize(id);
+    const found = jquery(`#ts-host .mes[mesid="${index}"] .mes_text`);
+    if (found.length) return found;
+    const row = s.messages.find(m => m.message_id === index);
+    return jquery('<div class="mes_text"></div>').text(row?.message ?? '');
+  }
+
+  // Variable schemas: a script's zod schema checks what it writes to that scope.
+  const schemas = new Map();
+  function checkedVariables(value, option = {}) {
+    const schema = schemas.get(table(option).type ?? 'chat');
+    if (!schema) return value;
+    const parsed = schema.safeParse(value);
+    if (!parsed.success) throw Error('变量不符合脚本登记的结构：' + parsed.error.issues.map(i => i.path.join('.') + ' ' + i.message).join('；').slice(0, 300));
+    return parsed.data;
+  }
+
+  const extras = {
+    getChatWorldbookName: chat => { currentChat(chat); return chatBook; },
+    getOrCreateChatWorldbook, rebindChatWorldbook,
+    getGlobalWorldbookNames: () => [...globalBooks], rebindGlobalWorldbooks,
+    getChatLorebook: () => chatBook, setChatLorebook: name => rebindChatWorldbook('current', name ?? null),
+    getOrCreateChatLorebook: name => getOrCreateChatWorldbook('current', name),
+    getLorebookSettings: lorebookSettings, setLorebookSettings,
+    async setCurrentCharLorebooks({ primary, additional } = {}) {
+      const now = resource.getCharWorldbookNames();
+      await rpc('worldbook', { op: 'bind', primary: primary === undefined ? now.primary : primary,
+        additional: additional ?? now.additional });
+    },
+    replaceLorebookEntries: (name, entries) => worldbooks.replaceWorldbook(name, entries),
+    async updateLorebookEntriesWith(name, fn) {
+      await worldbooks.replaceWorldbook(name, await fn(await worldbooks.getLorebookEntries(name)));
+      return worldbooks.getLorebookEntries(name);
+    },
+    getTavernRegexes, replaceTavernRegexes, updateTavernRegexesWith,
+    replaceCharacter, createCharacter,
+    async createOrReplaceCharacter(name, character) {
+      if (isCurrent(name)) await replaceCharacter(name, character);
+      else await createCharacter(name, character);
+      return true;
+    },
+    async updateCharacterWith(name, fn) {
+      const next = await fn(await resource.getCharacter(name));
+      await replaceCharacter(name, next);
+      return next;
+    },
+    deleteCharacter: async () => { throw Error('CodexHost 里删除角色会删掉它的全部周目，请在书房里手动删除。'); },
+    getCharAvatarPath: () => null,
+    ...personas, getScriptTrees, replaceScriptTrees, updateScriptTreesWith, ...imports, ...audios,
+    getPresetNames: () => Array.isArray(resources.presetNames) ? [...resources.presetNames] : resource.getPresetNames(),
+    async renamePreset(name, newName) {
+      await rpc('preset', { op: 'rename', name, newName });
+      if (presetEdits.has(name)) { presetEdits.set(newName, presetEdits.get(name)); presetEdits.delete(name); }
+      return true;
+    },
+    rotateChatMessages: async (begin, middle, end) => {
+      // Like std::rotate: [middle, end) moves in front of begin. Two writes: a delete, then an insert.
+      const from = normalize(begin), mid = normalize(middle), to = normalize(end);
+      if (!(from >= 1 && from < mid && mid < to && to <= last() + 1)) throw Error('楼层范围无效（开场白不能移动）。');
+      const moved = getChatMessages(`${mid}-${to - 1}`);
+      await deleteChatMessages(moved.map(m => m.message_id));
+      await createChatMessages(moved.map(({ role, name, message }) => ({ role, name, message })), { insert_before: from });
+    },
+    registerMacroLike(regex, replace) {
+      if (!(regex instanceof RegExp) || typeof replace !== 'function') throw TypeError('需要正则和替换函数。');
+      const global = new RegExp(regex.source, regex.flags.includes('g') ? regex.flags : regex.flags + 'g');
+      const index = macroLikes.findIndex(m => m.source === regex.source && m.flags === regex.flags);
+      const item = { source: regex.source, flags: regex.flags, regex: global, replace };
+      if (index < 0) macroLikes.push(item); else macroLikes[index] = item;
+      return { unregister: () => extras.unregisterMacroLike(regex) };
+    },
+    unregisterMacroLike(regex) {
+      const index = macroLikes.findIndex(m => m.source === regex?.source && m.flags === regex?.flags);
+      if (index >= 0) macroLikes.splice(index, 1);
+    },
+    registerVariableSchema(schema, { type } = {}) {
+      if (typeof schema?.safeParse !== 'function') throw TypeError('需要 zod 结构。');
+      schemas.set(type ?? 'chat', schema);
+    },
+    formatAsDisplayedMessage, retrieveDisplayedMessage,
+    refreshOneMessage: async () => { await rpc('refresh'); },
+    reloadIframe: () => { tell('reload', {}); },
+    getModelList: async ({ apiurl, key } = {}) => {
+      // Fetched from this frame: only works when the story allows that host.
+      const response = await fetch(String(apiurl).replace(/\/+$/, '') + '/models', key ? { headers: { Authorization: 'Bearer ' + key } } : {});
+      const body = await response.json();
+      return (Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : []).map(m => String(m?.id ?? m)).filter(Boolean);
+    },
+    getProxyPresetNames: () => [],
+    builtin_prompt_default_order: ['world_info_before', 'persona_description', 'char_description', 'char_personality',
+      'scenario', 'world_info_after', 'dialogue_examples', 'chat_history', 'user_input'],
+  };
+  const ejsFeatures = () => ({ enabled: true, generate_enabled: true, generate_loader_enabled: false, inject_loader_enabled: false,
+    render_enabled: true, render_loader_enabled: false, code_blocks_enabled: false, raw_message_evaluation_enabled: false,
+    filter_message_enabled: false, depth_limit: -1, autosave_enabled: true, preload_worldinfo_enabled: false,
+    with_context_disabled: false, debug_enabled: false, invert_enabled: false, compile_workers: false, sandbox: true, cache_enabled: 0, cache_size: 64, cache_hasher: 'h32ToString' });
+  let features = ejsFeatures();
+  const evaltemplate = async (code, context) => (await rpc('ejs', { template: String(code), context: plain(table(context)) }))?.text ?? '';
+  const EjsTemplate = {
+    evaltemplate, evalTemplate: evaltemplate,
+    prepareContext: async (extra = {}) => ({ ...readScope('combined'), ...table(extra) }),
+    getSyntaxErrorInfo: async () => '',
+    allVariables: () => readScope('combined'),
+    getFeatures: () => copy(features), setFeatures: next => { features = { ...features, ...table(next) }; },
+    resetFeatures: () => { features = ejsFeatures(); },
   };
 
   // ---------- prompts injected by scripts: kept for the dry-run preview, the request hook and generate()
@@ -717,7 +1105,7 @@ export function startHelper(initial, resources, scripts) {
   };
   context.getContext = () => context;
   const api = {
-    ...bridge, ...resource, ...worldbooks, ...scriptMethods(scripts[0] ?? { id: 'widget', name: '面板' }),
+    ...bridge, ...resource, ...worldbooks, ...extras, ...scriptMethods(scripts[0] ?? { id: 'widget', name: '面板' }),
     getChatMessages, setChatMessages, setChatMessage, createChatMessages, deleteChatMessages, injectPrompts, uninjectPrompts,
     generate: config => generate(config), generateRaw: config => generate(config, true),
     stopGenerationById: id => stopGeneration(String(id)), stopAllGeneration: () => stopGeneration(),
@@ -788,7 +1176,8 @@ export function startHelper(initial, resources, scripts) {
   };
   // Keep the legacy bridge's synchronous request API separate from the richer helper namespace.
   Object.assign(window, api, { TavernHelper: api, SillyTavern: context, getContext: context.getContext,
-    Mvu, _: lodash, z, $: jquery, jQuery: jquery, tavern_events: ST_EVENT_TYPES, iframe_events: IFRAME_EVENT_TYPES,
+    Mvu, EjsTemplate, default_preset: defaultPreset(), placeholder_prompt_default_order: extras.builtin_prompt_default_order,
+    _: lodash, z, $: jquery, jQuery: jquery, tavern_events: ST_EVENT_TYPES, iframe_events: IFRAME_EVENT_TYPES,
     toastr: { info: report, warning: report, error: report, success: report } });
   if (scripts.length || access().hostDom) {
     // Opaque frames cannot access the real parent DOM. Scripts expecting a

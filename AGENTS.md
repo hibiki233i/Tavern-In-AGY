@@ -44,4 +44,5 @@ git log --left-right --oneline main...origin/main
 ## 同步记录
 
 - 上一次共享基线为 v0.9.0（c0ae3b2）。Host 已有 TableDB、QRF、RUBY 和独立的导演及写手调度。历史 AGY 增强代理套件、IM 桥接与 Discord 状态嵌入仍按宿主分别维护，不能从合并历史推断等价。
+- v0.10.0（codexhost-helper-parity 分支）酒馆助手兼容层从 101 个接口扩到 155 个：聊天与全局世界书、正则整类替换、当前角色卡和人设写入、脚本树、原始导入、宏、变量结构、音频、显示消息与 EJS 渲染。新 RPC 为 helper.library、helper.ejs、lorebook.setGlobal。验证入口见 tests/codexhost-helper-runtime.test.ts 与 tests/codexhost.test.ts。
 - v0.9.1（e35629e）相对 c0ae3b2 新增 4 个提交。开发分支 2200d76 已在 4a8ba98 合并。Host 接入角色卡搜索、分页、按页缩略图、当前卡置顶、收藏与安装更新检查。验证入口见 tests/codexhost-library.test.ts、tests/codexhost-install.test.ts 和 tests/codexhost-build.test.ts。旧卡没有导入时丢弃的标签，仍可按名称检索。

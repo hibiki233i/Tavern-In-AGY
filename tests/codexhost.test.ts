@@ -618,14 +618,14 @@ function ordered(text: string, parts: string[]) {
   }
 }
 
-it('exposes all 114 Host RPCs and initializes private JSON files', async () => {
+it('exposes all 117 Host RPCs and initializes private JSON files', async () => {
   const { dir } = fixture();
   const { names, call } = api(dir);
-  expect(names).toHaveLength(114);
+  expect(names).toHaveLength(117);
   expect(names.sort()).toEqual([
     'card.page', 'card.cover', 'card.favorite', 'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
     'catalog', 'previewDetail', 'story.configure', 'preset.import', 'preset.get', 'preset.togglePrompt',
-    'preset.delete', 'lorebook.import', 'lorebook.get', 'lorebook.toggleEntry', 'lorebook.delete',
+    'preset.delete', 'lorebook.import', 'lorebook.get', 'lorebook.toggleEntry', 'lorebook.delete', 'lorebook.setGlobal',
     'persona.save', 'persona.activate', 'persona.delete', 'regex.import', 'regex.toggle', 'regex.delete',
     'story.branch', 'story.delete', 'story.rollback', 'floor.edit', 'regenerate', 'floor.selectCandidate',
     'state.patch', 'story.importChat', 'story.importArchive', 'story.export',
@@ -638,7 +638,7 @@ it('exposes all 114 Host RPCs and initializes private JSON files', async () => {
     'analyzer.toggleEntry', 'analyzer.deleteEntry', 'analyzer.rollback', 'analyzer.runStart',
     'bg.sync', 'bg.stop', 'bg.discard',
     'externalApi.get', 'externalApi.save', 'externalApi.testModels',
-    'helper.chunk', 'helper.vars', 'helper.store', 'helper.messages', 'helper.worldbook', 'helper.preset',
+    'helper.chunk', 'helper.vars', 'helper.store', 'helper.messages', 'helper.worldbook', 'helper.preset', 'helper.library', 'helper.ejs',
     'helper.request', 'helper.generate', 'helper.generateResult', 'helper.list', 'helper.save', 'helper.toggle', 'helper.delete', 'story.toggleCardHelper',
     'filter.preview', 'vars.set', 'vars.delete', 'vars.clear',
     'lorebook.create', 'lorebook.saveEntry', 'lorebook.deleteEntry', 'card.get', 'card.update',
@@ -3965,6 +3965,87 @@ async function helperStory(access?: Record<string, unknown>) {
     ...(access && { helperAccess: access }) });
   return { ...f, ref: { id: s.id, revision: s.revision } };
 }
+
+it('binds a chat worldbook and global worldbooks, and drops a deleted global book quietly', async () => {
+  const { studio, ref } = await helperStory({ directWrite: true });
+  const made = await studio.helperLibrary({ ...studio.get(ref), op: 'chatBook', create: true }) as any;
+  expect(made.name).toBeTruthy();
+  const s1 = studio.get(ref) as any;
+  const chat = studio.data.lorebooks.find(b => b.name === made.name)!;
+  expect(s1.helperChatLorebookId).toBe(chat.id);
+  expect(s1.lorebookIds).toContain(chat.id);
+  // A second call reuses the book.
+  expect(await studio.helperLibrary({ ...studio.get(ref), op: 'chatBook', create: true })).toEqual({ name: made.name });
+  const g = studio.importLorebook({ json: JSON.stringify({ entries: { 0: { uid: 0, key: ['全'], content: '全局' } } }), name: '全局书' });
+  await studio.helperLibrary({ ...studio.get(ref), op: 'globalBooks', names: ['全局书'] });
+  expect(studio.data.globalLorebookIds).toEqual([g.id]);
+  expect(studio.lorebookList().lorebooks.find(b => b.id === g.id)).toMatchObject({ global: true });
+  expect(studio.view(studio.get(ref))).toMatchObject({ helperChatLorebookId: chat.id });
+  expect(studio.setGlobalLorebook({ id: g.id, global: false }).lorebooks.find(b => b.id === g.id)).not.toHaveProperty('global');
+  studio.setGlobalLorebook({ id: g.id, global: true });
+  studio.deleteLorebook({ id: g.id });
+  expect(studio.data.globalLorebookIds).toEqual([]);
+  await expect(studio.helperLibrary({ ...studio.get(ref), op: 'globalBooks', names: ['不存在'] })).rejects.toThrow(/不存在/);
+  const off = await studio.helperLibrary({ ...studio.get(ref), op: 'chatBook', name: null }) as any;
+  expect(off.name).toBeNull();
+  expect((studio.get(ref) as any).helperChatLorebookId).toBeUndefined();
+  expect(studio.get(ref).lorebookIds).not.toContain(chat.id);
+  const set = await studio.helperLibrary({ ...studio.get(ref), op: 'loreSettings', settings: { recursive: false } }) as any;
+  expect(set.loreRecursion).toBe(false);
+});
+
+it('replaces regexes, card fields, personas and scripts, and always asks before replacing scripts', async () => {
+  const { studio, ref } = await helperStory({ directWrite: true });
+  const regex = { script_name: '去括号', find_regex: '/\\(.*?\\)/g', replace_string: '', enabled: true,
+    source: { user_input: false, ai_output: true, slash_command: false, world_info: false },
+    destination: { display: true, prompt: false } };
+  await studio.helperLibrary({ ...studio.get(ref), op: 'regex', type: 'global', regexes: [regex] });
+  expect(studio.data.regexScripts.map(r => r.scriptName)).toEqual(['去括号']);
+  await studio.helperLibrary({ ...studio.get(ref), op: 'regex', type: 'character', regexes: [regex] });
+  expect(studio.get(ref).card.regexScripts?.map(r => r.scriptName)).toEqual(['去括号']);
+  await studio.helperLibrary({ ...studio.get(ref), op: 'regex', type: 'global', regexes: [] });
+  expect(studio.data.regexScripts).toEqual([]);
+  await studio.helperLibrary({ ...studio.get(ref), op: 'character', patch: { description: '新的描述' } });
+  expect(studio.get(ref).card.description).toBe('新的描述');
+  await expect(studio.helperLibrary({ ...studio.get(ref), op: 'character', patch: { avatar: 'x' } })).rejects.toThrow();
+  const saved = await studio.helperLibrary({ ...studio.get(ref), op: 'persona', name: '游客', description: '一位游客' }) as any;
+  expect(studio.data.personas.find(p => p.id === saved.id)).toMatchObject({ name: '游客', description: '一位游客' });
+  await studio.helperLibrary({ ...studio.get(ref), op: 'persona', remove: true, personaId: saved.id });
+  expect(studio.data.personas.some(p => p.id === saved.id)).toBe(false);
+  const scripts = [{ type: 'folder', name: '夹', scripts: [{ type: 'script', name: '内', content: 'x', enabled: true,
+    button: { enabled: true, buttons: [{ name: '按', visible: true }] } }] }, { type: 'script', name: '外', content: 'y' }];
+  await expect(studio.helperLibrary({ ...studio.get(ref), op: 'scripts', type: 'global', scripts })).rejects.toThrow(/确认/);
+  await studio.helperLibrary({ ...studio.get(ref), op: 'scripts', type: 'global', scripts, reviewed: true });
+  expect(studio.data.helperScripts.map(x => [x.name, x.enabled])).toEqual([['内', true], ['外', false]]);
+  expect(studio.data.helperScripts[0].button?.buttons).toEqual([{ name: '按', visible: true }]);
+  await expect(studio.helperLibrary({ ...studio.get(ref), op: 'scripts', type: 'global', reviewed: true,
+    scripts: [{ name: '', content: '' }] })).rejects.toThrow();
+});
+
+it('imports raw files, renames presets and renders EJS for helper scripts', async () => {
+  const { studio, ref } = await helperStory({ directWrite: true });
+  await studio.helperLibrary({ ...studio.get(ref), op: 'import', kind: 'worldbook', name: '导入书.json',
+    content: JSON.stringify({ entries: { 0: { uid: 0, key: ['k'], content: 'c' } } }) });
+  expect(studio.data.lorebooks.some(b => b.name === '导入书')).toBe(true);
+  await studio.helperLibrary({ ...studio.get(ref), op: 'import', kind: 'preset', name: '导入预设',
+    content: JSON.stringify({ prompts: [{ identifier: 'main', content: 'm' }] }) });
+  expect(studio.data.presets.some(x => x.name === '导入预设')).toBe(true);
+  await expect(studio.helperLibrary({ ...studio.get(ref), op: 'import', kind: 'preset', name: '导入预设', content: '{}' }))
+    .rejects.toThrow(/同名/);
+  studio.helperPreset({ ...studio.get(ref), op: 'rename', name: '导入预设', newName: '改名预设' });
+  expect(studio.data.presets.map(x => x.name)).toContain('改名预设');
+  await expect(studio.helperLibrary({ ...studio.get(ref), op: 'unknown' })).rejects.toThrow(/无效/);
+  const ejs = await studio.helperEjs({ id: ref.id, template: '<%= getvar("a") %>-<%= 1 + 1 %>', context: { a: 'x' } });
+  expect(ejs.text).toBe('x-2');
+});
+
+it('keeps library writes behind the review unless the story allows direct writes', async () => {
+  const { studio, ref } = await helperStory();
+  await expect(studio.helperLibrary({ ...studio.get(ref), op: 'globalBooks', names: [] })).rejects.toThrow(/确认/);
+  await expect(studio.helperLibrary({ ...studio.get(ref), op: 'character', patch: { description: 'x' } })).rejects.toThrow(/确认/);
+  await studio.helperLibrary({ ...studio.get(ref), op: 'character', patch: { description: 'x' }, reviewed: true });
+  expect(studio.get(ref).card.description).toBe('x');
+});
 
 it('keeps every helper switch off until a story turns it on, and validates the switches', async () => {
   const { studio, ref } = await helperStory();

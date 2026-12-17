@@ -147,6 +147,8 @@ export type Story = {
   helperJsonKeys?: string[];
   /** Message-scope helper variables, by message: 'opening', or a floor key with ':u' or ':a'. */
   helperMessageVars?: Record<string, Record<string, unknown>>;
+  /** The library worldbook a helper made or bound as this chat's own (SillyTavern's chat lorebook). */
+  helperChatLorebookId?: string;
   id: string; revision: number; card: Card; player: string; floors: Floor[];
   bindings: Partial<Record<Harness, { thread: string; cursor: string }>>;
   pending?: Pending;
@@ -207,6 +209,8 @@ export type Library = {
   director?: DirectorBinding;
   presets: Preset[];
   lorebooks: Lorebook[];
+  /** Worldbooks active in every story (SillyTavern's global world info). */
+  globalLorebookIds?: string[];
   personas: Persona[];
   activePersonaId: string;
   regexScripts: (RegexScript & { id: string })[];
@@ -453,7 +457,10 @@ export function byId<T extends { id: string }>(items: T[], id: string, label: st
 export function resources(s: Story, library: Library) {
   return {
     preset: s.presetId === null ? null : byId(library.presets, s.presetId, '预设'),
-    books: s.lorebookIds.map(id => byId(library.lorebooks, id, '世界书')),
+    books: [...s.lorebookIds.map(id => byId(library.lorebooks, id, '世界书')),
+      // Global worldbooks join every story; one deleted elsewhere is skipped, not an error.
+      ...(library.globalLorebookIds ?? []).filter(id => !s.lorebookIds.includes(id))
+        .flatMap(id => library.lorebooks.filter(b => b.id === id))],
     persona: s.personaId === null ? '' : byId(library.personas, s.personaId, '人设').description,
     globalRegex: library.regexScripts,
   };
