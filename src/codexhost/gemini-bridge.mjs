@@ -18,6 +18,8 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 export const BRIDGE_VERSION = 1;
+/** Behaviour changes that keep the v1 arguments, so Gemini needs no new link. */
+export const BRIDGE_REVISION = 1;
 export const SERVER_NAME = 'tavern-studio';
 const KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const CONTENT_LIMIT = 256 * 1024;
@@ -26,15 +28,20 @@ const REQUEST_TTL_MS = 24 * 60 * 60 * 1000;
 const LOG_LIMIT = 256 * 1024;
 const PROTOCOLS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
 
-const idField = { type: 'string', description: '用户消息里给出的请求编号（request_id）。', maxLength: 64 };
-const codeField = { type: 'string', description: '用户消息末尾的本轮校验码（receipt_code）。', maxLength: 64 };
+// Gemini screens what a third-party tool returns before the model sees it, and refuses a result that
+// reads like instructions (permission_denied, a "sybill" policy). Live runs: bare receipts always
+// passed; "please reply only with this receipt" and the writing material itself were refused, even
+// though the submission had already been saved. So descriptions state facts, results are a status
+// code with a fact, and every "do this next" lives in the user's own message (gemini.ts).
+const idField = { type: 'string', description: '用户消息中给出的请求编号。', maxLength: 64 };
+const codeField = { type: 'string', description: '用户消息末尾的本轮校验码。', maxLength: 64 };
 const writes = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 export const TOOLS = [
   {
     name: 'submit_turn',
     title: '提交酒馆正文',
-    description: '提交一次酒馆写作请求的完整正文。request_id 和 receipt_code 取自用户消息；content 是正文原文，' +
-      '保留材料要求的标签，不加代码块围栏，不附加解释。每个请求只能成功提交一次。',
+    description: '把一次酒馆写作请求的完整正文保存到酒馆书房。每个请求只接受一次提交，成功时返回 RECEIVED 回执，' +
+      '被拒时返回 REJECTED 和原因代码。',
     inputSchema: {
       type: 'object',
       properties: { request_id: idField, receipt_code: codeField,
@@ -46,18 +53,21 @@ export const TOOLS = [
   {
     name: 'report_error',
     title: '报告无法完成',
-    description: '无法按要求完成酒馆写作请求时调用，用一两句话说明原因。成功提交正文后不要再调用。',
+    description: '记录一次酒馆写作请求无法完成的原因，酒馆书房会把原因显示给用户。与 submit_turn 共用一次提交机会。',
     inputSchema: {
       type: 'object',
       properties: { request_id: idField, receipt_code: codeField,
-        reason: { type: 'string', description: '无法完成的原因。', maxLength: REASON_LIMIT } },
+        reason: { type: 'string', description: '无法完成的原因，一两句话。', maxLength: REASON_LIMIT } },
       required: ['request_id', 'receipt_code', 'reason'], additionalProperties: false,
     },
     annotations: writes,
   },
 ];
 
-class ToolError extends Error {}
+/** A refusal the model sees as "REJECTED <code>：<fact>". The fact never tells the model what to do. */
+class ToolError extends Error {
+  constructor(code, fact) { super(`REJECTED ${code}：${fact}`); }
+}
 
 function sameCode(a, b) {
   const x = Buffer.from(String(a)), y = Buffer.from(String(b));
@@ -69,7 +79,7 @@ function readPlain(file, limit) {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = fstatSync(fd);
-    if (!info.isFile() || info.nlink !== 1 || info.size > limit) throw new ToolError('请求记录无效。');
+    if (!info.isFile() || info.nlink !== 1 || info.size > limit) throw new ToolError('bad_record', '请求记录无效。');
     return readFileSync(fd, 'utf8');
   } finally {
     closeSync(fd);
@@ -78,21 +88,21 @@ function readPlain(file, limit) {
 
 function handoffDir(dir) {
   const info = lstatSync(dir, { throwIfNoEntry: false });
-  if (!info?.isDirectory()) throw new ToolError('酒馆交接目录不存在，请在酒馆书房里重新安装 Gemini App 后端。');
+  if (!info?.isDirectory()) throw new ToolError('no_handoff', '酒馆书房的交接目录不存在。');
   return dir;
 }
 
 function activeRequest(dir, id) {
-  if (typeof id !== 'string' || !KEY.test(id)) throw new ToolError('request_id 无效：请原样填写用户消息里的请求编号。');
+  if (typeof id !== 'string' || !KEY.test(id)) throw new ToolError('bad_request_id', 'request_id 不是有效的请求编号。');
   let request;
   try { request = JSON.parse(readPlain(join(handoffDir(dir), id + '.gemini.json'), 4096)); }
   catch (error) {
     if (error instanceof ToolError) throw error;
-    throw new ToolError('这个请求已取消或不存在，不需要再提交。');
+    throw new ToolError('not_found', '这个请求已取消或不存在。');
   }
   if (!request || request.v !== 1 || request.key !== id || typeof request.nonce !== 'string' ||
-      !Number.isFinite(request.createdAt)) throw new ToolError('请求记录无效。');
-  if (Date.now() - request.createdAt > REQUEST_TTL_MS) throw new ToolError('这个请求已过期，不需要再提交。');
+      !Number.isFinite(request.createdAt)) throw new ToolError('bad_record', '请求记录无效。');
+  if (Date.now() - request.createdAt > REQUEST_TTL_MS) throw new ToolError('expired', '这个请求已过期。');
   return request;
 }
 
@@ -105,7 +115,7 @@ export function unwrapFence(text) {
 function claim(dir, id) {
   try { closeSync(openSync(join(dir, id + '.submitted'), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)); }
   catch (error) {
-    if (error?.code === 'EEXIST') throw new ToolError('这个请求已经提交过，无需重复提交。');
+    if (error?.code === 'EEXIST') throw new ToolError('duplicate', '这个请求已经提交过。');
     throw error;
   }
 }
@@ -123,7 +133,7 @@ function place(dir, id, suffix, data) {
   // Stopped while this was being written: take the text back so it cannot land on a newer turn.
   if (!lstatSync(join(dir, id + '.gemini.json'), { throwIfNoEntry: false })) {
     rmSync(target, { force: true });
-    throw new ToolError('这个请求刚刚被取消，正文未保存。');
+    throw new ToolError('cancelled', '这个请求已被取消，正文未保存。');
   }
 }
 
@@ -134,29 +144,32 @@ function text(value, isError = false) {
 export function callTool(dir, name, args, log = () => {}) {
   const a = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
   try {
-    if (name !== 'submit_turn' && name !== 'report_error') throw new ToolError('未知工具。');
+    if (name !== 'submit_turn' && name !== 'report_error') throw new ToolError('unknown_tool', '没有这个工具。');
     const request = activeRequest(dir, a.request_id);
     if (typeof a.receipt_code !== 'string' || !sameCode(a.receipt_code.trim(), request.nonce))
-      throw new ToolError('校验码不符：请把用户消息末尾「本轮校验码」后的代码原样填进 receipt_code。' +
-        '若消息末尾没有校验码，说明材料不完整，请调用 report_error 说明，不要凭不完整材料写作。');
+      throw new ToolError('receipt_mismatch', 'receipt_code 与本轮校验码不一致。');
     if (name === 'report_error') {
       const reason = typeof a.reason === 'string' ? a.reason.replace(/\s+/g, ' ').trim().slice(0, REASON_LIMIT) : '';
-      if (!reason) throw new ToolError('请说明无法完成的原因。');
+      if (!reason) throw new ToolError('empty_reason', 'reason 为空。');
       claim(dir, request.key);
       place(dir, request.key, '.err.json', JSON.stringify({ v: 1, reason, at: Date.now() }));
       log('error ' + request.key);
-      return text('已记录，酒馆会提示用户。');
+      return text('RECORDED-' + randomBytes(4).toString('hex'));
     }
     const content = typeof a.content === 'string' ? unwrapFence(a.content) : '';
-    if (!content.trim()) throw new ToolError('正文为空，未提交。');
-    if (Buffer.byteLength(content) > CONTENT_LIMIT) throw new ToolError('正文超过 256 KiB，未提交。请精简后重新提交。');
+    if (!content.trim()) throw new ToolError('empty_content', 'content 为空。');
+    if (Buffer.byteLength(content) > CONTENT_LIMIT) throw new ToolError('too_large', 'content 超过 256 KiB。');
     claim(dir, request.key);
     place(dir, request.key, '.out.md', content);
     log(`submit ${request.key} bytes=${Buffer.byteLength(content)}`);
-    return text('已提交（RECEIVED-' + randomBytes(4).toString('hex') + '）。请只回复这条回执，然后结束。');
+    return text('RECEIVED-' + randomBytes(4).toString('hex'));
   } catch (error) {
-    if (!(error instanceof ToolError)) log('fail ' + (error?.code || 'error'));
-    return text(error instanceof ToolError ? error.message : '提交失败：酒馆交接目录无法写入。', true);
+    if (error instanceof ToolError) {
+      log('reject ' + error.message.split('：')[0].slice(9));
+      return text(error.message, true);
+    }
+    log('fail ' + (error?.code || 'error'));
+    return text('FAILED write_error：酒馆书房的交接目录无法写入。', true);
   }
 }
 
@@ -173,8 +186,8 @@ export function handleMessage(dir, message, log = () => {}) {
       return reply({
         protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS.at(-2),
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: SERVER_NAME, title: '酒馆书房', version: BRIDGE_VERSION + '.0.0' },
-        instructions: '酒馆书房的交稿通道。只在处理以「酒馆写作请求」开头的任务时使用。',
+        // No server instructions: they reach the model through the same screening as tool results.
+        serverInfo: { name: SERVER_NAME, title: '酒馆书房', version: `${BRIDGE_VERSION}.${BRIDGE_REVISION}.0` },
       });
     }
     case 'ping': return reply({});

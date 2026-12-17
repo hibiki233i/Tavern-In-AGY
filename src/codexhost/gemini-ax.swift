@@ -9,20 +9,30 @@
 //     the composer through AXValue (no clipboard, no keystrokes) and presses send exactly once.
 //     <dir>/<id>.lock makes the send single-shot even across crashes and repeated commands; the
 //     outcome goes to <dir>/<id>.ax.json. An uncertain result is reported, never retried.
+//   gemini-ax check --request <id> --handoff <dir>
+//     Read-only: is the request's own conversation on screen, and is its Task still running?
+//     Never unhides or reopens Gemini. The answer goes to <dir>/<id>.check.json.
+//   gemini-ax stop --request <id> [--conversation <sidebar id>]
+//     Presses stop on that request's Task. It may open the conversation from the sidebar, but only
+//     while Gemini is in the background with no draft, and it never touches another conversation.
 //
-// Controls are found by identifier (send_button, stop_button, chat-input-mode-assign) or by the
-// ⇧⌘O shortcut in the new-chat button's help text, so a translated Gemini UI still works.
+// Controls are found by identifier (send_button, stop_button, chat-input-mode-assign,
+// sidebar.conversation.*) or by the ⇧⌘O shortcut in the new-chat button's help text, so a translated
+// Gemini UI still works. A conversation is ours when its first message, which Gemini also uses as the
+// window title and the sidebar label, carries "酒馆写作请求 <id>".
 import AppKit
 import ApplicationServices
 import Darwin
 import Foundation
 
-let helperVersion = 1
+let helperVersion = 2
 let bundle = "com.google.GeminiMacOS"
+let keyPattern = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+let marker = "酒馆写作请求 "
 typealias AX = AXUIElement
 var out: [String: Any] = ["version": helperVersion]
 var resultPath: String?
-var requestId = ""
+var receipt = ""
 var cleanup: () -> Void = {}
 
 func emit(_ ok: Bool, _ stage: String) -> Never {
@@ -38,8 +48,8 @@ func emit(_ ok: Bool, _ stage: String) -> Never {
     }
   }
   print(String(data: data, encoding: .utf8) ?? "{}")
-  if !requestId.isEmpty {
-    print("[TAVERN_GEMINI_SENT] turnKey=\(requestId) status=\(ok ? "sent" : "failed") stage=\(stage)")
+  if !receipt.isEmpty {
+    print("[TAVERN_GEMINI_SENT] turnKey=\(receipt) status=\(ok ? "sent" : "failed") stage=\(stage)")
   }
   exit(ok ? 0 : 2)
 }
@@ -69,6 +79,23 @@ func waitFor(_ seconds: Double, _ condition: () -> Bool) -> Bool {
   }
   return condition()
 }
+/** The request id a text names as "酒馆写作请求 <id>", if any. */
+func tavernKey(_ text: String) -> String? {
+  guard let range = text.range(of: marker + keyPattern, options: .regularExpression) else { return nil }
+  return String(text[range].dropFirst(marker.count))
+}
+/**
+ * Our own message, untouched: Gemini puts it back into the composer when its Task is stopped. It names
+ * a request and still ends with its receipt code, so clearing it never loses anything a person typed.
+ */
+func isLeftover(_ text: String) -> Bool {
+  tavernKey(text) != nil && text.range(of: "本轮校验码：TS-[0-9A-F]{12}\\s*$", options: .regularExpression) != nil
+}
+func isKey(_ value: String) -> Bool { value.range(of: "^" + keyPattern + "$", options: .regularExpression) != nil }
+func privateDir(_ dir: String) -> Bool {
+  var info = stat()
+  return dir.hasPrefix("/") && lstat(dir, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
+}
 
 let args = CommandLine.arguments
 let op = args.count > 1 ? args[1] : "status"
@@ -80,26 +107,43 @@ func option(_ name: String) -> String? {
 // Arguments first, so a malformed command never touches Gemini.
 var messageText = ""
 var lockPath = ""
-if op == "send" {
+var requestId = ""
+var conversationId = ""
+switch op {
+case "send", "check":
   let id = option("--request") ?? ""
-  guard id.range(of: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", options: .regularExpression) != nil
-  else { emit(false, "bad-request") }
+  guard isKey(id) else { emit(false, "bad-request") }
   requestId = id
   let dir = option("--handoff") ?? ""
-  var info = stat()
-  guard dir.hasPrefix("/"), lstat(dir, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { emit(false, "bad-handoff") }
+  guard privateDir(dir) else { emit(false, "bad-handoff") }
+  if op == "check" {
+    resultPath = dir + "/" + id + ".check.json"
+    break
+  }
+  receipt = id
   resultPath = dir + "/" + id + ".ax.json"
   lockPath = dir + "/" + id + ".lock"
   if FileManager.default.fileExists(atPath: lockPath) { resultPath = nil; emit(false, "already-attempted") }
   guard let text = try? String(contentsOfFile: dir + "/" + id + ".md", encoding: .utf8),
         text.contains(id), text.count <= 400_000 else { emit(false, "bad-message") }
   messageText = text
-} else if op == "probe" {
+case "stop":
+  let id = option("--request") ?? ""
+  guard isKey(id) else { emit(false, "bad-request") }
+  requestId = id
+  conversationId = option("--conversation") ?? ""
+  guard conversationId.isEmpty || conversationId.range(of: "^sidebar\\.conversation\\.[A-Za-z0-9_-]{1,80}$",
+    options: .regularExpression) != nil else { emit(false, "bad-conversation") }
+case "probe":
   messageText = "酒馆书房连接测试（不会发送）"
-} else if op != "status" {
+case "status":
+  break
+default:
   emit(false, "bad-command")
 }
-let acting = op != "status"
+if !requestId.isEmpty { out["request"] = requestId }
+// check only looks: it never unhides, reopens or presses anything.
+let acting = op != "status" && op != "check"
 
 out["trusted"] = AXIsProcessTrusted()
 guard AXIsProcessTrusted() else { emit(false, "not-trusted") }
@@ -114,10 +158,15 @@ out["foreground"] = frontmost() == bundle
 let originalFront = frontmost()
 let clipboard = NSPasteboard.general.changeCount
 
-// A hidden app shows no windows to a new process. Unhide it without activating, hide it again after.
-if gemini.isHidden && acting {
+// A hidden app often shows no windows to a new process. Only then unhide it, without activating, and
+// hide it again after: once the unhide has landed, or a quick command would hide it too early.
+if gemini.isHidden && acting && windows().isEmpty {
   out["unhide"] = gemini.unhide()
-  cleanup = { out["rehide"] = gemini.hide() }
+  cleanup = {
+    _ = waitFor(2) { !gemini.isHidden }
+    out["rehide"] = gemini.hide()
+    if !waitFor(2, { gemini.isHidden }) { out["rehide"] = gemini.hide() && waitFor(1) { gemini.isHidden } }
+  }
   _ = waitFor(3) { !windows().isEmpty }
 }
 // A closed window: the reopen event a Dock click sends brings one back, here without activating.
@@ -135,11 +184,33 @@ if windows().isEmpty && acting, let url = gemini.bundleURL {
 let all = windows()
 out["windows"] = all.count
 guard let window = all.first(where: { flag($0, "AXMain") }) ?? all.first else {
-  emit(!acting, acting ? "no-window" : "status")
+  emit(!acting, acting ? "no-window" : op == "check" ? (gemini.isHidden ? "hidden" : "no-window") : "status")
 }
 func elements() -> [AX] { walk(window) }
 func composers(_ items: [AX]) -> [AX] { items.filter { role($0) == "AXTextArea" && settable($0, "AXValue") } }
+/** A composer holding someone's own text; empty ones and our leftovers do not count. */
+func drafted(_ box: AX) -> Bool { let text = str(box, "AXValue"); return !text.isEmpty && !isLeftover(text) }
+/** Clears our leftover messages; reports whether any was there. */
+func clearLeftovers(_ items: [AX]) -> Bool {
+  let left = composers(items).filter { isLeftover(str($0, "AXValue")) }
+  for box in left { _ = AXUIElementSetAttributeValue(box, "AXValue" as CFString, "" as CFString) }
+  return !left.isEmpty && waitFor(2) { left.allSatisfy { str($0, "AXValue").isEmpty } }
+}
 func assignToggle(_ items: [AX]) -> AX? { items.first { ident($0) == "chat-input-mode-assign" } }
+/** The tavern request the conversation on screen belongs to: the window title is its first message. */
+func shownKey(_ items: [AX]? = nil) -> String? {
+  if let key = tavernKey(str(window, "AXTitle")) { return key }
+  // Fallback: the opening message's heading inside the conversation, never a sidebar label.
+  for el in items ?? elements() where role(el) == "AXHeading" {
+    if let key = tavernKey(str(el, "AXValue") + "\n" + str(el, "AXTitle") + "\n" + str(el, "AXDescription")) { return key }
+  }
+  return nil
+}
+func sidebarEntry(_ items: [AX], _ key: String) -> AX? {
+  let entries = items.filter { ident($0).hasPrefix("sidebar.conversation.") }
+  if !conversationId.isEmpty, let known = entries.first(where: { ident($0) == conversationId }) { return known }
+  return entries.first { tavernKey(str($0, "AXDescription") + "\n" + str($0, "AXTitle")) == key }
+}
 func snapshot() -> [String: Any] {
   let items = elements()
   let boxes = composers(items)
@@ -148,6 +219,8 @@ func snapshot() -> [String: Any] {
     "running": items.contains { ident($0) == "stop_button" }, "dialog": items.contains { role($0) == "AXSheet" },
     "newChat": assignToggle(items) != nil, "taskMode": assignToggle(items).map { flag($0, "AXSelected") } ?? false,
     "composers": boxes.count, "draftEmpty": boxes.allSatisfy { str($0, "AXValue").isEmpty },
+    "draftOwn": boxes.contains { drafted($0) },
+    "tavern": shownKey(items) ?? "",
   ]
 }
 
@@ -156,12 +229,65 @@ if op == "status" {
   emit(true, "status")
 }
 
+if op == "check" {
+  let items = elements()
+  let shown = shownKey(items) == requestId
+  let running = items.contains { ident($0) == "stop_button" }
+  let now = Date().timeIntervalSince1970 * 1000
+  out["at"] = now
+  out["shown"] = shown
+  out["running"] = running
+  // Idle only counts while our own conversation is on screen; the first idle look starts the clock.
+  if shown && !running {
+    var since = now
+    if let path = resultPath, let data = FileManager.default.contents(atPath: path),
+       let last = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       last["shown"] as? Bool == true, last["running"] as? Bool == false, let earlier = last["idleSince"] as? Double,
+       earlier <= now { since = earlier }
+    out["idleSince"] = since
+  }
+  emit(true, "checked")
+}
+
+if op == "stop" {
+  var items = elements()
+  if shownKey(items) != requestId {
+    // Opening the conversation changes what Gemini shows, so only while nobody is looking or typing.
+    guard originalFront != bundle, !gemini.isActive else { emit(false, "gemini-foreground") }
+    guard !composers(items).contains(where: drafted) else { emit(false, "draft-present") }
+    guard let entry = sidebarEntry(items, requestId) else { emit(false, "not-found") }
+    out["conversation"] = ident(entry)
+    out["pressOpen"] = press(entry)
+    guard waitFor(5, { shownKey() == requestId }) else { emit(false, "open-failed") }
+    items = elements()
+  }
+  guard let stop = items.first(where: { ident($0) == "stop_button" }) else { emit(true, "not-running") }
+  out["press"] = press(stop)
+  let done = waitFor(6) { !elements().contains { ident($0) == "stop_button" } }
+  // Gemini hands the stopped message back to the composer; take it out so the next wake is not blocked.
+  if done { out["clearedDraft"] = waitFor(3) { composers(elements()).contains { tavernKey(str($0, "AXValue")) == requestId } } &&
+    clearLeftovers(elements()) }
+  out["dialog"] = elements().contains { role($0) == "AXSheet" }
+  out["frontSame"] = frontmost() == originalFront
+  emit(done, done ? "stopped" : "stop-unconfirmed")
+}
+
 guard originalFront != bundle, frontmost() == originalFront, !gemini.isActive else { emit(false, "gemini-foreground") }
 let before = snapshot()
 out["before"] = before
-guard before["running"] as? Bool == false else { emit(false, "gemini-busy") }
+// A running Task blocks the wake only when it is someone else's: an earlier tavern turn that is still
+// talking (for example after it was stopped here) keeps running in the cloud from a new conversation.
+if before["running"] as? Bool == true {
+  guard let previous = before["tavern"] as? String, !previous.isEmpty, previous != requestId else { emit(false, "gemini-busy") }
+  out["busyTavern"] = previous
+}
 guard before["dialog"] as? Bool == false else { emit(false, "gemini-dialog") }
-guard before["draftEmpty"] as? Bool == true else { emit(false, "draft-present") }
+guard before["draftOwn"] as? Bool == false else { emit(false, "draft-present") }
+// A message an earlier stop handed back is ours to clear.
+if before["draftEmpty"] as? Bool == false {
+  out["clearedLeftover"] = clearLeftovers(elements())
+  guard composers(elements()).allSatisfy({ str($0, "AXValue").isEmpty }) else { emit(false, "draft-present") }
+}
 
 // 1. A new conversation: the mode toggle exists only there.
 if assignToggle(elements()) == nil {
@@ -220,6 +346,12 @@ out["press"] = press(sends[0])
 let started = waitFor(10) {
   let items = elements()
   return items.contains { ident($0) == "stop_button" } || assignToggle(items) == nil
+}
+// The sidebar entry lets stop find this Task again after someone opens another conversation.
+_ = waitFor(3) {
+  guard let entry = sidebarEntry(elements(), requestId) else { return false }
+  out["conversation"] = ident(entry)
+  return true
 }
 out["after"] = snapshot()
 out["frontSame"] = frontmost() == originalFront

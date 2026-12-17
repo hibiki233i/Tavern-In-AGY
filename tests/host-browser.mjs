@@ -435,3 +435,31 @@ test('MVU dependencies are available to an imported ES module before startup and
   assert.equal(await shell.locator('body').evaluate(()=>('Vue' in window || 'YAML' in window)),false);
   assert.doesNotMatch(await inner.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content'),/unsafe-eval/);
 });
+
+test('the dock can be dragged taller, keeps its height after a reload and returns to auto', async t => {
+  const story = await rpc.create({json:JSON.stringify({data:{name:'渡口',first_mes:'hi'}})});
+  const {page} = await reader(t,story);
+  const dock = page.locator('.ts-dock');
+  const grip = page.locator('.ts-dock-grip');
+  await dock.locator('.ts-measure').waitFor();
+  const height = async () => (await dock.boundingBox()).height;
+  const auto = await height();
+  const g = await grip.boundingBox();
+  await page.mouse.move(g.x + g.width / 2, g.y + g.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(g.x + g.width / 2, g.y + g.height / 2 - 150, {steps:6});
+  await page.mouse.up();
+  const taller = await height();
+  assert.ok(Math.abs(taller - auto - 150) <= 2, `dragged ${auto} → ${taller}`);
+  assert.equal(Number(await grip.getAttribute('aria-valuenow')), Math.round(taller));
+  await page.reload();
+  await dock.locator('.ts-measure').waitFor();
+  assert.ok(Math.abs(await height() - taller) <= 1);
+  // The manuscript keeps a quarter of the page however far the dock goes.
+  await grip.focus();
+  await page.keyboard.press('End');
+  assert.ok(await height() <= 900 * 0.75 + 1);
+  await page.keyboard.press('Escape');
+  assert.ok(Math.abs(await height() - auto) <= 1);
+  assert.equal(await page.evaluate(() => localStorage.getItem('tavern-studio:dock')), null);
+});

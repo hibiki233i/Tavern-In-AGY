@@ -35,8 +35,8 @@ import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrar
   type Card, type Candidate, type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig,
   CONTEXT_LIMITS, SUMMARY_PROMPT_BYTES, UNKNOWN_TAG_MODES, STORY_DEFAULT_KEYS, type NewStoryDefaults,
   BACKGROUND_DEFAULTS, BACKGROUND_TIER_DEFAULT, GEMINI_APP, THREAD_HARNESSES, isThreadHarness, type ThreadHarness } from './store.js';
-import { armRequest, axFailure, GEMINI_FILES, GEMINI_MESSAGE_RESERVE, GEMINI_REQUEST, GeminiApp, geminiMessage,
-  geminiOutcome, geminiTitle, newNonce, SENT_STAGES } from './gemini.js';
+import { armRequest, axFailure, GEMINI_FILES, GEMINI_MESSAGE_RESERVE, GEMINI_REQUEST, GeminiApp, geminiEnded, geminiMessage,
+  geminiOutcome, geminiTitle, newNonce, SENT_STAGES, type GeminiUsageEvent } from './gemini.js';
 import { applyMessageOp, chatParts, chatVariablesFrom, generationTask, helperAccessOf, imageHostsOf, loreEntryFrom, messageRefs,
   plainVariables, presetPromptFrom, protectedChat, storeLibraryVariables, type ChatPart, type MessageOp } from './helper-host.js';
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
@@ -142,6 +142,8 @@ const REPLY_LIMIT = 256 * 1024;
 const NO_SUBAGENT_OUTPUT = '原生子代理未产出正文文件，未写入。请打开导演会话查看或放弃本轮。';
 /** How long a sent Gemini Task may take before the reader stops waiting quietly. */
 const GEMINI_WAIT_MS = 20 * 60 * 1000;
+/** Gemini usually hands in within a minute; only after this does a sync look at the Task itself. */
+const GEMINI_CHECK_AFTER_MS = 45_000;
 const DRAFT_BLOCKED = '当前有待处理草稿，请先提交或放弃。';
 const TRANSFER_LIMIT = 1.5 * 1024 * 1024;
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
@@ -549,6 +551,8 @@ export class Studio {
   private data: Library;
   private readonly warnings: string[] = [];
   private readonly activeStops = new Set<string>();
+  /** "<key>:<event>" already in Gemini's usage count: a failed sync is read again on every retry. */
+  private readonly geminiCounted = new Set<string>();
   readonly downloads = new editors.Downloads();
   readonly images: ImageStore;
   private readonly inboxDir: string;
@@ -1165,9 +1169,17 @@ export class Studio {
       return { id, ready: reply.inspection?.status === 'ready', models: modelsFor(reply) };
     });
     // Gemini picks its model in its own window; ready means the bridge and the helper are installed.
+    this.gemini.refresh();
     return { harnesses: [...threads, { id: GEMINI_APP, ready: this.gemini.ready(), models: [] }] };
   }
-  geminiStatus() { return this.gemini.status(); }
+  /** Keys some story still waits on; a Gemini sweep leaves their handoff files alone. */
+  private activeKeys() {
+    return new Set(this.stories.flatMap(s => [s.pending?.key, s.backgroundJob?.key].filter((k): k is string => !!k)));
+  }
+  geminiStatus() {
+    this.gemini.sweep(this.activeKeys());
+    return this.gemini.status();
+  }
   geminiSetup(p: { nodePath?: unknown } = {}) {
     const nodePath = record(p).nodePath;
     if (nodePath !== undefined && typeof nodePath !== 'string') throw Error('Node 路径无效。');
@@ -2192,6 +2204,7 @@ export class Studio {
     if (!director) throw Error('Gemini App 由酒馆导演唤醒，请先启动或绑定酒馆导演会话。');
     const helper = this.gemini.helper();
     this.prepareHandoff(true);
+    this.gemini.sweep(this.activeKeys());
     if (/[\x00-\x1f\x7f-\x9f"$`\\]| (?:helper|handoff)=/.test(helper)) throw Error('Gemini 助手路径含不安全字符。');
     const writerRole = writerSlug(p.writerRole ?? s.writerRole ?? 'story-writer');
     const { prompt, matchedLore } = await this.composeTurn(s, input, mode === 'regenerate', this.writerBudget(s, p), p.promptParts);
@@ -2746,7 +2759,10 @@ export class Studio {
     if (req.handoffFile === req.key + '.md') rmSync(join(this.handoffDir, req.handoffFile), { force: true });
     if (req.outputFile === req.key + '.out.md') rmSync(join(this.handoffDir, req.outputFile), { force: true });
     if ('kind' in req && req.imageBase && /^img-[0-9a-f-]{36}$/.test(req.imageBase)) clearInbox(this.inboxDir, req.imageBase);
-    if (GEMINI_REQUEST.test(req.key)) for (const suffix of GEMINI_FILES) rmSync(join(this.handoffDir, req.key + suffix), { force: true });
+    if (GEMINI_REQUEST.test(req.key)) {
+      for (const suffix of GEMINI_FILES) rmSync(join(this.handoffDir, req.key + suffix), { force: true });
+      this.gemini.forget(req.key);
+    }
   }
   private readSubagentOutput(req: Directed) {
     if (typeof req.key !== 'string' || !THREAD_ID.test(req.key) || req.outputFile !== req.key + '.out.md' ||
@@ -2850,13 +2866,29 @@ export class Studio {
     const current = this.get(p);
     if (current.pending !== req) return current;
     const outcome = geminiOutcome(this.handoffDir, req.key);
-    if (outcome.output)
+    const sent = !!outcome.ax?.ok && SENT_STAGES.has(outcome.ax.stage);
+    if (outcome.output) {
+      this.countGemini(req.key, 'sent');
+      this.countGemini(req.key, 'submitted');
       return this.completeTurn(current, req, directorId(req), req.directorTurnId ?? req.key, this.readSubagentOutput(req), true);
-    if (outcome.error) throw Error(`Gemini 没能完成本轮：${outcome.error}。未写入，可以打开 Gemini 查看，或放弃本轮。`);
+    }
+    if (outcome.error) {
+      this.countGemini(req.key, 'sent');
+      this.countGemini(req.key, 'failed');
+      throw Error(`Gemini 没能完成本轮：${outcome.error}。未写入，可以打开 Gemini 查看，或放弃本轮。`);
+    }
     if (outcome.ax) {
-      if (!outcome.ax.ok || !SENT_STAGES.has(outcome.ax.stage)) throw Error(axFailure(outcome.ax.stage));
-      if (Date.now() - (req.startedAt ?? Date.now()) > GEMINI_WAIT_MS)
-        throw Error('Gemini 已经 20 分钟没有交稿。请打开 Gemini 查看这一轮的任务，或放弃本轮。');
+      if (!sent) throw Error(axFailure(outcome.ax.stage));
+      this.countGemini(req.key, 'sent');
+      if (geminiEnded(outcome)) {
+        this.countGemini(req.key, 'failed');
+        throw Error('Gemini 的任务已经结束，但没有交稿，可能被 Gemini 的安全策略拦下了。未写入，' +
+          '可以打开 Gemini 查看这一轮的对话，或放弃本轮后重试。');
+      }
+      const age = Date.now() - (req.startedAt ?? Date.now());
+      if (age > GEMINI_WAIT_MS) throw Error('Gemini 已经 20 分钟没有交稿。请打开 Gemini 查看这一轮的任务，或放弃本轮。');
+      // A look at the Task now and then, so an ending without a text shows up in a minute, not twenty.
+      if (age > GEMINI_CHECK_AFTER_MS) this.gemini.check(req.key);
       if (req.stage === 'writing' && !req.blockedReason) return current;
       const { blockedReason, ...rest } = req;
       return this.saveRequest(current, { ...rest, stage: 'writing' });
@@ -2870,6 +2902,22 @@ export class Studio {
     const late = geminiOutcome(this.handoffDir, req.key);
     if (!rechecked && story.pending && (late.ax || late.output || late.error)) return this.syncGemini(p, story.pending, run, true);
     throw Error('酒馆导演没有运行 Gemini 唤醒命令，未写入。请打开导演会话查看，或放弃本轮。');
+  }
+  private countGemini(key: string, event: GeminiUsageEvent) {
+    const mark = key + ':' + event;
+    if (this.geminiCounted.has(mark)) return;
+    this.geminiCounted.add(mark);
+    this.gemini.recordUsage(event);
+  }
+  /**
+   * Stop on our side also stops the Task in Gemini, in the background and only if the helper may have
+   * sent it. Whatever happens there, the bridge refuses the text once the request record is gone.
+   */
+  private stopGeminiTask(req: Pending) {
+    if (!GEMINI_REQUEST.test(req.key)) return;
+    const outcome = geminiOutcome(this.handoffDir, req.key);
+    const attempted = !!outcome.ax?.ok || lstatSync(join(this.handoffDir, req.key + '.lock'), { throwIfNoEntry: false });
+    if (attempted && !outcome.output && !outcome.error) this.gemini.stop(req.key, outcome.ax?.conversation);
   }
   private async syncDirector(p: Ref, req: Directed, run: Runner, started: number,
     completeBackground?: (s: Story, job: BackgroundJob, raw: string) => Story) {
@@ -2981,7 +3029,10 @@ export class Studio {
       const director = await this.readDirector(req, run);
       if (req.directorTurnId && director.turn?.turnId === req.directorTurnId) await cancel(director, req.directorTurnId);
     };
-    if (req.directorMode === 'subagent') {
+    if (!('kind' in req) && req.harness === GEMINI_APP) {
+      this.stopGeminiTask(req);
+      await stopCurrentDirector();
+    } else if (req.directorMode === 'subagent') {
       await stopCurrentDirector();
     } else if ('kind' in req && req.stage === 'dispatching') {
       const [director, list] = await Promise.all([this.readDirector(req, run), listChildren(req, run)]);

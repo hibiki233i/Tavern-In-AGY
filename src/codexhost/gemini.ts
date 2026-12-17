@@ -3,7 +3,7 @@
 // text back through the local MCP bridge into the handoff directory. See docs/gemini-app/PLAN.md.
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync,
+import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync,
   renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
@@ -12,7 +12,7 @@ import { loadGeminiAssets } from './gemini-assets.js';
 export const GEMINI_REQUEST = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const GEMINI_SERVER = 'tavern-studio';
 /** Per-request files beside <key>.md and <key>.out.md. The request record goes first on cleanup. */
-export const GEMINI_FILES = ['.gemini.json', '.err.json', '.submitted', '.ax.json', '.lock'] as const;
+export const GEMINI_FILES = ['.gemini.json', '.err.json', '.submitted', '.ax.json', '.lock', '.check.json'] as const;
 const STAGE = /^[a-z][a-z-]{0,39}$/;
 const COMPILE_GRACE_MS = 3 * 60 * 1000;
 const HELPER_TIMEOUT_MS = 6_000;
@@ -39,7 +39,11 @@ export function geminiMessage(p: { key: string; nonce: string; title: string; ta
       `request_id 填 \`${p.key}\`，receipt_code 填消息末尾的「本轮校验码」，` +
       'content 填完整正文原文（保留材料要求的标签，不加代码块围栏，不附加解释）。',
     '材料里「不要调用工具」的要求指 submit_turn 和 report_error 以外的工具：不要使用任何其他工具、文件、应用、网络或命令。' +
-      '无法完成时调用 report_error 说明原因。提交后只回复工具回执，然后结束。',
+      '无法完成时调用 report_error 说明原因。',
+    // The tools return only status codes, so what each one means and what to do next is said here.
+    'submit_turn 返回以 RECEIVED 开头的回执表示已保存，这时只回复这条回执，然后结束。' +
+      '返回 REJECTED 时按后面的原因修正参数再提交一次，仍被拒就调用 report_error。' +
+      '如果工具调用报错或被拦截，不要在回复里重复正文，用一句话说明情况后结束。',
     '',
     '## 写作材料',
     '',
@@ -92,19 +96,44 @@ function parsed(text: string | undefined): Record<string, unknown> | undefined {
   } catch { return undefined; }
 }
 
-export type GeminiOutcome = { output: boolean; error?: string; ax?: { ok: boolean; stage: string } };
+/** The helper's last look at the request's own conversation (gemini-ax check). */
+export type GeminiCheck = { at: number; shown: boolean; running: boolean; idleSince?: number };
+export type GeminiOutcome = {
+  output: boolean; error?: string;
+  ax?: { ok: boolean; stage: string; conversation?: string };
+  check?: GeminiCheck;
+};
+const CONVERSATION = /^sidebar\.conversation\.[A-Za-z0-9_-]{1,80}$/;
+const stamp = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
 /** What the helper and the bridge have left for one request so far. */
 export function geminiOutcome(handoffDir: string, key: string): GeminiOutcome {
   if (!GEMINI_REQUEST.test(key)) throw Error('Gemini 请求编号无效。');
   const output = !!lstatSync(join(handoffDir, key + '.out.md'), { throwIfNoEntry: false });
   const err = parsed(readSmall(join(handoffDir, key + '.err.json'), 4096));
   const ax = parsed(readSmall(join(handoffDir, key + '.ax.json'), 64 * 1024));
+  const seen = parsed(readSmall(join(handoffDir, key + '.check.json'), 64 * 1024));
   const stage = typeof ax?.stage === 'string' && STAGE.test(ax.stage) ? ax.stage : 'unknown';
+  const conversation = typeof ax?.conversation === 'string' && CONVERSATION.test(ax.conversation) ? ax.conversation : undefined;
+  const at = stamp(seen?.at), idleSince = stamp(seen?.idleSince);
   return {
     output,
     ...(err && { error: oneLine(typeof err.reason === 'string' ? err.reason : '', 300) || '未说明原因' }),
-    ...(ax && { ax: { ok: ax.ok === true, stage } }),
+    ...(ax && { ax: { ok: ax.ok === true, stage, ...(conversation && { conversation }) } }),
+    ...(at && seen?.ok === true && { check: { at, shown: seen.shown === true, running: seen.running === true,
+      ...(idleSince && { idleSince }) } }),
   };
+}
+
+/**
+ * A sent Task whose own conversation has sat idle twice, IDLE_CONFIRM_MS apart, without a text or a
+ * reported failure: Gemini ended it without handing anything in (for example a policy refusal before
+ * the tool call). The bridge writes before the Task's last reply, so an idle Task with no file is final.
+ */
+export const IDLE_CONFIRM_MS = 20_000;
+export function geminiEnded(outcome: GeminiOutcome) {
+  const c = outcome.check;
+  return !outcome.output && !outcome.error && !!c && c.shown && !c.running && c.idleSince !== undefined &&
+    c.at - c.idleSince >= IDLE_CONFIRM_MS;
 }
 
 /** The helper's stages that mean Gemini got the message. */
@@ -140,6 +169,39 @@ const runFile: Exec = (file, args, timeoutMs) => new Promise((resolve, reject) =
     else resolve(stdout);
   });
 });
+/** Starts the helper without waiting: an AX pass may take seconds, longer than an RPC may run. */
+type Launch = (file: string, args: string[], log: string) => void;
+const LOG_LIMIT = 256 * 1024;
+const launchDetached: Launch = (file, args, log) => {
+  let fd: number | undefined;
+  try {
+    if ((lstatSync(log, { throwIfNoEntry: false })?.size ?? 0) > LOG_LIMIT) rmSync(log, { force: true });
+    fd = openSync(log, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+    const child = spawn(file, args, { detached: true, stdio: ['ignore', fd, fd] });
+    child.on('error', () => {});
+    child.unref();
+  } catch { /* A missed look is retried by the next sync. */ }
+  finally { if (fd !== undefined) closeSync(fd); }
+};
+
+/** How many Gemini Tasks the reader started, per local day: each one spends the Gemini App's own quota. */
+export type GeminiUsage = { sent: number; submitted: number; failed: number };
+export type GeminiUsageEvent = keyof GeminiUsage;
+const USAGE_DAYS = 62;
+function today(now = new Date()) {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+const usageOf = (value: unknown): GeminiUsage => {
+  const v = value && typeof value === 'object' ? value as Record<string, unknown> : {};
+  return { sent: count(v.sent), submitted: count(v.submitted), failed: count(v.failed) };
+};
+
+/** How long a request's files must sit untouched before a sweep may treat them as orphans. */
+const ORPHAN_AGE_MS = 10 * 60 * 1000;
+const KEYED = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(\.[a-z.]+)$/;
+const CHECK_EVERY_MS = 15_000;
 
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 
@@ -176,10 +238,15 @@ export class GeminiApp {
   private readonly markerFile: string;
   private readonly compileLog: string;
   private readonly logFile: string;
+  private readonly helperLog: string;
+  private readonly usageFile: string;
   private assets?: { bridge: string; helper: string; helperHash: string };
+  /** When a background look or stop last started, per request, so polling cannot pile them up. */
+  private readonly launched = new Map<string, number>();
 
   constructor(dataDir: string, private readonly handoffDir: string, private readonly exec: Exec = runFile,
-    private readonly load = loadGeminiAssets, private readonly swiftc = '/usr/bin/swiftc') {
+    private readonly load = loadGeminiAssets, private readonly swiftc = '/usr/bin/swiftc',
+    private readonly launch: Launch = launchDetached) {
     this.dir = join(dataDir, 'gemini');
     this.bridgeFile = join(this.dir, 'bridge.mjs');
     this.helperFile = join(this.dir, 'gemini-ax');
@@ -191,6 +258,8 @@ export class GeminiApp {
     this.markerFile = join(this.dir, 'compiling');
     this.compileLog = join(this.dir, 'compile.log');
     this.logFile = join(this.dir, 'bridge.log');
+    this.helperLog = join(this.dir, 'helper.log');
+    this.usageFile = join(this.dir, 'usage.json');
   }
 
   private source() {
@@ -226,10 +295,26 @@ export class GeminiApp {
     const text = readSmall(this.launcherFile, 64 * 1024);
     return text === undefined ? 'missing' : node && text === this.launcher(node) && executable(this.launcherFile) ? 'current' : 'outdated';
   }
-  /** Filesystem only, cheap enough for every catalog call. */
+  /**
+   * Filesystem only, cheap enough for every catalog call. An older helper still wakes Gemini while
+   * its replacement compiles, so any built helper will do; the newer commands simply wait for it.
+   */
   ready() {
     return process.platform === 'darwin' && !!this.node() && this.bridgeState() === 'current' &&
-      this.launcherState() === 'current' && this.helperState() === 'current';
+      this.launcherState() === 'current' && executable(this.helperFile);
+  }
+  /**
+   * After a reader update: rewrites an outdated bridge and rebuilds an outdated helper in place, so an
+   * existing install keeps working without a trip to the settings. Gemini starts the bridge afresh for
+   * every Task and the MCP link names only the launcher, so neither needs relinking. A failed build is
+   * left for 安装或更新 to retry, never retried here.
+   */
+  refresh() {
+    if (process.platform !== 'darwin' || !this.node() || !lstatSync(this.dir, { throwIfNoEntry: false })?.isDirectory()) return;
+    try {
+      if (this.bridgeState() === 'outdated') writeAtomic(this.bridgeFile, this.source().bridge);
+      if (this.helperState() === 'outdated' && executable(this.swiftc)) this.compile();
+    } catch { /* The settings page reports what is still missing. */ }
   }
   /** The helper path for a director turn, or why there is none. */
   helper() {
@@ -324,6 +409,84 @@ export class GeminiApp {
     catch { return { ok: false, stage: 'helper-failed' }; }
   }
 
+  /** Only the helper this reader shipped knows check and stop. */
+  private helperCurrent() { return process.platform === 'darwin' && this.helperState() === 'current'; }
+
+  /** Looks, in the background, whether the request's Task is still running; the answer lands in <key>.check.json. */
+  check(key: string, now = Date.now()) {
+    if (!GEMINI_REQUEST.test(key) || !this.helperCurrent() || now - (this.launched.get(key) ?? 0) < CHECK_EVERY_MS) return false;
+    this.launched.set(key, now);
+    this.launch(this.helperFile, ['check', '--request', key, '--handoff', this.handoffDir], this.helperLog);
+    return true;
+  }
+  /** Presses stop on the request's Task in Gemini, in the background. The bridge already refuses its text. */
+  stop(key: string, conversation?: string) {
+    if (!GEMINI_REQUEST.test(key) || !this.helperCurrent()) return false;
+    this.launched.delete(key);
+    const args = ['stop', '--request', key];
+    if (conversation && CONVERSATION.test(conversation)) args.push('--conversation', conversation);
+    this.launch(this.helperFile, args, this.helperLog);
+    return true;
+  }
+  forget(key: string) { this.launched.delete(key); }
+
+  recordUsage(event: GeminiUsageEvent, now = new Date()) {
+    try {
+      if (!lstatSync(this.dir, { throwIfNoEntry: false })?.isDirectory()) return;
+      const days = parsed(readSmall(this.usageFile, 64 * 1024))?.days;
+      const all = new Map(Object.entries(days && typeof days === 'object' ? days : {})
+        .filter(([day]) => /^\d{4}-\d{2}-\d{2}$/.test(day)).map(([day, value]) => [day, usageOf(value)]));
+      const day = today(now), current = all.get(day) ?? usageOf(undefined);
+      all.set(day, { ...current, [event]: current[event] + 1 });
+      const next = Object.fromEntries([...all].sort(([a], [b]) => b.localeCompare(a)).slice(0, USAGE_DAYS));
+      writeAtomic(this.usageFile, JSON.stringify({ v: 1, days: next }));
+    } catch { /* Counting never blocks a turn. */ }
+  }
+  /** Today and the last seven days, this one included. */
+  usage(now = new Date()) {
+    const days = parsed(readSmall(this.usageFile, 64 * 1024))?.days as Record<string, unknown> | undefined;
+    const week: GeminiUsage = { sent: 0, submitted: 0, failed: 0 };
+    let todayUsage: GeminiUsage = { ...week };
+    for (let back = 0; back < 7; back++) {
+      const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() - back);
+      const value = usageOf(days?.[today(date)]);
+      if (!back) todayUsage = value;
+      for (const k of ['sent', 'submitted', 'failed'] as const) week[k] += value[k];
+    }
+    return { today: todayUsage, week };
+  }
+
+  /**
+   * Removes what a crash or a late helper or bridge left behind: files of a Gemini request (one with
+   * any Gemini-only file) that no story is waiting for and that nobody has touched for ten minutes.
+   */
+  sweep(active: ReadonlySet<string>, now = Date.now()) {
+    let names: string[];
+    try { names = readdirSync(this.handoffDir); } catch { return 0; }
+    const groups = new Map<string, { files: string[]; gemini: boolean; newest: number }>();
+    for (const name of names) {
+      const match = KEYED.exec(name);
+      if (!match || active.has(match[1])) continue;
+      const info = lstatSync(join(this.handoffDir, name), { throwIfNoEntry: false });
+      if (!info?.isFile()) continue;
+      const group = groups.get(match[1]) ?? { files: [], gemini: false, newest: 0 };
+      group.files.push(name);
+      group.gemini ||= (GEMINI_FILES as readonly string[]).includes(match[2]);
+      group.newest = Math.max(group.newest, info.mtimeMs);
+      groups.set(match[1], group);
+    }
+    let removed = 0;
+    for (const group of groups.values()) {
+      if (!group.gemini || now - group.newest < ORPHAN_AGE_MS) continue;
+      // The request record first, as on every cleanup, so a bridge still running refuses the key.
+      for (const name of group.files.sort((a, b) => Number(b.endsWith('.gemini.json')) - Number(a.endsWith('.gemini.json')))) {
+        rmSync(join(this.handoffDir, name), { force: true });
+        removed++;
+      }
+    }
+    return removed;
+  }
+
   /** Runs the whole wake path short of sending: new Task conversation, fill a test line, clear it. */
   async probe() {
     if (this.helperState() !== 'current') throw Error('唤醒助手还没编译好。');
@@ -347,7 +510,7 @@ export class GeminiApp {
       command: this.launcherFile, mcpConfig: this.mcpConfig(), mcpConfigFile: this.mcpFile, server: GEMINI_SERVER,
       accessibility: probe ? probe.trusted === true : null,
       geminiRunning: probe ? probe.geminiRunning === true : null,
-      ...this.bridgeSeen(),
+      ...this.bridgeSeen(), usage: this.usage(),
     };
   }
 }

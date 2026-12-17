@@ -38,7 +38,9 @@
   display: grid;
   /* minmax(0, 1fr): a nowrap title must ellipsize, not widen the implicit auto column past the panel. */
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  /* The dock row: capped so a tall writer panel scrolls inside the dock instead of hiding the
+     manuscript, or exactly the height the reader dragged it to (--ts-dock-row, set by the page). */
+  grid-template-rows: auto minmax(0, 1fr) auto var(--ts-dock-row, fit-content(50%));
   height: 100%;
   min-height: 0;
   overflow: hidden;
@@ -1051,15 +1053,111 @@
   position: sticky;
   bottom: 0;
   z-index: 2;
+  /* Its own row, whether or not the helper panel above it is shown. */
+  grid-row: 4;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   padding: 12px 16px 14px;
   background: var(--ts-sheet);
   border-top: 1px solid var(--ts-rule);
 }
 
-.ts-dock > .ts-measure {
+/* Scrolls when the dock is shorter than what it holds; the dock's own padding stays put around it. */
+.ts-dock-body {
   display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  margin: -4px -6px;
+  padding: 4px 6px; /* room for focus rings at the scroll edge */
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.ts-dock-body > .ts-measure {
+  display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: 12px;
+  width: 100%;
+  min-height: 0;
+}
+
+/* When the dock is capped or set by hand, the input gives up its room first, down to two lines,
+   and takes any room the dock gains; everything else keeps its size and scrolls. */
+.ts-dock-body > .ts-measure > *,
+.ts-dock-body :is(.ts-write, .ts-held) > * {
+  flex-shrink: 0;
+}
+
+.ts-dock-body > .ts-measure > :is(.ts-write, .ts-held) {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.ts-dock-body :is(.ts-write, .ts-held) > .ts-draft {
+  flex: 1 1 auto;
+  min-height: 2.9em;
+}
+
+/* The grip sits on the dock's top rule: a wide, quiet target that shows a handle when wanted. */
+.ts-dock-grip {
+  position: absolute;
+  top: -6px;
+  left: 0;
+  right: 0;
+  z-index: 1;
+  height: 12px;
+  cursor: ns-resize;
+  touch-action: none;
+}
+
+.ts-dock-grip::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  width: 40px;
+  height: 4px;
+  margin-left: -20px;
+  border-radius: 2px;
+  background: var(--ts-rule-strong);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.ts-dock:hover > .ts-dock-grip::after,
+.ts-dock.is-sized > .ts-dock-grip::after {
+  opacity: 0.55;
+}
+
+.ts-dock-grip:hover::after,
+.ts-dock.is-resizing > .ts-dock-grip::after {
+  opacity: 1;
+  background: var(--hand);
+}
+
+.ts-dock-grip:focus-visible {
+  outline: none;
+}
+
+.ts-dock-grip:focus-visible::after {
+  opacity: 1;
+  background: var(--hand);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--hand) 35%, transparent);
+}
+
+.ts-dock.is-resizing,
+.ts-dock.is-resizing * {
+  cursor: ns-resize;
+  user-select: none;
+}
+
+/* Set by hand, the dock decides the input's height; its own resize corner would fight the grip. */
+.ts-dock.is-sized :is(.ts-write, .ts-held) > .ts-draft {
+  max-height: none;
+  resize: none;
 }
 
 .ts-hands {
@@ -1078,7 +1176,8 @@
 
 .ts-hand-row {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  /* Four writers in director mode: one row while each pill keeps about 96px, three in a sidebar. */
+  grid-template-columns: repeat(auto-fit, minmax(min(96px, 100%), 1fr));
   border: 1px solid var(--ts-rule);
   border-radius: 6px;
   overflow: hidden;
@@ -4204,10 +4303,6 @@ textarea.ts-helper-code {
 
 /* Leave room for the manuscript when the compact sidebar also shows the writer controls. */
 .ts-root:has(.ts-helper-panel[open]:not([hidden])) {
-  grid-template-rows: auto minmax(0, 1fr) fit-content(36%) fit-content(40%);
-}
-.ts-root:has(.ts-helper-panel[open]:not([hidden])) .ts-dock {
-  min-height: 0;
-  overflow-y: auto;
+  grid-template-rows: auto minmax(0, 1fr) fit-content(36%) var(--ts-dock-row, fit-content(40%));
 }
 .ts-root .ts-helper-panel[open] { position: relative; z-index: 1; min-height: 0; }

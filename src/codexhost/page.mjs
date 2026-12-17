@@ -49,6 +49,9 @@ const KINDS = {
 const LAST_STORY_KEY = 'tavern-studio:last-story';
 // v0.9.2: how the reader looks. Kept in this browser only, for every story alike.
 const READING_KEY = 'tavern-studio:reading';
+const DOCK_KEY = 'tavern-studio:dock';
+const DOCK_MIN = 96; // px: the grip, one line of the input and a row of buttons
+const DOCK_MAX_SHARE = 0.75;
 const READING_LIMITS = { size: [12, 24], leading: [1.4, 2.4], zoom: [80, 130] };
 const READING_WIDTHS = [['', '默认（约 38 字宽）'], ['30rem', '窄'], ['46rem', '宽'], ['56rem', '更宽'], ['none', '铺满']];
 const READING_DEFAULT = { size: null, leading: null, width: '', zoom: 100 };
@@ -274,6 +277,10 @@ const viaSubagent = (pending) => viaDirector(pending) && pending?.harness !== GE
   && (pending?.directorMode === 'subagent' || str(pending?.model).startsWith(SUBAGENT_PREFIX));
 // v0.11: a turn the director handed to a new Gemini App Task; 'writing' once Gemini got the message.
 const viaGemini = (pending) => viaDirector(pending) && pending?.harness === GEMINI_HAND;
+// Gemini usually hands in within a minute. Past three, it is likely waiting on someone at the Mac.
+const GEMINI_SLOW_MS = 3 * 60 * 1000;
+const geminiSlow = (pending) => viaGemini(pending) && pending.stage === 'writing'
+  && Number.isFinite(pending.startedAt) && Date.now() - pending.startedAt > GEMINI_SLOW_MS;
 // Bindings only matter to the direct flow; a director never asks for a session to be rebound.
 const boundDirect = (story) => !isDirectorMode(story) && hasBindings(story);
 // Catalog ids may carry the harness ("codex/…"); the bare name is what a reader recognises.
@@ -1568,6 +1575,7 @@ export function mount(container, api, context) {
 
   let disposed = false;
   let pollTimer = 0;
+  let slowShown = false; // the Gemini long-wait hint was in the last render
   let polling = false;
   let inflight = null;
   let nudgedAt = 0;
@@ -1609,6 +1617,15 @@ export function mount(container, api, context) {
   const header = h('header', { class: 'ts-head' });
   const scroller = h('main', { class: 'ts-scroll', tabindex: '0', 'aria-label': '故事正文', 'data-focus': 'manuscript' });
   const dock = h('footer', { class: 'ts-dock' });
+  // The dock's height is the reader's to set: a grip on its top edge, kept per browser like the reading width.
+  const dockBody = h('div', { class: 'ts-dock-body' });
+  const dockGrip = h('div', {
+    class: 'ts-dock-grip', role: 'separator', 'aria-orientation': 'horizontal', tabindex: '0',
+    'aria-label': '底部栏高度', title: '拖动调整底部栏高度，双击恢复自动',
+    'aria-description': '上下方向键调整高度，按住 Shift 调得更快，Esc 恢复自动高度',
+    onpointerdown: (event) => startDockDrag(event), onkeydown: (event) => dockKey(event),
+    ondblclick: () => setDockHeight(null),
+  });
   const sheet = h('section', { class: 'ts-sheet', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': `ts-sheet-${uid}` });
   const deskHead = h('div', { class: 'ts-desk-head' });
   const deskTabs = h('div', { class: 'ts-tabs', role: 'tablist', 'aria-label': '设定分页', onkeydown: onTabKey, onscroll: () => markTabEdges() });
@@ -1667,6 +1684,94 @@ export function mount(container, api, context) {
   let reading = { ...READING_DEFAULT };
   try { reading = readingOf(JSON.parse(win.localStorage?.getItem(READING_KEY) ?? 'null')); } catch { /* storage may be blocked */ }
   applyReading(root, reading);
+
+  // ---------- dock height: auto (capped by the stylesheet) until the reader drags the grip
+
+  let dockHeight = null;
+  try {
+    const saved = JSON.parse(win.localStorage?.getItem(DOCK_KEY) ?? 'null')?.height;
+    if (Number.isFinite(saved) && saved >= DOCK_MIN) dockHeight = Math.round(saved);
+  } catch { /* storage may be blocked */ }
+  // The manuscript always keeps a quarter of the page, however tall the dock was saved on a bigger window.
+  const dockLimit = () => {
+    const total = root.clientHeight;
+    return total > 0 ? Math.max(DOCK_MIN, Math.round(total * DOCK_MAX_SHARE)) : DOCK_MIN * 8;
+  };
+  function applyDock() {
+    const px = dockHeight === null ? null : Math.min(Math.max(dockHeight, DOCK_MIN), dockLimit());
+    if (px === null) root.style.removeProperty('--ts-dock-row');
+    else root.style.setProperty('--ts-dock-row', `${px}px`);
+    dock.classList.toggle('is-sized', px !== null);
+    dockGrip.setAttribute('aria-valuemin', String(DOCK_MIN));
+    dockGrip.setAttribute('aria-valuemax', String(dockLimit()));
+    // Auto height has no number worth a forced layout on every render; the text says what it is.
+    if (px === null) dockGrip.removeAttribute('aria-valuenow');
+    else dockGrip.setAttribute('aria-valuenow', String(px));
+    dockGrip.setAttribute('aria-valuetext', px === null ? '自动高度' : `${px} 像素`);
+  }
+  // A dock too short for what it holds shows its end: the input and the send button, not the writer row.
+  function keepDockEnd() {
+    if (dockBody.scrollHeight > dockBody.clientHeight + 1) dockBody.scrollTop = dockBody.scrollHeight;
+  }
+  function setDockHeight(px, persist = true) {
+    dockHeight = px === null ? null : Math.round(Math.min(Math.max(px, DOCK_MIN), dockLimit()));
+    applyDock();
+    keepDockEnd();
+    if (!persist) return;
+    try {
+      if (dockHeight === null) win.localStorage?.removeItem(DOCK_KEY);
+      else win.localStorage?.setItem(DOCK_KEY, JSON.stringify({ height: dockHeight }));
+    } catch { /* storage may be blocked */ }
+  }
+  function startDockDrag(event) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const startY = event.clientY;
+    const startHeight = dock.getBoundingClientRect().height;
+    let moved = false;
+    dockGrip.setPointerCapture?.(event.pointerId);
+    const move = (e) => {
+      const delta = startY - e.clientY;
+      // A click (or the first of a double click) leaves the height as it was.
+      if (!moved && Math.abs(delta) < 3) return;
+      if (!moved) dock.classList.add('is-resizing');
+      moved = true;
+      setDockHeight(startHeight + delta, false);
+    };
+    const end = () => {
+      dockGrip.removeEventListener('pointermove', move);
+      dockGrip.removeEventListener('pointerup', end);
+      dockGrip.removeEventListener('pointercancel', end);
+      dockGrip.removeEventListener('lostpointercapture', end);
+      dock.classList.remove('is-resizing');
+      if (moved) setDockHeight(dockHeight);
+    };
+    dockGrip.addEventListener('pointermove', move);
+    dockGrip.addEventListener('pointerup', end);
+    dockGrip.addEventListener('pointercancel', end);
+    dockGrip.addEventListener('lostpointercapture', end);
+  }
+  function dockKey(event) {
+    const step = event.shiftKey ? 64 : 16;
+    const current = dock.getBoundingClientRect().height;
+    let next;
+    if (event.key === 'ArrowUp') next = current + step;
+    else if (event.key === 'ArrowDown') next = current - step;
+    else if (event.key === 'Home') next = DOCK_MIN;
+    else if (event.key === 'End') next = dockLimit();
+    else if (event.key === 'Escape') next = null;
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+    setDockHeight(next);
+    announce(next === null ? '底部栏恢复自动高度' : `底部栏高度 ${dockHeight} 像素`);
+  }
+  // A smaller window brings a saved height back under the limit; a larger one lets it grow back.
+  const dockObserver = typeof win.ResizeObserver === 'function' ? new win.ResizeObserver(() => {
+    if (dockHeight !== null) applyDock();
+    if (!dock.hidden) keepDockEnd();
+  }) : null;
+  dockObserver?.observe(root);
 
   const draftBox = h('textarea', {
     class: 'ts-draft', rows: '3', 'aria-label': '你的行动', 'data-focus': 'draft',
@@ -2143,7 +2248,10 @@ export function mount(container, api, context) {
         || (view.pending?.stage ?? null) !== (before.pending?.stage ?? null)
         || (view.pending?.writerThread ?? null) !== (before.pending?.writerThread ?? null)
         || (view.pending?.model ?? null) !== (before.pending?.model ?? null)
-        || draftKey(draftOf(view)) !== draftKey(draftOf(before));
+        || draftKey(draftOf(view)) !== draftKey(draftOf(before))
+        // Nothing in the view changes while Gemini writes, so its long-wait hint is a render of its own.
+        || geminiSlow(view.pending) !== slowShown;
+      slowShown = geminiSlow(view.pending);
       if (applyView(view, seq) && !view.pending) {
         const last = view.floors?.at(-1);
         const draft = draftOf(view);
@@ -8207,6 +8315,10 @@ export function mount(container, api, context) {
         : redraft
           ? `Gemini App 正在${where}里重抽，写好后会作为新候选出现在上方。${safe}`
           : `Gemini App 正在${where}里执笔，写完后会自动出现在上方。`;
+      if (geminiSlow(pending)) {
+        waiting += ' 已经超过 3 分钟，比平时久。Gemini 可能在等你允许 tavern-studio 的工具，'
+          + '或者在等别的确认：请打开 Gemini 看一下这个任务。停止本轮会一并停下 Gemini 里的任务。';
+      }
     } else if (viaSubagent(pending)) {
       // No writer thread exists here: the session button below leads to the director.
       waiting = redraft
@@ -8238,6 +8350,7 @@ export function mount(container, api, context) {
     sendBtn = null;
     planBtn = null;
     if (dock.hidden) { dock.replaceChildren(); return; }
+    applyDock();
     const hand = currentHand();
     const directed = isDirectorMode(story);
     // Until a director exists its card is the only thing to do here, so the writer row waits.
@@ -8250,9 +8363,12 @@ export function mount(container, api, context) {
     else panel = writePanel(story, hand);
     dock.dataset.hand = setup ? state.defaultDirector.harness : hand;
     const job = jobOf(story);
-    dock.replaceChildren(h('div', { class: 'ts-measure' },
+    // The body scrolls inside a dock set shorter than its content; the grip stays on the top edge.
+    dockBody.replaceChildren(h('div', { class: 'ts-measure' },
       job ? jobBar(story, job) : null,
       setup ? null : handPicker(story, hand, turnHeld(story)), panel));
+    if (dock.firstChild !== dockGrip || dock.lastChild !== dockBody) dock.replaceChildren(dockGrip, dockBody);
+    keepDockEnd();
   }
 
   // While a draft waits, the next action stays typed but cannot be sent; the draft card carries its own notices.
@@ -9351,7 +9467,8 @@ export function mount(container, api, context) {
     const id = (key) => `ts-gemini-${uid}-${key}`;
     const intro = h('p', { class: 'ts-hint', text: '让 Gemini App 的任务模式写正文，用的是 Gemini 的额度。'
       + '写手选「Gemini App」后，酒馆导演会在 Gemini 里后台新建一个任务对话、发出本轮的全部材料，Gemini 写完通过本地 MCP 交回正文。'
-      + '每一轮都是新的任务对话。Gemini 可以最小化或隐藏，但发送时不要放在前台，也不要在它的输入框里留草稿。' });
+      + '每一轮都是新的任务对话。Gemini 可以最小化或隐藏，但发送时不要放在前台，也不要在它的输入框里留草稿。'
+      + '在书房里停止一轮时，会顺带在 Gemini 里停下这一轮的任务。' });
     if (!s) {
       return part('Gemini App', intro, g.error
         ? h('div', { class: 'ts-row' }, h('p', { class: 'ts-notice is-error', text: `读不到 Gemini App 后端状态：${g.error}` }),
@@ -9377,6 +9494,13 @@ export function mount(container, api, context) {
       ['Gemini 最近连接', when(s.connectedAt) || '还没有连接过：请在 Gemini 里关联下面的 MCP 配置'],
       ['最近一次交稿', when(s.submittedAt) || '—'],
     ];
+    // Each sent Task spends the Gemini App's own quota, so the count is of Tasks, not of floors kept.
+    const tally = (u) => {
+      const n = (key) => (Number.isSafeInteger(u?.[key]) && u[key] > 0 ? u[key] : 0);
+      if (!n('sent')) return '还没有发出任务';
+      return `发出 ${n('sent')} 个任务，交稿 ${n('submitted')} 次${n('failed') ? `，失败 ${n('failed')} 次` : ''}`;
+    };
+    if (isPlainObject(s.usage)) rows.push(['今天的用量', tally(s.usage.today)], ['近 7 天', tally(s.usage.week)]);
     const busy = state.busy || g.loading;
     return part('Gemini App',
       intro,
@@ -11548,6 +11672,7 @@ export function mount(container, api, context) {
     win.clearTimeout(fillTimer);
     state.autoSend = null;
     themeObserver.disconnect();
+    dockObserver?.disconnect();
     schemeQuery?.removeEventListener?.('change', syncInk);
     doc.removeEventListener('visibilitychange', onVisibility);
     win.removeEventListener('focus', onReturn);
