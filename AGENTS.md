@@ -43,6 +43,7 @@ git log --left-right --oneline main...origin/main
 
 ## 同步记录
 
+- Host v0.10.2（基于 958664a）修复聊天变量类型往返和人设编辑，增加共享资源冲突检查、分片快照复用及确认队列失效处理。阅读器协议见 src/codexhost/helper-protocol.mjs。运行 npm run test:host:browser 可在 Chrome 中验证双层沙箱、主页面和侧栏交互。AGY 保持 v0.10.0，本次未合并 upstream/main。
 - Host v0.10.1（基于 9eb675b）分三批修复酒馆助手。第一批隔离跨卡变量，保护消息移动、世界书追加和候选往返。第二批校验人设回执、常驻助手授权和生成结果归属。第三批加入变量确认队列，隔离新周目和剧情分支的聊天世界书及消息变量。验证入口见 tests/codexhost-build.test.ts、tests/codexhost-helper-runtime.test.ts 和 tests/codexhost.test.ts。AGY 保持 v0.10.0，本次未合并 upstream/main。
 - 上一次共享基线为 v0.9.0（c0ae3b2）。Host 已有 TableDB、QRF、RUBY 和独立的导演及写手调度。历史 AGY 增强代理套件、IM 桥接与 Discord 状态嵌入仍按宿主分别维护，不能从合并历史推断等价。
 - v0.10.0（codexhost-helper-parity 分支）酒馆助手兼容层从 101 个接口扩到 155 个：聊天与全局世界书、正则整类替换、当前角色卡和人设写入、脚本树、原始导入、宏、变量结构、音频、显示消息与 EJS 渲染。新 RPC 为 helper.library、helper.ejs、lorebook.setGlobal。验证入口见 tests/codexhost-helper-runtime.test.ts 与 tests/codexhost.test.ts。 审查后：帧传来的 id、revision、reviewed 不再覆盖阅读器的值；脚本导入的预设和角色卡不带自带脚本；脚本库确认面板显示完整代码，过长则拒绝；EJS 需要读取授权；其他人设的说明不进资源包。
