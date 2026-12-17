@@ -153,6 +153,7 @@ export function messageRefs(s: Pick<Story, 'floors'>): MessageRef[] {
 export type MessageOp =
   | { op: 'set'; id: number; message?: string; name?: string; swipes?: string[]; swipeId?: number }
   | { op: 'create'; before?: number | null; messages: { role: string; message: string; name?: string }[] }
+  | { op: 'rotate'; begin: number; middle: number; end: number }
   | { op: 'delete'; ids: number[] };
 
 type Row = { role: 'user' | 'assistant'; text: string; name?: string; from?: number; part?: 'u' | 'a' };
@@ -253,6 +254,13 @@ export function applyMessageOp(s: Pick<Story, 'floors' | 'initState' | 'preferre
       index = at(ref(op.before).id);
     }
     rows.splice(index, 0, ...added);
+  } else if (op.op === 'rotate') {
+    const { begin, middle, end } = op;
+    if (![begin, middle, end].every(Number.isSafeInteger) ||
+        !(1 <= begin && begin < middle && middle < end && end <= refs.length)) throw Error('楼层范围无效。');
+    // Rotate references only. Re-group once below, rejecting any change of input ownership.
+    const segment = rows.slice(at(middle), at(end)).concat(rows.slice(at(begin), at(middle)));
+    segment.forEach((row, i) => { rows[at(begin) + i] = row; });
   } else if (op.op === 'delete') {
     if (!Array.isArray(op.ids) || !op.ids.length) throw Error('请指定要删除的消息。');
     const drop = new Set(op.ids.map(id => {
@@ -271,6 +279,7 @@ export function applyMessageOp(s: Pick<Story, 'floors' | 'initState' | 'preferre
     }
     const source = row.from === undefined ? undefined : s.floors[row.from];
     const sameInput = input ? input.from === row.from && input.part === 'u' : !source?.input;
+    if (op.op === 'rotate' && !sameInput) throw Error('只能移动完整楼层，不能拆开行动和回复。');
     if (source && sameInput) floors.push(source);
     else if (source) {
       floors.push({ ...source, input: input?.text ?? '', ...(input?.name && { player: input.name }) });

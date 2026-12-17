@@ -246,8 +246,8 @@ it('turns message, worldbook and preset calls into reader requests and keeps the
   const added = done(4, api.createWorldbookEntries('one', [{ name: 'new', content: 'c', strategy: { type: 'constant', keys: [] } }]));
   const result: any = await added;
   expect(result.new_entries[0]).toMatchObject({ uid: 8, name: 'new', enabled: true });
-  expect(rpcs()[3].params).toMatchObject({ op: 'replace', name: 'one' });
-  expect(rpcs()[3].params.entries.map((e: any) => e.uid)).toEqual([7, 8]);
+  expect(rpcs()[3].params).toMatchObject({ op: 'append', name: 'one' });
+  expect(rpcs()[3].params.entries.map((e: any) => e.uid)).toEqual([8]);
   expect((await api.getWorldbook('one')).map((e: any) => e.name)).toEqual(['first', 'new']);
   await done(5, api.deleteWorldbook('one'));
   await expect(api.getWorldbook('one')).rejects.toThrow();
@@ -327,10 +327,9 @@ it('sends chat, global, regex, character, persona, script and import writes to t
   expect(rpcs()[8]).toMatchObject({ method: 'preset', params: { op: 'rename', name: 'P', newName: 'R' } });
   expect(api.getPresetNames()).toEqual(['P', 'Q']);
   const rotated = api.rotateChatMessages(3, 4, 5);
-  await done(10, Promise.resolve());
-  expect(rpcs()[9].params).toEqual({ change: { op: 'delete', ids: [4] } });
-  await done(11, rotated);
-  expect(rpcs()[10].params).toEqual({ change: { op: 'create', before: 3, messages: [{ role: 'assistant', name: 'B', message: 'answer' }] } });
+  await done(10, rotated);
+  expect(rpcs()[9].params).toEqual({ change: { op: 'rotate', begin: 3, middle: 4, end: 5 } });
+  expect(rpcs()).toHaveLength(10);
   await expect(api.rotateChatMessages(0, 3, 5)).rejects.toThrow(/开场白/);
 });
 
@@ -366,4 +365,37 @@ it('applies macro-likes and variable schemas, plays audio in the frame, and rend
   expect(rpcs()[0]).toMatchObject({ method: 'ejs', params: { template: '<%= 1 %>', context: { a: 1 } } });
   answer(1, { text: '1' });
   expect(await rendered).toBe('1');
+});
+
+it('keeps the actual swipe index and refuses to replace drafts from a partial display snapshot', async () => {
+  const { api, snapshot, receive, rpcs, answer } = opened({ directWrite: true });
+  const next = structuredClone(snapshot);
+  Object.assign(next.messages[2], { swipe: 1, swipeCount: 3 });
+  receive({ type: 'tavern:statSync', payload: next });
+  const rows = api.getChatMessages(-1, { include_swipes: true });
+  expect(rows[0]).toMatchObject({ swipe_id: 1, swipes_partial: true, swipes: [null, 'answer', null] });
+  await api.setChatMessages(structuredClone(rows));
+  rows[0].swipes[1] = 'edited';
+  await expect(api.setChatMessages(rows)).rejects.toThrow(/部分/);
+  expect(rpcs()).toEqual([]);
+  const change = api.setChatMessages([{ message_id: 4, swipe_id: 0 }]);
+  expect(rpcs()[0].params.change).toEqual({ op: 'set', id: 4, swipeId: 0 });
+  answer(1, true);
+  await change;
+});
+
+it('appends blindly without treating a reused chat worldbook as readable or empty', async () => {
+  const { api, rpcs, answer } = opened({}, { character: undefined, books: [] });
+  const book = api.getOrCreateChatWorldbook();
+  answer(1, { name: 'chat', created: false });
+  const name = await book;
+  await expect(api.getWorldbook(name)).rejects.toThrow();
+  const request = api.createWorldbookEntries(name, [{ content: 'added' }]);
+  expect(rpcs()[1].params).toMatchObject({ op: 'append', name, entries: [{ content: 'added' }] });
+  answer(2, { uids: ['assigned'] });
+  expect(await request).toMatchObject({ worldbook: null, new_entries: [{ uid: 'assigned' }] });
+  await expect(api.getWorldbook(name)).rejects.toThrow();
+  await expect(api.deleteWorldbookEntries(name, () => true)).rejects.toThrow();
+  await expect(api.replaceWorldbook(name, [])).rejects.toThrow(/整本覆盖/);
+  expect(rpcs()).toHaveLength(2);
 });

@@ -487,7 +487,7 @@ const helperDigest = (value: unknown) => createHash('sha256').update(JSON.string
 
 function helperView(s: Story, data: Library, preset: Preset | null) {
   const global = data.helperScripts, presetScripts = preset?.tavernHelperScripts ?? [], card = s.card.tavernHelperScripts ?? [];
-  const active = helperPackage(s, data, preset, false).scripts;
+  const { scripts: active, variables } = helperPackage(s, data, preset, false);
   const summary = {
     helperScriptSummary: { globalCount: global.length, presetCount: presetScripts.length, cardCount: card.length, enabledCount: active.length },
     cardHelperScripts: card.map(helperSummary),
@@ -505,6 +505,7 @@ function helperView(s: Story, data: Library, preset: Preset | null) {
   }
   return { ...summary, activeHelperScripts, helperKey: helperDigest(active), helperAccess: helperAccessOf(s.helperAccess),
     ...(s.helperJsonKeys?.length && { helperJsonKeys: s.helperJsonKeys }),
+    helperMessageKey: Object.keys(variables.message).length ? helperDigest(variables.message) : null,
     helperMessageCount: s.floors.reduce((n, f) => n + floorMessages(f), 1),
     helperPresetName: preset?.name ?? '' };
 }
@@ -1408,14 +1409,27 @@ export class Studio {
       const lorebookIds = chat ? [...ids.filter(id => id !== chat), chat] : ids;
       return this.configure({ id: s.id, revision: s.revision, lorebookIds, embeddedLorebookEnabled: embedded });
     }
-    if (p.op === 'replace') {
+    if (p.op === 'replace' || p.op === 'append') {
       const s = this.helperWrite(p, false);
       const { embedded, book } = this.helperBook(s, p.name);
-      const next = { ...book, entries: entriesOf(p.entries, book.entries) };
+      const append = p.op === 'append';
+      if (append && embedded && this.data.lorebooks.some(b => b.id === s.helperChatLorebookId && b.name === p.name))
+        throw Error('聊天世界书与内置世界书同名，请先改名再追加。');
+      const entries = entriesOf(p.entries, append ? [] : book.entries);
+      if (append) {
+        if (entries.length + book.entries.length > 5000) throw Error('世界书条目不能超过 5000 条。');
+        const used = new Set(book.entries.map(e => String(e.uid)));
+        for (const entry of entries) {
+          if (used.has(entry.uid)) entry.uid = randomUUID();
+          used.add(entry.uid);
+        }
+      }
+      const next = { ...book, entries: append ? book.entries.concat(entries) : entries };
+      const result = { stored: true, ...(append && { uids: entries.map(e => e.uid) }) };
       checkSize(next, '世界书');
-      if (embedded) return { stored: true, view: await this.saveCard(this.helperWrite(p), { ...s.card, embeddedLorebook: next }) };
+      if (embedded) return { ...result, view: await this.saveCard(this.helperWrite(p), { ...s.card, embeddedLorebook: next }) };
       this.updateLibrary({ lorebooks: this.data.lorebooks.map(b => b === book ? next : b) });
-      return { stored: true };
+      return result;
     }
     if (p.op === 'create') {
       this.helperWrite(p, false);
@@ -1510,11 +1524,11 @@ export class Studio {
         const current = this.data.lorebooks.find(b => b.id === s.helperChatLorebookId);
         let book: Lorebook | undefined;
         if (p.create === true) {
-          if (current) return { name: current.name };
+          if (current) return { name: current.name, created: false };
           const base = editors.bookName(typeof p.name === 'string' && p.name.trim() ? p.name
             : `${s.card.name} · ${s.playthroughName}`);
           let name = base;
-          for (let n = 2; this.data.lorebooks.some(b => b.name === name); n++) name = `${base} ${n}`;
+          for (let n = 2; s.card.embeddedLorebook?.name === name || this.data.lorebooks.some(b => b.name === name); n++) name = `${base} ${n}`;
           book = { ...parseLorebookJson({}, name, randomUUID()), name };
           this.updateLibrary({ lorebooks: [...this.data.lorebooks, book] });
         } else if (p.name !== null) book = bookNamed(p.name);
@@ -1532,7 +1546,7 @@ export class Studio {
           throw error;
         }
         const saved = this.save({ ...story, helperChatLorebookId: book?.id });
-        return { name: book?.name ?? null, view: this.view(saved) };
+        return { name: book?.name ?? null, created: p.create === true, view: this.view(saved) };
       }
       case 'globalBooks': {
         this.helperWrite(p, false);

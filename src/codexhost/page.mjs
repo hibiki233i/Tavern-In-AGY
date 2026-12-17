@@ -1561,7 +1561,7 @@ export function mount(container, api, context) {
   const helperGlobals = new Set();
   const helperGens = new Map();
   let helperCallSeq = 0;
-  let helperVars = null;
+  let passive = null; // Variable-only loader when there are no resident scripts.
   let helperQueue = Promise.resolve();
   root.append(header, scroller, helperPanel, dock, sheet, deskLayer, live);
   container.replaceChildren(root);
@@ -2310,6 +2310,7 @@ export function mount(container, api, context) {
   // The assistant lives outside the replaceable manuscript. A late chunk can never
   // attach to a different story, script set or grant.
   function stopAssistant() {
+    passive = null;
     proposal?.finish('助手已关闭。');
     for (const [id, waiting] of helperCalls) if (waiting.token === resident?.token) { helperCalls.delete(id); waiting.reject('助手已关闭。'); }
     if (resident) {
@@ -2322,9 +2323,31 @@ export function mount(container, api, context) {
     helperPanel.hidden = true;
   }
 
+  function variableKey(story) {
+    return JSON.stringify([story.id, story.cardId, story.helperKey, story.helperScriptSummary?.enabledCount,
+      story.helperAccess, story.presetId, story.personaId]);
+  }
+
+  function floorVariables(story) {
+    const owner = resident ?? passive;
+    return bridgeOn(story) && story === state.story && owner?.variables && owner.key === assistantKey(story)
+      ? owner.variables : null;
+  }
+
+  function sendFloorVariables(token, slot) {
+    const story = state.story;
+    if (!story || slot.resident || !slot.loaded || slot.variableKey !== variableKey(story)) return;
+    const vars = floorVariables(story);
+    if (!vars) return;
+    const send = (key, value) => postFrame(sandboxFrames.get(token), token, 'ts:vars', { key, value });
+    for (const name of ['global', 'character']) if (vars[name]) send(name, vars[name]);
+    for (const name of ['message', 'script', 'extension'])
+      for (const [id, value] of Object.entries(objOf(vars[name]))) send(name + ':' + id, value);
+  }
+
   function assistantKey(story) {
-    return JSON.stringify([story.id, story.helperKey, story.cardId, story.presetId, story.personaId,
-      story.player, story.name, story.lorebookIds, story.embeddedLorebook?.enabled, story.helperAccess ?? null]);
+    return JSON.stringify([variableKey(story), story.helperMessageKey,
+      story.player, story.name, story.lorebookIds, story.embeddedLorebook?.enabled]);
   }
 
   function syncAssistant() {
@@ -2333,13 +2356,25 @@ export function mount(container, api, context) {
         !sandboxFrames.has(proposal.token))) proposal.finish('周目已更新。');
     const away = state.view !== 'reader';
     if (!story || state.loading || (away && !(accessOf(story).keepAlive && resident?.storyId === story.id)) ||
-        !bridgeOn(story) || !story.helperKey || !story.helperScriptSummary?.enabledCount) {
+        !bridgeOn(story) || !story.helperKey) {
+      if (resident || passive) stopAssistant();
+      return;
+    }
+    if (!story.helperScriptSummary?.enabledCount) {
       if (resident) stopAssistant();
+      if (passive?.key !== assistantKey(story) || (!passive.variables && passive.revision !== story.revision)) {
+        const slot = passive = { key: assistantKey(story), revision: story.revision, expanded: false };
+        if (story.helperMessageKey === null) slot.variables = {};
+        else void loadAssistant(slot, story).catch(() => { if (passive === slot) passive = null; });
+      }
       return;
     }
     // Kept alive while another view is open: out of sight, scripts and timers still running.
     helperPanel.hidden = away;
-    if (away) return;
+    if (away) {
+      if (resident?.key !== assistantKey(story)) stopAssistant();
+      return;
+    }
     if (resident?.key !== assistantKey(story)) {
       helperPanel.open = false;
       startAssistant(false);
@@ -2373,7 +2408,8 @@ export function mount(container, api, context) {
     do {
       const part = await invoke('helper.chunk', { id: story.id, revision: story.revision, key: story.helperKey,
         expanded: slot.expanded, offset, ...(digest ? { digest } : {}) });
-      if (disposed || resident !== slot || !bridgeOn(state.story) || assistantKey(state.story) !== slot.key) return;
+      if (disposed || (resident ?? passive) !== slot || !bridgeOn(state.story) ||
+          state.story.revision !== slot.revision || assistantKey(state.story) !== slot.key) return;
       if (part?.offset !== offset || !Number.isSafeInteger(part.total) || part.total < 1 || part.total > 16 * 1024 * 1024 ||
           !part.digest || (bytes && (part.total !== bytes.length || part.digest !== digest))) throw Error('助手资源过大或分片不一致。');
       digest = part.digest;
@@ -2384,7 +2420,13 @@ export function mount(container, api, context) {
     } while (offset < bytes.length);
     const { scripts, ...resources } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
     if (scripts.length !== story.helperScriptSummary.enabledCount) throw Error('助手清单已更新。');
-    helperVars = isPlainObject(resources.variables) ? resources.variables : null;
+    const variables = objOf(resources.variables);
+    // With scripts off, only restore this playthrough's message data to its plates.
+    slot.variables = slot === passive ? { message: variables.message } : variables;
+    for (const update of slot.pendingVariables ?? []) update(slot.variables);
+    delete slot.pendingVariables;
+    for (const [token, plate] of bridgeFrames) sendFloorVariables(token, plate);
+    if (slot === passive) return;
     helperGlobals.clear();
     const { token } = slot, floorIndex = lastIndex(state.story);
     const snapshot = { ...bridgeBase(state.story).base, floorIndex };
@@ -2394,7 +2436,7 @@ export function mount(container, api, context) {
     slot.sent = bridgeBase(state.story).key;
     slot.frame = frame;
     sandboxFrames.set(token, frame);
-    bridgeFrames.set(token, { storyId: story.id, floorIndex, resident: true });
+    bridgeFrames.set(token, { token, storyId: story.id, floorIndex, resident: true });
     helperStage.replaceChildren(frame);
     helperTitle.textContent = '酒馆助手 · 已载入 ' + scripts.length + ' 条脚本' + (slot.expanded ? ' · 已授权' : '');
   }
@@ -2482,7 +2524,7 @@ export function mount(container, api, context) {
       for (const f of floors) {
         if (f.input) messages.push({ message_id: id++, role: 'user', name: floorPlayer(story, f), message: f.input, floor: f.index });
         messages.push({ message_id: id++, role: 'assistant', name: story.name,
-          message: f.displayText ?? f.text, floor: f.index, swipe: candidateAt(f) });
+          message: f.displayText ?? f.text, floor: f.index, swipe: candidateAt(f), swipeCount: candidateTotal(f) });
       }
       const base = {
         messages, storyId: story.id, cardId: story.cardId, personaId: story.personaId, revision: story.revision,
@@ -2735,12 +2777,25 @@ export function mount(container, api, context) {
     return run;
   }
 
+  // IDs are positional in the iframe, while the archive keys variables by stable floor identity.
+  function rotateVariables(owner, { begin, middle, end }) {
+    const old = objOf(owner.variables.message), next = {};
+    for (const [id, value] of Object.entries(old)) {
+      const n = Number(id);
+      const dest = n < begin || n >= end ? n : n < middle ? n + (end - middle) : n - (middle - begin);
+      next[dest] = value;
+    }
+    owner.variables.message = next;
+    for (const id of new Set([...Object.keys(old), ...Object.keys(next)])) {
+      if (old[id] !== next[id]) broadcastHelpers('ts:vars', { key: 'message:' + id, value: next[id] ?? {} });
+    }
+  }
 
-  function helperSave(method, extra, slot) {
+  function helperSave(method, extra, slot, onSaved) {
     return helperSerial(async () => {
       const story = state.story;
       if (!story || !bridgeOn(story)) throw Error('本故事没有启用酒馆助手。');
-      if (slot && slot.storyId !== story.id) throw Error('这个脚本属于另一个故事，改动没有保存。');
+      if (slot && (slot.storyId !== story.id || bridgeFrames.get(slot.token) !== slot)) throw Error('这个脚本属于另一个故事，改动没有保存。');
       if (held(story) || state.busy || state.stateEdit) throw Error('书房正忙，脚本的改动没有保存。');
       const base = quietRevision?.id === story.id && quietRevision.to === story.revision ? quietRevision.from : story.revision;
       const before = displayKey(story);
@@ -2748,10 +2803,28 @@ export function mount(container, api, context) {
       try {
         const { view: result, seq } = await call(method, { ...extra, id: story.id, revision: story.revision });
         const view = viewIn(result);
-        if (view && !disposed && state.story?.id === story.id) {
+        if (disposed || state.story?.id !== story.id || !bridgeOn(state.story) ||
+            (slot && bridgeFrames.get(slot.token) !== slot)) return result;
+        if (view) {
           const quiet = displayKey(view) === before;
-          if (applyView(view, seq) && quiet) quietRevision = { id: view.id, from: base, to: view.revision };
+          if (applyView(view, seq)) {
+            if (quiet) quietRevision = { id: view.id, from: base, to: view.revision };
+            // Keep the requesting frame alive for the reply and subsequent append. Only
+            // accept the specific binding/variable change made by this write.
+            const owner = resident ?? passive;
+            const rotate = method === 'helper.messages' && extra.change?.op === 'rotate';
+            const expected = method === 'helper.library' && extra.op === 'chatBook'
+              ? { ...story, lorebookIds: view.lorebookIds }
+              : rotate || (method === 'helper.store' && extra.scope === 'message')
+                ? { ...story, helperMessageKey: view.helperMessageKey } : null;
+            if (expected && owner?.variables && owner.key === assistantKey(story) &&
+                assistantKey(expected) === assistantKey(view) && bridgeOn(view)) {
+              owner.key = assistantKey(view);
+              if (rotate) rotateVariables(owner, extra.change);
+            }
+          } else return result;
         }
+        onSaved?.();
         return result;
       } finally {
         bridgeBusy = false;
@@ -2789,6 +2862,7 @@ export function mount(container, api, context) {
 
   function messageTitle(change) {
     const c = objOf(change);
+    if (c.op === 'rotate') return `将第 ${c.middle} 至 ${c.end - 1} 条消息移到第 ${c.begin} 条之前（整楼移动）`;
     if (c.op === 'delete') return `删除 ${list(c.ids).length} 条消息`;
     if (c.op === 'create') return `新建 ${list(c.messages).length} 条消息`;
     return `修改第 ${intOf(c.id, 0)} 条消息`;
@@ -2864,19 +2938,22 @@ export function mount(container, api, context) {
         const library = ['global', 'character', 'script', 'extension'].includes(scope);
         if (!library && !SCOPE_NAMES[scope]) throw Error('变量作用域无效。');
         const extra = library ? {} : await reviewedUnless(token, `写入${SCOPE_NAMES[scope]}变量`, JSON.stringify(p.value, null, 2));
-        await helperSave('helper.store', { scope, scopeId: p.scopeId, messageId: p.messageId, value: p.value, ...extra }, slot);
-        const key = scope === 'message' ? `message:${intOf(p.messageId, -1)}`
-          : scope === 'script' || scope === 'extension' ? `${scope}:${str(p.scopeId)}` : scope;
-        if (library || scope === 'message') {
-          const value = objOf(p.value);
+        const owner = resident ?? passive;
+        await helperSave('helper.store', { scope, scopeId: p.scopeId, messageId: p.messageId, value: p.value, ...extra }, slot, () => {
+          if ((!library && scope !== 'message') || owner !== (resident ?? passive) || bridgeFrames.get(token) !== slot) return;
+          const key = scope === 'message' ? `message:${intOf(p.messageId, -1)}`
+            : scope === 'script' || scope === 'extension' ? `${scope}:${str(p.scopeId)}` : scope;
+          const value = { ...objOf(p.value) };
           if (scope === 'message') delete value.stat_data;
-          if (helperVars) {
+          if (!owner || owner.key !== assistantKey(state.story)) return;
+          const update = vars => {
             const [name, sub] = key.split(/:(.*)/s);
-            helperVars = sub === undefined ? { ...helperVars, [name]: value }
-              : { ...helperVars, [name]: { ...objOf(helperVars[name]), [sub]: value } };
-          }
+            vars[name] = sub === undefined ? value : { ...objOf(vars[name]), [sub]: value };
+          };
+          if (owner.variables) update(owner.variables);
+          else (owner.pendingVariables ??= []).push(update);
           broadcastHelpers('ts:vars', { key, value }, token);
-        }
+        });
         return true;
       }
       case 'messages': {
@@ -2887,14 +2964,15 @@ export function mount(container, api, context) {
       case 'worldbook': {
         const op = str(p.op);
         const title = op === 'bind' ? '更换本故事绑定的世界书' : op === 'delete' ? `删除世界书「${str(p.name)}」`
-          : `${op === 'create' ? '新建' : '改写'}世界书「${str(p.name)}」`;
+          : `${op === 'create' ? '新建' : op === 'append' ? '追加条目到' : '改写'}世界书「${str(p.name)}」`;
         const extra = await reviewedUnless(token, title, JSON.stringify(op === 'bind' ? { primary: p.primary, additional: p.additional }
           : list(p.entries).map((e) => {
             const entry = objOf(e), strategy = objOf(entry.strategy);
             return { name: entry.name, enabled: entry.enabled, strategy: { type: strategy.type, keys: strategy.keys, keys_secondary: strategy.keys_secondary },
               position: entry.position, content: entry.content };
           }), null, 2));
-        await helperSave('helper.worldbook', { ...frameFields(p), ...extra }, slot);
+        const result = await helperSave('helper.worldbook', { ...frameFields(p), ...extra }, slot);
+        if (op === 'append') return { uids: list(result?.uids) };
         return true;
       }
       case 'preset': {
@@ -2909,7 +2987,7 @@ export function mount(container, api, context) {
       case 'library': {
         const op = str(p.op);
         const titles = {
-          chatBook: p.create === true ? '新建并绑定本周目的聊天世界书' : p.name === null ? '解除本周目的聊天世界书' : `把「${str(p.name)}」设为本周目的聊天世界书`,
+          chatBook: p.create === true ? '复用或新建并绑定本周目的聊天世界书' : p.name === null ? '解除本周目的聊天世界书' : `把「${str(p.name)}」设为本周目的聊天世界书`,
           globalBooks: '更换全局世界书', loreSettings: '修改世界书设置',
           regex: `替换${{ global: '全局', preset: '预设', character: '角色卡' }[str(p.type)] ?? ''}正则`,
           character: '修改当前角色卡', createCharacter: '导入新角色卡（会新建一个故事）',
@@ -2930,7 +3008,8 @@ export function mount(container, api, context) {
         const extra = op === 'scripts' ? (await helperConfirm(token, titles[op], detail), { reviewed: true })
           : await reviewedUnless(token, titles[op], detail);
         const result = await helperSave('helper.library', { ...fields, ...extra }, slot);
-        return { stored: true, ...(typeof objOf(result).name === 'string' && { name: objOf(result).name }) };
+        return { stored: true, ...(op === 'chatBook' && { created: result?.created === true }),
+          ...(typeof objOf(result).name === 'string' && { name: result.name }) };
       }
       case 'ejs':
         if (!slot.expanded) throw Error('请先在「酒馆助手权限」里允许读取当前资源。');
@@ -6184,13 +6263,22 @@ export function mount(container, api, context) {
         bridge: bridge ? {
           snapshot: { ...bridgeBase(bridge.story).base, floorIndex },
           scripts: bridge.story.helperKey ? [] : activeHelpers(bridge.story),
-          resources: helperVars ? { variables: helperVars } : {},
+          resources: { variables: floorVariables(bridge.story) ?? {} },
         } : null,
       }),
     });
     frame.style.height = `${sandboxHeights.get(sizeKey) ?? SANDBOX_START}px`;
     sandboxFrames.set(token, frame);
-    if (bridge) bridgeFrames.set(token, { storyId: bridge.story.id, floorIndex });
+    if (bridge) {
+      const slot = { token, storyId: bridge.story.id, variableKey: variableKey(bridge.story), floorIndex };
+      bridgeFrames.set(token, slot);
+      // Both the resource fetch and the nested sandbox load can finish first.
+      frame.addEventListener('load', () => {
+        if (bridgeFrames.get(token) !== slot) return;
+        slot.loaded = true;
+        sendFloorVariables(token, slot);
+      }, { once: true });
+    }
     return frame;
   }
 
@@ -7256,7 +7344,7 @@ export function mount(container, api, context) {
       // v0.9: the bridge switch and the helper scripts are baked into srcdoc too. The snapshot is
       // not: it reaches standing plates as a statSync message instead of a redraw.
       richOn(s) ? [root.dataset.ink, [...state.sandboxSource].filter((k) => k.startsWith(`${s.id}:`)).sort(),
-        bridgeOn(s), bridgeOn(s) ? helperSignature(s) : null] : null]);
+        bridgeOn(s), bridgeOn(s) ? [helperSignature(s), variableKey(s)] : null] : null]);
   }
 
   // A quiet revision (writer choices, a card's own state or variable write) leaves the manuscript

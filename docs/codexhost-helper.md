@@ -30,11 +30,11 @@
 | --- | --- |
 | 执行环境 | 全局、预设、卡片的启用脚本按顺序启动，共享当前阅读器的一处沙箱。相同 ID 自动加后缀。主页面与右侧栏分别挂载时各有自己的实例。 |
 | 楼层面板 | 保留独立隔离环境和旧 TavernBridge。新后端下不会在每一楼重跑助手库。楼层的 CSP 和页面结构在楼层重建时才跟随开关变化。 |
-| 消息 | getChatMessages 支持范围、负数、角色筛选、开场白候选和当前已载入的消息。用户行动和角色回复分开编号。打开直接写入后可增删改消息和候选。 |
+| 消息 | getChatMessages 支持范围、负数、角色筛选、开场白候选和当前已载入的消息。用户行动和角色回复分开编号。rotateChatMessages 只能整体移动完整楼层。同步读取 include_swipes 时，swipes_partial 为 true，swipe_id 是真实序号，未载入的候选用 null 占位。原样写回会保留原稿和状态。修改正文请传 message，切换候选请传 swipe_id，整体替换请显式提供完整的 swipes 字符串数组。 |
 | 事件 | 支持监听、单次监听、排序、移除、脚本按钮、状态变化、生成起止及消息增删改和切换候选通知。事件来自阅读器观察到的快照差异，快速完成的任务可能没有中间状态。无流式 token 事件。 |
 | 变量与 MVU | 全局、角色、脚本、扩展变量自动持久化；聊天、消息和预设变量在直接写入或确认后保存。Host 聊天变量以字符串持久化，复杂值转成 JSON 文本，读回时还原。Mvu.parseMessage 复用项目的 MVU 解析器。 |
 | 世界书与预设 | 读取当前绑定资源；写入支持替换、新建、删除、增删条目、改绑和旧版 Lorebook 接口，以及预设替换、新建、删除、改名和载入。 |
-| 聊天与全局世界书 | 聊天世界书是本周目绑定的一本资料库世界书，getOrCreateChatWorldbook 会新建并绑定。全局世界书对所有故事生效，在「本故事」的世界书列表里标成「全局」，可随时点「取消全局」。getLorebookSettings 只有全局世界书、递归和整词匹配是真实设置，其余字段为固定默认值。 |
+| 聊天与全局世界书 | 聊天世界书是本周目绑定的一本资料库世界书，getOrCreateChatWorldbook 会复用已有书，缺少时才新建并绑定。createWorldbookEntries 在后端追加。未获读取授权且没有本地快照时只返回 new_entries，worldbook 为 null，无法据此整本改写。全局世界书对所有故事生效，在「本故事」的世界书列表里标成「全局」，可随时点「取消全局」。getLorebookSettings 只有全局世界书、递归和整词匹配是真实设置，其余字段为固定默认值。 |
 | 正则、角色、人设 | replaceTavernRegexes 按全局 / 预设 / 角色卡整类替换。角色接口只能改当前角色卡（名称、描述、开场白、性格、场景、示例、系统提示、后置指令、正则、脚本、变量、主世界书）；createCharacter / importRawCharacter 会新建一个故事，卡里自带的助手脚本不会一起导入；deleteCharacter 会拒绝，因为这里一个角色对应多个周目。人设可新建、改写、删除（当前默认人设不能删）。脚本只读得到本故事所用人设的说明，其他人设只有名字和编号。头像路径接口返回 null。 |
 | 脚本树与导入 | getScriptTrees 读全局、预设、角色卡脚本；保存时文件夹会展开成平铺列表。importRawPreset / Worldbook / TavernRegex / Chat 走书房原有的导入解析，聊天记录导入为新周目。脚本导入的预设不带它自带的助手脚本；需要这些脚本时请在书房里手动导入。 |
 | 宏、变量结构、显示 | registerMacroLike 在内置宏之后替换。registerVariableSchema 用 zod 结构检查写入对应作用域的变量，不符时报错。formatAsDisplayedMessage 应用显示正则和简单的粗体、斜体、换行，不是完整的 Markdown 渲染。retrieveDisplayedMessage 在打开页面结构时取对应楼层节点，否则返回一个只含文本的游离节点。refreshOneMessage 重绘阅读器，reloadIframe 只对常驻助手有效。 |

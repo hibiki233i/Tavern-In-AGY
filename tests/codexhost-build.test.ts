@@ -204,3 +204,89 @@ it.each(['js', 'mjs', 'cjs'])('accepts exactly 2 MiB of .%s and rejects one extr
   appendFileSync(file, 'x');
   expect(() => validateHostPackage(outDir)).toThrow(/extra\..*2 MiB/);
 });
+
+it('isolates floor variables before assistant sync and keeps the chat book caller alive', async () => {
+  const { outDir } = fixture();
+  await buildHostExtension({ outDir });
+  // Exercise the packaged reader closure with its real RPCs, skipping only the visual DOM.
+  const page = readFileSync(join(outDir, 'page.mjs'), 'utf8');
+  writeFileSync(join(outDir, 'probe.mjs'), page.replace('  render();\n  void load();\n  return dispose;',
+    '  return { state, syncAssistant, startAssistant, sandboxFrame, helperDo, bridgeFrames, helperTitle, get proposal(){return proposal}, get resident(){return resident} };')
+    .replace('  function render() {', '  function render() { syncAssistant(); return;'));
+  expect(runBackend(outDir, `
+    import assert from 'node:assert/strict';
+    import { resolve } from 'node:path';
+    const { mount } = await import('./probe.mjs');
+    const dataDir = process.env.CODEXHOST_DATA_DIR = resolve('../data');
+    const rpc = {};
+    await activate({ dataDir, handle(k, fn) { rpc[k] = fn; } });
+    const el = () => ({ style: { setProperty(){}, removeProperty(){} }, value: '', dataset: {},
+      classList: { contains(){return false}, toggle(){} }, replaceChildren(){}, append(){},
+      setAttribute(k,v){this[k]=v}, addEventListener(){} });
+    const doc = { createElement: el, documentElement: el(), addEventListener(){},
+      defaultView: { MutationObserver: class {observe(){}}, addEventListener(){}, clearTimeout, setTimeout } };
+    let gate;
+    const o = mount({ ...el(), ownerDocument: doc }, { backend: { async invoke(k,v) {
+      const result = await rpc[k](v);
+      if (k === 'helper.chunk' && gate) await gate;
+      return result;
+    } } });
+    const create = async name => rpc['story.configure']({
+      ...await rpc.create({ json: JSON.stringify({ name, first_mes:'hi' }) }),
+      richDisplayEnabled:true, richBridgeEnabled:true, helperAccess:{ directWrite:true }
+    });
+    const b = await create('B');
+    await rpc['helper.save']({ name:'test', content:'//test', enabled:true });
+    const a = await create('A');
+    await rpc['helper.store']({ id:a.id, revision:a.revision, scope:'character', scopeId:a.cardId, value:{ note:'ONLY_A_629' } });
+    const frame = story => {
+      o.state.story = story;
+      return o.sandboxFrame('plate','<div>widget</div>',true,'test','b',{story,place:'open'}).srcdoc;
+    };
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    Object.assign(o.state,{ story:a, view:'reader', loading:false });
+    o.syncAssistant();
+    await tick();
+    assert(frame(a).includes('ONLY_A_629'));
+    for (const other of [b, {...a,id:'another'}, {...a,cardId:'another'}, {...a,helperKey:'another'},
+      {...a,helperAccess:{}}, {...a,richBridgeEnabled:false}]) assert(!frame(other).includes('ONLY_A_629'));
+    o.state.story = a;
+    const token = o.resident.token, slot = o.bridgeFrames.get(token);
+    const call = (method, p) => o.helperDo(method, p, token, slot);
+    const book = await call('library', { op:'chatBook', create:true });
+    assert.equal(book.created,true);
+    assert.equal(o.resident.token,token);
+    assert.equal((await call('library', { op:'chatBook', create:true })).created,false);
+    const receipt = await call('worldbook', { op:'append', name:book.name, entries:[{content:'first'}] });
+    assert.equal(receipt.uids.length,1);
+    await call('store', { scope:'message', messageId:0, value:{ note:'CURRENT_347' } });
+    assert(frame(o.state.story).includes('CURRENT_347'));
+    await call('messages', { change:{ op:'create', messages:['u1','a1','u2','a2'].map((message,i) =>
+      ({ message, role:i % 2 ? 'assistant' : 'user' })) } });
+    await call('store', { scope:'message', messageId:4, value:{ note:'MOVE_911' } });
+    o.state.story = await rpc['story.configure']({ id:a.id, revision:o.state.story.revision, helperAccess:{directWrite:false} });
+    o.syncAssistant();
+    await tick();
+    const reviewer = o.resident.token;
+    const move = o.helperDo('messages', { change:{ op:'rotate', begin:1, middle:3, end:5 } },
+      reviewer, o.bridgeFrames.get(reviewer));
+    assert.match(o.helperTitle.textContent,/第 3 至 4 条消息移到第 1 条之前/);
+    o.proposal.finish();
+    await move;
+    assert.equal(o.resident.token,reviewer);
+    assert.equal(o.resident.variables.message[2].note,'MOVE_911');
+    assert.equal(o.resident.variables.message[4],undefined);
+    assert.equal(o.state.story.floors[0].input,'u2');
+    let release;
+    gate = new Promise(resolve => { release = resolve; });
+    o.startAssistant(true);
+    await tick();
+    assert(!frame(b).includes('CURRENT_347'));
+    o.syncAssistant();
+    release();
+    await tick();
+    assert(!frame(b).includes('ONLY_A_629'));
+    assert.equal(o.resident,null);
+    console.log('true');
+  `)).toBe(true);
+});

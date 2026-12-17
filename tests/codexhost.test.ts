@@ -3976,7 +3976,7 @@ it('binds a chat worldbook and global worldbooks, and drops a deleted global boo
   expect(s1.helperChatLorebookId).toBe(chat.id);
   expect(s1.lorebookIds).toContain(chat.id);
   // A second call reuses the book.
-  expect(await studio.helperLibrary({ ...studio.get(ref), op: 'chatBook', create: true })).toEqual({ name: made.name });
+  expect(await studio.helperLibrary({ ...studio.get(ref), op: 'chatBook', create: true })).toEqual({ name: made.name, created: false });
   const g = studio.importLorebook({ json: JSON.stringify({ entries: { 0: { uid: 0, key: ['全'], content: '全局' } } }), name: '全局书' });
   await studio.helperLibrary({ ...studio.get(ref), op: 'globalBooks', names: ['全局书'] });
   expect(studio.data.globalLorebookIds).toEqual([g.id]);
@@ -4235,4 +4235,36 @@ it('writes worldbooks and presets in the Tavern Helper shapes, and binds them to
   expect(prompts.find(p => p.identifier === 'extra')).toMatchObject({ role: 'user', injectionPosition: 1, injectionDepth: 1, injectionOrder: 50 });
   expect(studio.helperStore({ ...studio.get(ref), scope: 'preset', value: { v: 1 } })).toEqual({ stored: true });
   expect((studio.getPreset({ id: preset.id }).extensions?.tavern_helper as any).variables).toEqual({ v: 1 });
+});
+
+it('rotates complete floors atomically with their candidates, state and message variables', async () => {
+  const { studio, dir, run, ref } = await helperStory({ directWrite: true });
+  const op = (change: unknown) => studio.helperMessages({ ...studio.get(ref), change });
+  const s = op({ op: 'set', id: 4, swipes: ['旧', '当前'], swipeId: 1 });
+  studio.helperStore({ ...s, scope: 'message', messageId: 4, value: { note: '随楼移动', stat_data: { n: 7 } } });
+  const disk = () => new Studio(dir, run).get(ref);
+  const before = disk();
+  for (const [begin, middle, end] of [[1, 3, 4], [1, 2, 5], [1, 3, 6], [1, 2.5, 5]]) {
+    expect(() => op({ op: 'rotate', begin, middle, end })).toThrow();
+    expect(disk()).toEqual(before);
+  }
+  const moved = op({ op: 'rotate', begin: 1, middle: 3, end: 5 });
+  expect(moved.revision).toBe(before.revision + 1);
+  expect(disk().floors).toEqual([before.floors[1], before.floors[0]]);
+  expect(disk().helperMessageVars).toEqual(before.helperMessageVars);
+  const chunk = studio.helperChunk({ ...moved, key: studio.view(moved).helperKey!, offset: 0 });
+  expect(JSON.parse(Buffer.from(chunk.data, 'base64').toString()).variables.message).toEqual({ 2: { note: '随楼移动' } });
+});
+
+it('appends against live entries and only returns identifiers for the additions', async () => {
+  const { studio, ref } = await helperStory({ directWrite: true });
+  const made = await studio.helperLibrary({ ...ref, op: 'chatBook', create: true }) as any;
+  expect(made.created).toBe(true);
+  const append = (content: string) => studio.helperWorldbook({ ...studio.get(ref), op: 'append', name: made.name,
+    entries: [{ uid: '0', content }] });
+  await append('private');
+  const result = await append('new') as any;
+  expect(result).toEqual({ stored: true, uids: [expect.any(String)] });
+  expect(result.uids[0]).not.toBe('0');
+  expect(studio.data.lorebooks.find(b => b.name === made.name)!.entries.map(e => e.content)).toEqual(['private', 'new']);
 });

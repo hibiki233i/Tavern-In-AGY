@@ -239,6 +239,7 @@ export function startHelper(initial, resources, scripts) {
     return {};
   }
 
+  const activeSwipe = m => m.swipe ?? (m.message_id === 0 ? s.greetingIndex : 0) ?? 0;
   function getChatMessages(range = '0-{{lastMessageId}}', options = {}) {
     const match = /^\s*(-?\d+)\s*(?:-\s*(-?\d+))?\s*$/.exec(String(range).replace(/{{lastMessageId}}/gi, String(last())));
     if (!match || options.hide_state === 'hidden') return [];
@@ -249,11 +250,14 @@ export function startHelper(initial, resources, scripts) {
       const data = readScope('message:' + message_id);
       const base = { message_id, role, name, is_hidden: false };
       if (!options.include_swipes) return { ...base, message, data, extra: {} };
-      const swipes = message_id === 0 && resources.character
-        ? [resources.character.firstMessage, ...resources.character.alternateGreetings ?? []] : [message];
-      const swipe_id = swipes.length > 1 ? s.greetingIndex : 0;
+      // The synchronous snapshot contains display text only. Never synthesize missing drafts.
+      const opening = message_id === 0 && resources.character;
+      const swipe_id = activeSwipe(m);
+      const count = message_id === 0 ? s.greetingCount : m.swipeCount;
+      const swipes = opening ? [opening.firstMessage, ...opening.alternateGreetings ?? []]
+        : Array(Math.max(swipe_id + 1, count ?? 1)).fill(null);
       swipes[swipe_id] = message;
-      return { ...base, swipe_id, swipes, swipes_data: swipes.map((_, i) => i === swipe_id ? data : {}), swipes_info: swipes.map(() => ({})) };
+      return { ...base, swipes_partial: true, swipe_id, swipes, swipes_data: swipes.map((_, i) => i === swipe_id ? data : {}), swipes_info: swipes.map(() => ({})) };
     });
   }
 
@@ -275,8 +279,15 @@ export function startHelper(initial, resources, scripts) {
       const change = { op: 'set', id };
       if (typeof item.message === 'string' && item.message !== old.message) change.message = item.message;
       if (typeof item.name === 'string' && item.name !== old.name) change.name = item.name;
-      if (Array.isArray(item.swipes)) change.swipes = item.swipes.map(String);
-      if (Number.isInteger(item.swipe_id) && item.swipe_id !== (old.swipe ?? 0)) change.swipeId = item.swipe_id;
+      if (item.swipes_partial) {
+        const snapshot = getChatMessages(id, { include_swipes: true })[0];
+        if (!['swipes', 'swipes_data', 'swipes_info'].every(k => same(item[k], snapshot[k])))
+          throw Error('候选仅为部分展示，不能覆盖。请用 message 修改正文或显式提供完整候选列表。');
+      } else if (Array.isArray(item.swipes)) {
+        if (item.swipes.some(v => v == null)) throw Error('不能写入不完整的候选列表。');
+        change.swipes = item.swipes.map(String);
+      }
+      if (Number.isInteger(item.swipe_id) && item.swipe_id !== activeSwipe(old)) change.swipeId = item.swipe_id;
       if (id === 0 && (change.message !== undefined || change.swipes)) throw Error('开场白只能切换版本，不能改写。');
       if (Object.keys(change).length > 2) await messageChange(change);
       if (item.data && table(item.data) === item.data) {
@@ -420,6 +431,8 @@ export function startHelper(initial, resources, scripts) {
     return entries.map(e => bookEntry({ ...table(e), uid: e?.uid ?? next++ }));
   }
   async function writeBook(op, name, entries = []) {
+    if (op === 'replace' && name === chatBook && !bookEdits.has(name) && !resource.getWorldbookNames().includes(name))
+      throw Error('未读取聊天世界书，不能整本覆盖。请先允许读取当前资源并重载，或只追加条目。');
     const list = withUids(entries);
     await rpc('worldbook', { op, name, entries: list });
     bookEdits.set(name, list);
@@ -433,10 +446,20 @@ export function startHelper(initial, resources, scripts) {
     return true;
   }
   async function createWorldbookEntries(name, entries) {
-    const old = await readBook(name);
-    const added = withUids(entries, old);
-    await replaceWorldbook(name, [...old, ...added]);
-    return { worldbook: await readBook(name), new_entries: copy(added) };
+    const readable = bookEdits.has(name) || resource.getWorldbookNames().includes(name);
+    if (!readable && (!chatBook || name !== chatBook)) throw Error('没有加载该世界书。');
+    const old = readable ? await readBook(name) : null;
+    const added = withUids(entries, old ?? []);
+    // For a blind append, let the host assign fresh IDs without probing existing ones.
+    const delta = old ? added : added.map(({ uid, ...entry }) => entry);
+    const result = await rpc('worldbook', { op: 'append', name, entries: delta });
+    added.forEach((entry, i) => {
+      const uid = result?.uids?.[i];
+      if (uid !== undefined && String(entry.uid) !== uid) entry.uid = uid;
+    });
+    // A blind append grants no read access, even after the write succeeds.
+    if (old) bookEdits.set(name, [...bookEdits.get(name) ?? old, ...added]);
+    return { worldbook: old ? await readBook(name) : null, new_entries: copy(added) };
   }
   async function deleteWorldbookEntries(name, predicate) {
     const old = await readBook(name);
@@ -516,7 +539,7 @@ export function startHelper(initial, resources, scripts) {
     if (chatBook) return chatBook;
     const result = await library('chatBook')({ create: true, ...(typeof name === 'string' && { name }) });
     chatBook = result?.name ?? null;
-    if (chatBook) bookEdits.set(chatBook, []);
+    if (chatBook && result.created === true) bookEdits.set(chatBook, []);
     return chatBook;
   }
   async function rebindChatWorldbook(chat = 'current', name) {
@@ -820,12 +843,10 @@ export function startHelper(initial, resources, scripts) {
       return true;
     },
     rotateChatMessages: async (begin, middle, end) => {
-      // Like std::rotate: [middle, end) moves in front of begin. Two writes: a delete, then an insert.
+      // Like std::rotate: [middle, end) moves in front of begin. The backend validates the entire move.
       const from = normalize(begin), mid = normalize(middle), to = normalize(end);
       if (!(from >= 1 && from < mid && mid < to && to <= last() + 1)) throw Error('楼层范围无效（开场白不能移动）。');
-      const moved = getChatMessages(`${mid}-${to - 1}`);
-      await deleteChatMessages(moved.map(m => m.message_id));
-      await createChatMessages(moved.map(({ role, name, message }) => ({ role, name, message })), { insert_before: from });
+      await messageChange({ op: 'rotate', begin: from, middle: mid, end: to });
     },
     registerMacroLike(regex, replace) {
       if (!(regex instanceof RegExp) || typeof replace !== 'function') throw TypeError('需要正则和替换函数。');
@@ -1214,8 +1235,10 @@ export function startHelper(initial, resources, scripts) {
     }
     if (type === 'ts:vars') {
       if (!next || typeof next.key !== 'string') return;
-      if (next.key.startsWith('message:')) messageVars = { ...messageVars, [next.key.slice(8)]: table(next.value) };
-      else persisted.set(next.key, table(next.value));
+      if (next.key.startsWith('message:')) {
+        scopes.delete(next.key);
+        messageVars = { ...messageVars, [next.key.slice(8)]: table(next.value) };
+      } else persisted.set(next.key, table(next.value));
       return;
     }
     if (type !== 'tavern:statSync' || !next || next.storyId !== s.storyId || same(next, s)) return;
