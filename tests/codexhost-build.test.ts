@@ -548,3 +548,40 @@ it('commits only the displayed variable replacement through the packaged reader 
     assert.equal(writes.length,3);
   `);
 });
+
+it('keeps the reader baseline through review and rejects forged versions after a concurrent append', async () => {
+  await runReaderProbe(`
+    await rpc['helper.save']({name:'test',content:'//test',enabled:true});
+    const {lorebook} = await rpc['lorebook.import']({name:'shared',json:'{}'});
+    const create = async (name,directWrite) => rpc['story.configure']({
+      ...await rpc.create({json:JSON.stringify({name,first_mes:'hi'})}), lorebookIds:[lorebook.id],
+      richDisplayEnabled:true,richBridgeEnabled:true,helperAccess:{directWrite}
+    });
+    const a = await create('A',false), b = await create('B',true);
+    const o = mount({...el(),ownerDocument:doc},{backend:{invoke:(k,p)=>rpc[k](p)}});
+    Object.assign(o.state,{story:a,view:'reader',loading:false});
+    o.startAssistant(true);
+    await tick();
+    const replace = baseline => callFrame(o,'worldbook',{op:'replace',name:'shared',entries:[],baseline,reviewed:true});
+    const pending = replace('forged');
+    assert(o.proposal);
+    const other = await rpc['helper.worldbook']({id:b.id,revision:b.revision,op:'append',name:'shared',entries:[{content:'new'}]});
+    assert.deepEqual(Object.keys(other).sort(),['stored','uids']);
+    o.proposal.finish();
+    await assert.rejects(pending,/重读/);
+    const read = () => JSON.parse(Buffer.from(new Studio(dataDir).helperChunk({...a,key:a.helperKey,offset:0,expanded:true}).data,'base64'));
+    const fresh = read();
+    const forged = replace(fresh.versions['book:shared']);
+    o.proposal.finish();
+    await assert.rejects(forged,/重读/);
+    assert.equal(read().books[0].entries[0].content,'new');
+    o.startAssistant(true);
+    await tick();
+    for (const content of ['one','two']) {
+      const edit = callFrame(o,'worldbook',{op:'replace',name:'shared',entries:[{uid:'1',content}]});
+      o.proposal.finish();
+      await edit;
+      assert.equal(read().books[0].entries[0].content,content);
+    }
+  `);
+});

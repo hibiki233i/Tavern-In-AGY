@@ -367,7 +367,7 @@ export function startHelper(initial, resources, scripts, resident = true) {
       return 'message:' + index;
     }
     if (type === 'script') return 'script:' + (script_id ?? id);
-    if (type === 'extension') return 'extension:' + extension_id;
+    if (type === 'extension') return 'extension:' + String(extension_id).trim();
     return type;
   }
   function variables(id) {
@@ -393,7 +393,13 @@ export function startHelper(initial, resources, scripts, resident = true) {
       drawButtons();
     }
     function updateVariablesWith(fn, option) {
-      return resolveUpdate(fn(getVariables(option)), value => { replaceVariables(value, option); return copy(value); });
+      const key = keyOf(option, id);
+      const check = unchanged(persisted, key);
+      return resolveUpdate(fn(getVariables(option)), value => {
+        check();
+        replaceVariables(value, option);
+        return copy(value);
+      });
     }
     return {
       getVariables, replaceVariables, updateVariablesWith,
@@ -464,7 +470,23 @@ export function startHelper(initial, resources, scripts, resident = true) {
   }
 
   // ---------- worldbooks and presets: written through the reader, then kept here so reads see them at once
+  // An async updater can yield to another script in this very frame. Its old
+  // value must never be submitted against the other script's newer receipt.
+  function unchanged(cache, key) {
+    const before = cache.get(key);
+    return () => {
+      if (cache.get(key) !== before) throw Error('资源已变更，请重新读取后再保存。');
+    };
+  }
+  const writing = new Set();
+  async function commit(key, send, accept) {
+    if (writing.has(key)) throw Error('该资源正在保存，请等待完成后重新读取。');
+    writing.add(key);
+    try { accept(await send()); }
+    finally { writing.delete(key); }
+  }
   const bookEdits = new Map();
+  let loadedPreset = s.presetName;
   const presetEdits = new Map();
   function worldbookNames() {
     const names = new Set(resource.getWorldbookNames());
@@ -485,47 +507,58 @@ export function startHelper(initial, resources, scripts, resident = true) {
   async function writeBook(op, name, entries = []) {
     if (op === 'replace' && name === chatBook && !bookEdits.has(name) && !resource.getWorldbookNames().includes(name))
       throw Error('未读取聊天世界书，不能整本覆盖。请先允许读取当前资源并重载，或只追加条目。');
-    const list = withUids(entries);
-    await rpc('worldbook', { op, name, entries: list });
-    bookEdits.set(name, list);
+    const list = copy(withUids(entries));
+    await commit('book:' + name, () => rpc('worldbook', { op, name, entries: list }), () => bookEdits.set(name, list));
     return true;
   }
   const replaceWorldbook = (name, entries) => writeBook('replace', name, entries);
   const createWorldbook = (name, entries = []) => writeBook('create', name, entries);
   async function deleteWorldbook(name) {
-    await rpc('worldbook', { op: 'delete', name });
-    bookEdits.set(name, null);
+    await commit('book:' + name, () => rpc('worldbook', { op: 'delete', name }), () => bookEdits.set(name, null));
     return true;
   }
   async function createWorldbookEntries(name, entries) {
     const readable = bookEdits.has(name) || resource.getWorldbookNames().includes(name);
     if (!readable && (!chatBook || name !== chatBook)) throw Error('没有加载该世界书。');
+    const check = unchanged(bookEdits, name);
     const old = readable ? await readBook(name) : null;
-    const added = withUids(entries, old ?? []);
+    check();
+    const added = copy(withUids(entries, old ?? []));
     // For a blind append, let the host assign fresh IDs without probing existing ones.
     const delta = old ? added : added.map(({ uid, ...entry }) => entry);
-    const result = await rpc('worldbook', { op: 'append', name, entries: delta });
-    added.forEach((entry, i) => {
-      const uid = result?.uids?.[i];
-      if (uid !== undefined && String(entry.uid) !== uid) entry.uid = uid;
-    });
-    // A blind append grants no read access, even after the write succeeds.
-    if (old) bookEdits.set(name, [...bookEdits.get(name) ?? old, ...added]);
+    const append = () => rpc('worldbook', { op: 'append', name, entries: delta });
+    const accept = result => {
+      added.forEach((entry, i) => {
+        const uid = result?.uids?.[i];
+        if (uid !== undefined && String(entry.uid) !== uid) entry.uid = uid;
+      });
+      if (old) bookEdits.set(name, [...old, ...added]);
+    };
+    // Blind appends can run concurrently and never populate the read cache.
+    if (old) await commit('book:' + name, append, accept);
+    else accept(await append());
     return { worldbook: old ? await readBook(name) : null, new_entries: copy(added) };
   }
   async function deleteWorldbookEntries(name, predicate) {
+    const check = unchanged(bookEdits, name);
     const old = await readBook(name);
     const deleted = old.filter(e => predicate(e));
+    check();
     await replaceWorldbook(name, old.filter(e => !deleted.includes(e)));
     return { worldbook: await readBook(name), deleted_entries: deleted };
   }
   function readPreset(name = 'in_use') {
-    const key = name === 'in_use' ? s.presetName : name;
-    return presetEdits.has(key) ? copy(presetEdits.get(key)) : resource.getPreset(name);
+    const key = name === 'in_use' ? loadedPreset : name;
+    if (presetEdits.get(key) === null) throw Error('没有加载该预设。');
+    const value = presetEdits.has(key) ? copy(presetEdits.get(key)) : resource.getPreset(name);
+    if (key === loadedPreset && value?.extensions?.tavern_helper)
+      value.extensions.tavern_helper.variables = readScope('preset');
+    return value;
   }
   async function writePreset(op, name, preset) {
-    await rpc('preset', { op, name, preset });
-    presetEdits.set(name === 'in_use' ? s.presetName : name, preset);
+    preset = copy(preset);
+    const key = name === 'in_use' ? loadedPreset : name;
+    await commit('preset:' + key, () => rpc('preset', { op, name, preset }), () => presetEdits.set(key, preset));
     return true;
   }
   const worldbooks = {
@@ -538,7 +571,10 @@ export function startHelper(initial, resources, scripts, resident = true) {
         : createWorldbook(name, entries).catch(() => replaceWorldbook(name, entries));
     },
     async updateWorldbookWith(name, fn) {
-      await replaceWorldbook(name, await fn(await readBook(name)));
+      const check = unchanged(bookEdits, name);
+      const next = await fn(await readBook(name));
+      check();
+      await replaceWorldbook(name, next);
       return readBook(name);
     },
     async rebindCharWorldbooks(_character, { primary, additional = [] } = {}) {
@@ -550,7 +586,9 @@ export function startHelper(initial, resources, scripts, resident = true) {
       ({ new_uids: (await createWorldbookEntries(name, entries)).new_entries.map(e => e.uid) }),
     async setLorebookEntries(name, entries) {
       const patches = new Map(entries.map(e => [String(e.uid), e]));
+      const check = unchanged(bookEdits, name);
       const old = await readBook(name);
+      check();
       await replaceWorldbook(name, old.map(e => {
         const patch = patches.get(String(e.uid));
         if (!patch) return e;
@@ -562,14 +600,20 @@ export function startHelper(initial, resources, scripts, resident = true) {
       }));
     },
     deleteLorebookEntries: (name, uids) => deleteWorldbookEntries(name, e => [].concat(uids).map(String).includes(String(e.uid))),
-    getPreset: readPreset,
+    getPreset: readPreset, getLoadedPresetName: () => loadedPreset,
     loadPreset: async name => { await rpc('preset', { op: 'load', name }); return true; },
     replacePreset: (name, preset) => writePreset('replace', name, preset),
     createPreset: (name, preset = { prompts: [] }) => writePreset('create', name, preset),
     createOrReplacePreset: (name, preset) => writePreset('create', name, preset).catch(() => writePreset('replace', name, preset)),
-    deletePreset: async name => { await rpc('preset', { op: 'delete', name }); presetEdits.delete(name); return true; },
+    async deletePreset(name) {
+      const key = name === 'in_use' ? loadedPreset : name;
+      await commit('preset:' + key, () => rpc('preset', { op: 'delete', name }), () => presetEdits.set(key, null));
+      return true;
+    },
     async updatePresetWith(name, fn) {
+      const check = unchanged(presetEdits, name === 'in_use' ? loadedPreset : name);
       const next = await fn(readPreset(name));
+      check();
       await writePreset('replace', name, next);
       return readPreset(name);
     },
@@ -629,11 +673,17 @@ export function startHelper(initial, resources, scripts, resident = true) {
   async function replaceTavernRegexes(regexes, option = {}) {
     const type = table(option).type ?? 'character';
     if (!Array.isArray(regexes)) throw TypeError('需要正则列表。');
-    await library('regex')({ type, regexes });
-    regexEdits.set(type, copy(regexes));
+    regexes = copy(regexes);
+    await commit('regex:' + type, () => library('regex')({ type, regexes }), () => regexEdits.set(type, regexes));
   }
-  const updateTavernRegexesWith = (fn, option = {}) =>
-    resolveUpdate(fn(getTavernRegexes(option)), async next => { await replaceTavernRegexes(next, option); return getTavernRegexes(option); });
+  function updateTavernRegexesWith(fn, option = {}) {
+    const check = unchanged(regexEdits, table(option).type ?? 'character');
+    return resolveUpdate(fn(getTavernRegexes(option)), async next => {
+      check();
+      await replaceTavernRegexes(next, option);
+      return getTavernRegexes(option);
+    });
+  }
 
   // The current character: its card text, regexes, scripts and variables.
   const isCurrent = name => [undefined, 'current', s.charName, s.cardId].includes(name);
@@ -883,7 +933,10 @@ export function startHelper(initial, resources, scripts, resident = true) {
     },
     replaceLorebookEntries: (name, entries) => worldbooks.replaceWorldbook(name, entries),
     async updateLorebookEntriesWith(name, fn) {
-      await worldbooks.replaceWorldbook(name, await fn(await worldbooks.getLorebookEntries(name)));
+      const check = unchanged(bookEdits, name);
+      const next = await fn(await worldbooks.getLorebookEntries(name));
+      check();
+      await worldbooks.replaceWorldbook(name, next);
       return worldbooks.getLorebookEntries(name);
     },
     getTavernRegexes, replaceTavernRegexes, updateTavernRegexesWith,
@@ -903,8 +956,13 @@ export function startHelper(initial, resources, scripts, resident = true) {
     ...personas, getScriptTrees, replaceScriptTrees, updateScriptTreesWith, ...imports, ...audios,
     getPresetNames: () => Array.isArray(resources.presetNames) ? [...resources.presetNames] : resource.getPresetNames(),
     async renamePreset(name, newName) {
-      await rpc('preset', { op: 'rename', name, newName });
-      if (presetEdits.has(name)) { presetEdits.set(newName, presetEdits.get(name)); presetEdits.delete(name); }
+      const key = name === 'in_use' ? loadedPreset : name;
+      const value = readPreset(name);
+      await commit('preset:' + key, () => rpc('preset', { op: 'rename', name, newName }), () => {
+        presetEdits.set(key, null);
+        presetEdits.set(newName, value);
+        if (key === loadedPreset) loadedPreset = newName;
+      });
       return true;
     },
     rotateChatMessages: async (begin, middle, end) => {

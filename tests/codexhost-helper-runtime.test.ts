@@ -326,6 +326,9 @@ it('sends chat, global, regex, character, persona, script and import writes to t
   await done(9, api.renamePreset('P', 'R'));
   expect(rpcs()[8]).toMatchObject({ method: 'preset', params: { op: 'rename', name: 'P', newName: 'R' } });
   expect(api.getPresetNames()).toEqual(['P', 'Q']);
+  expect(api.getLoadedPresetName()).toBe('R');
+  expect(api.getPreset('R')).toEqual(api.getPreset('in_use'));
+  expect(() => api.getPreset('P')).toThrow(/没有加载/);
   const rotated = api.rotateChatMessages(3, 4, 5);
   await done(10, rotated);
   expect(rpcs()[9].params).toEqual({ change: { op: 'rotate', begin: 3, middle: 4, end: 5 } });
@@ -496,4 +499,63 @@ it('resolves exact persona IDs before names and refuses ambiguous name writes', 
   expect(rpcs()[1].params).toEqual({ op: 'persona', name: '新客', createOnly: true });
   answer(2, true);
   await created;
+});
+
+it('checks the actual helper cache against the reader snapshot across two playthroughs', async () => {
+  const { Studio } = await import('../src/codexhost/backend.js');
+  const { resourceWrite, frameFields } = await import('../src/codexhost/page.mjs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'helper-shared-'));
+  try {
+    const studio = new Studio(dir);
+    const book = studio.importLorebook({ name: 'one', json: '{"entries":[{"uid":7,"content":"original","keys":["k"]}]}' });
+    const a = studio.configure({ ...studio.create({ json: '{"name":"A","first_mes":"hi"}' }), lorebookIds: [book.id],
+      richDisplayEnabled: true, richBridgeEnabled: true, helperAccess: { directWrite: true } });
+    const b = studio.branch({ ...a, fromFloor: 0 }).story;
+    function mount(ref: { id: string }) {
+      const s = studio.get(ref);
+      const chunk = studio.helperChunk({ ...s, key: studio.view(s).helperKey!, expanded: true, offset: 0 });
+      const { versions, ...resources } = JSON.parse(Buffer.from(chunk.data, 'base64').toString());
+      const slot = { versions: new Map(Object.entries(versions)) };
+      const { api, shell, answer } = opened({ directWrite: true }, resources);
+      shell.postMessage.mockImplementation(async ({ action, payload }) => {
+        if (action !== 'rpc') return;
+        const { id, method, params } = payload;
+        try {
+          const write = resourceWrite(slot, method, params);
+          const result: any = await studio.helperWorldbook({ ...studio.get(ref), ...frameFields(params), baseline: write.baseline });
+          write.accept?.(result);
+          answer(id, params.op === 'append' ? { uids: result.uids } : true);
+        } catch (error) { answer(id, undefined, String(error)); }
+      });
+      return api;
+    }
+    const first = mount(a), second = mount(b);
+    await second.createWorldbookEntries('one', [{ content: 'added' }]);
+    const edit = (rows: any[]) => rows.map((e, i) => i ? e : { ...e, content: 'edited' });
+    for (const attempt of [
+      () => first.updateWorldbookWith('one', edit),
+      () => first.deleteWorldbookEntries('one', () => true),
+      () => first.setLorebookEntries('one', [{ uid: 7, content: 'lost' }]),
+      () => first.updateLorebookEntriesWith('one', edit),
+      () => first.deleteLorebookEntries('one', [7]),
+      () => first.replaceWorldbook('one', []),
+      () => first.deleteWorldbook('one'),
+      () => first.createWorldbookEntries('one', [{ content: 'late' }]),
+    ]) await expect(attempt()).rejects.toThrow(/重读/);
+    await second.updateWorldbookWith('one', edit);
+    await second.setLorebookEntries('one', [{ uid: 7, content: 'final' }]);
+    expect(studio.getLorebook(book).entries.map(e => e.content)).toEqual(['final', 'added']);
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const pending = second.updateWorldbookWith('one', async (rows: any[]) => { await wait; return rows; });
+    await second.createWorldbookEntries('one', [{ content: 'third' }]);
+    release();
+    await expect(pending).rejects.toThrow(/重新读取/);
+    expect(studio.getLorebook(book).entries).toHaveLength(3);
+    const fresh = mount(a);
+    await fresh.deleteWorldbookEntries('one', (e: any) => e.content === 'third');
+    expect(studio.getLorebook(book).entries).toHaveLength(2);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -3967,6 +3967,12 @@ async function helperStory(access?: Record<string, unknown>) {
   return { ...f, ref: { id: s.id, revision: s.revision } };
 }
 
+function helperVersions(studio: Studio, ref: { id: string }) {
+  const s = studio.get(ref);
+  const chunk = studio.helperChunk({ ...s, key: studio.view(s).helperKey!, expanded: true, offset: 0 });
+  return JSON.parse(Buffer.from(chunk.data, 'base64').toString()).versions;
+}
+
 it('binds a chat worldbook and global worldbooks, and drops a deleted global book quietly', async () => {
   const { studio, ref } = await helperStory({ directWrite: true });
   const made = await studio.helperLibrary({ ...studio.get(ref), op: 'chatBook', create: true }) as any;
@@ -4000,11 +4006,11 @@ it('replaces regexes, card fields, personas and scripts, and always asks before 
   const regex = { script_name: '去括号', find_regex: '/\\(.*?\\)/g', replace_string: '', enabled: true,
     source: { user_input: false, ai_output: true, slash_command: false, world_info: false },
     destination: { display: true, prompt: false } };
-  await studio.helperLibrary({ ...studio.get(ref), op: 'regex', type: 'global', regexes: [regex] });
+  await studio.helperLibrary({ ...studio.get(ref), op: 'regex', type: 'global', baseline: helperVersions(studio, ref)['regex:global'], regexes: [regex] });
   expect(studio.data.regexScripts.map(r => r.scriptName)).toEqual(['去括号']);
-  await studio.helperLibrary({ ...studio.get(ref), op: 'regex', type: 'character', regexes: [regex] });
+  await studio.helperLibrary({ ...studio.get(ref), op: 'regex', type: 'character', baseline: helperVersions(studio, ref)['regex:character'], regexes: [regex] });
   expect(studio.get(ref).card.regexScripts?.map(r => r.scriptName)).toEqual(['去括号']);
-  await studio.helperLibrary({ ...studio.get(ref), op: 'regex', type: 'global', regexes: [] });
+  await studio.helperLibrary({ ...studio.get(ref), op: 'regex', type: 'global', baseline: helperVersions(studio, ref)['regex:global'], regexes: [] });
   expect(studio.data.regexScripts).toEqual([]);
   await studio.helperLibrary({ ...studio.get(ref), op: 'character', patch: { description: '新的描述' } });
   expect(studio.get(ref).card.description).toBe('新的描述');
@@ -4035,7 +4041,8 @@ it('imports raw files, renames presets and renders EJS for helper scripts', asyn
   expect(studio.data.presets.some(x => x.name === '导入预设')).toBe(true);
   await expect(studio.helperLibrary({ ...studio.get(ref), op: 'import', kind: 'preset', name: '导入预设', content: '{}' }))
     .rejects.toThrow(/同名/);
-  studio.helperPreset({ ...studio.get(ref), op: 'rename', name: '导入预设', newName: '改名预设' });
+  studio.helperPreset({ ...studio.get(ref), op: 'load', name: '导入预设' });
+  studio.helperPreset({ ...studio.get(ref), baseline: helperVersions(studio, ref)['preset:导入预设'], op: 'rename', name: '导入预设', newName: '改名预设' });
   expect(studio.data.presets.map(x => x.name)).toContain('改名预设');
   await expect(studio.helperLibrary({ ...studio.get(ref), op: 'unknown' })).rejects.toThrow(/无效/);
   const ejs = await studio.helperEjs({ id: ref.id, template: '<%= getvar("a") %>-<%= 1 + 1 %>', context: { a: 'x' } });
@@ -4162,8 +4169,8 @@ it('dispatches a helper generation to the director as a plain worker with the wr
 it('persists library, chat and message helper scopes and puts them back into the helper bundle', async () => {
   const { dir, studio, ref } = await helperStory();
   const s = studio.get(ref);
-  expect(studio.helperStore({ ...ref, scope: 'global', value: { theme: 'dark', n: 1 } })).toEqual({ stored: true });
-  expect(studio.helperStore({ ...ref, scope: 'character', scopeId: s.cardId, value: { met: true } })).toEqual({ stored: true });
+  expect(studio.helperStore({ ...ref, scope: 'global', value: { theme: 'dark', n: 1 } })).toMatchObject({ stored: true });
+  expect(studio.helperStore({ ...ref, scope: 'character', scopeId: s.cardId, value: { met: true } })).toMatchObject({ stored: true });
   expect(() => studio.helperStore({ ...ref, scope: 'character', scopeId: 'other', value: {} })).toThrow(/当前角色/);
   expect(() => studio.helperStore({ ...ref, scope: 'script', scopeId: 'nope', value: {} })).toThrow(/脚本/);
   expect(() => studio.helperStore({ ...ref, scope: 'global', value: { big: 'x'.repeat(70 * 1024) } })).toThrow(/64 KiB/);
@@ -4213,7 +4220,8 @@ it('writes worldbooks and presets in the Tavern Helper shapes, and binds them to
   const { studio, ref } = await helperStory({ directWrite: true });
   const book = studio.importLorebook({ json: JSON.stringify({ entries: { 0: { uid: 0, key: ['旧'], content: '旧内容' } } }), name: '航海' });
   const old = book.entries[0];
-  await studio.helperWorldbook({ ...studio.get(ref), op: 'replace', name: '航海', entries: [
+  studio.configure({ ...ref, lorebookIds: [book.id] });
+  await studio.helperWorldbook({ ...studio.get(ref), baseline: helperVersions(studio, ref)['book:航海'], op: 'replace', name: '航海', entries: [
     { uid: old.uid, name: '灯塔', content: '灯塔在北岸。', strategy: { type: 'selective', keys: ['灯塔'],
       keys_secondary: { logic: 'not_any', keys: ['夜'] } }, position: { type: 'at_depth', role: 'user', depth: 2, order: 5 } },
     { name: '常驻', content: '总是在。', strategy: { type: 'constant', keys: [] }, position: { type: 'after_character_definition' } },
@@ -4229,13 +4237,13 @@ it('writes worldbooks and presets in the Tavern Helper shapes, and binds them to
   const preset = studio.importPreset({ json: JSON.stringify({ name: 'P', prompts: [{ identifier: 'main', content: '主提示' }] }) });
   const loaded = studio.helperPreset({ ...studio.get(ref), op: 'load', name: 'P' }) as any;
   expect(loaded.presetId).toBe(preset.id);
-  studio.helperPreset({ ...studio.get(ref), op: 'replace', name: 'in_use', preset: { prompts: [
+  studio.helperPreset({ ...studio.get(ref), baseline: helperVersions(studio, ref)['preset:P'], op: 'replace', name: 'in_use', preset: { prompts: [
     { id: 'main', content: '新主提示' }, { id: 'extra', name: '注入', role: 'user', content: '深度', position: { type: 'in_chat', depth: 1, order: 50 } },
   ] } });
   const prompts = studio.getPreset({ id: preset.id }).prompts;
   expect(prompts.find(p => p.identifier === 'main')).toMatchObject({ content: '新主提示' });
   expect(prompts.find(p => p.identifier === 'extra')).toMatchObject({ role: 'user', injectionPosition: 1, injectionDepth: 1, injectionOrder: 50 });
-  expect(studio.helperStore({ ...studio.get(ref), scope: 'preset', value: { v: 1 } })).toEqual({ stored: true });
+  expect(studio.helperStore({ ...studio.get(ref), scope: 'preset', value: { v: 1 } })).toMatchObject({ stored: true });
   expect((studio.getPreset({ id: preset.id }).extensions?.tavern_helper as any).variables).toEqual({ v: 1 });
 });
 
@@ -4264,7 +4272,7 @@ it('appends against live entries and only returns identifiers for the additions'
   expect(made.created).toBe(true);
   const append = (content: string) => studio.helperWorldbook({ ...studio.get(ref), op: 'append', name: made.name,
     entries: [{ uid: '0', content }] });
-  await append('private');
+  expect(await append('private')).toMatchObject({ uids: [expect.not.stringMatching(/^0$/)] });
   const result = await append('new') as any;
   expect(result).toEqual({ stored: true, uids: [expect.any(String)] });
   expect(result.uids[0]).not.toBe('0');
@@ -4300,7 +4308,7 @@ it('isolates chat books and message variables on new runs, imports, branches and
   const clone = studio.getLorebook({ id });
   expect(clone.entries).toEqual(studio.getLorebook({ id: original }).entries);
   expect(clone.name).not.toBe(made.name);
-  await studio.helperWorldbook({ ...branch, op: 'replace', name: clone.name, entries: [{ content: '改写' }] });
+  await studio.helperWorldbook({ ...branch, baseline: helperVersions(studio, branch)['book:' + clone.name], op: 'replace', name: clone.name, entries: [{ content: '改写' }] });
   studio.rollback({ ...studio.get(branch), keepFloors: 0 });
   const restarted = new Studio(dir);
   expect(restarted.get(branch).helperMessageVars).toEqual({ opening: { messageId: 0 } });
@@ -4404,4 +4412,65 @@ it('targets persona IDs strictly and preserves uploaded avatars across both edit
   expect(new Studio(dir).data.personas.find(p => p.id === first.id)).toMatchObject({ name: '舟', description: '新说明', avatar });
   await change({ name: '舟', remove: true });
   expect(studio.data.personas.some(p => p.id === first.id)).toBe(false);
+});
+
+it('checks book identity, embedded and chat versions, without giving blind appenders a snapshot', async () => {
+  const { studio, ref } = await helperStory({ directWrite: true });
+  const current = () => studio.get(ref);
+  const embedded = current().card.embeddedLorebook!.name;
+  const made: any = await studio.helperLibrary({ ...current(), op: 'chatBook', create: true });
+  const book = studio.importLorebook({ name: '同名', json: '{}' });
+  studio.configure({ id: ref.id, revision: current().revision, lorebookIds: [book.id, current().helperChatLorebookId!] });
+  const old = helperVersions(studio, ref);
+  for (const name of [embedded, made.name]) {
+    const blind = await studio.helperWorldbook({ ...current(), op: 'append', name, entries: [{ content: 'new' }] });
+    expect(blind).not.toHaveProperty('version');
+    const replace = (baseline?: string) => studio.helperWorldbook({ ...current(), op: 'replace', name, entries: [], baseline });
+    await expect(replace(old['book:' + name])).rejects.toThrow(/重读/);
+    await expect(replace()).rejects.toThrow(/基线/);
+    await expect(replace(helperVersions(studio, ref)['book:' + name])).resolves.toMatchObject({ stored: true });
+  }
+  studio.deleteLorebook(book);
+  const replacement = studio.importLorebook({ name: book.name, json: '{}' });
+  await expect(studio.helperWorldbook({ ...current(), op: 'replace', name: book.name, entries: [],
+    baseline: old['book:' + book.name] })).rejects.toThrow(/重读/);
+  expect(studio.getLorebook(replacement).id).not.toBe(book.id);
+});
+
+it('guards preset parts, regex groups and variable scopes independently across playthroughs', async () => {
+  const { studio, ref } = await helperStory({ directWrite: true });
+  const preset = studio.importPreset({ name: 'P', json: '{"main_prompt":"test"}' });
+  const { script } = studio.saveHelper({ name: 'test', content: '// test', enabled: true });
+  const a = studio.configure({ ...ref, presetId: preset.id });
+  const b = studio.get(studio.branch({ ...a, fromFloor: 0 }).story);
+  const versions = helperVersions(studio, a);
+  for (const [scope, scopeId] of [['global'], ['character', a.cardId], ['script', script.id],
+    ['extension', 'x'], ['extension', 'y'], ['preset']]) {
+    const key = ['script', 'extension'].includes(scope) ? scope + ':' + scopeId : scope;
+    const params = { scope, scopeId, value: { n: 1 }, baseline: versions[key] };
+    const receipt: any = studio.helperStore({ ...b, ...params });
+    expect(() => studio.helperStore({ ...a, ...params })).toThrow(/重读/);
+    studio.helperStore({ ...b, ...params, baseline: receipt.version, value: { n: 2 } });
+  }
+  const replace = { op: 'replace', name: 'in_use', baseline: versions['preset:P'], preset: { settings: { temperature: 1 } } };
+  studio.helperPreset({ ...b, ...replace });
+  expect(() => studio.helperPreset({ ...a, ...replace })).toThrow(/重读/);
+  const regexes = [{ script_name: 'rule', find_regex: '/a/g', replace_string: 'b', enabled: true,
+    source: { ai_output: true }, destination: { display: true } }];
+  for (const type of ['global', 'preset']) {
+    const params = { op: 'regex', type, regexes, baseline: versions['regex:' + type] };
+    await studio.helperLibrary({ ...b, ...params });
+    await expect(studio.helperLibrary({ ...a, ...params, regexes: [] })).rejects.toThrow(/重读/);
+  }
+  const latest = helperVersions(studio, a);
+  studio.toggleRegex({ id: studio.data.regexScripts[0].id, disabled: true });
+  await expect(studio.helperLibrary({ ...a, op: 'regex', type: 'global', regexes: [],
+    baseline: latest['regex:global'] })).rejects.toThrow(/重读/);
+  const afterToggle = helperVersions(studio, a);
+  studio.importRegex({ json: JSON.stringify(regexes) });
+  await expect(studio.helperLibrary({ ...a, op: 'regex', type: 'global', regexes: [],
+    baseline: afterToggle['regex:global'] })).rejects.toThrow(/重读/);
+  studio.deletePreset(preset);
+  studio.importPreset({ name: 'P', json: '{"main_prompt":"test"}' });
+  expect(() => studio.helperPreset({ ...studio.get(a), ...replace, name: 'P' })).toThrow(/重读/);
 });

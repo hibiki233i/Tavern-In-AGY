@@ -1075,8 +1075,64 @@ function randomToken() {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-// The frame's own fields never reach the backend as the story's id, revision or review mark.
-export const frameFields = (p) => { const { id, revision, reviewed, ...rest } = objOf(p); return rest; };
+// Capture before confirmation or serialization. Only the reader sees the chunk's
+// versions. A receipt advances just the corresponding snapshot of the caller.
+export function resourceWrite(slot, method, p) {
+  const versions = slot.versions;
+  const preset = method === 'preset';
+  const book = method === 'worldbook';
+  const chat = method === 'library' && p.op === 'chatBook' && p.create === true;
+  let key;
+  if (book && p.op !== 'bind') key = 'book:' + p.name;
+  if (preset && p.op !== 'load') key = 'preset:' + (p.name === 'in_use' || p.name == null ? slot.presetName : p.name);
+  if (method === 'library' && p.op === 'regex') key = 'regex:' + p.type;
+  if (method === 'store') {
+    const scope = str(p.scope);
+    if (['global', 'character', 'preset'].includes(scope)) key = scope;
+    if (['script', 'extension'].includes(scope)) key = scope + ':' + str(p.scopeId);
+  }
+  if (!key && !chat) return {};
+  const creating = (book || preset) && p.op === 'create';
+  const version = versions?.get(key);
+  const blind = book && p.op === 'append' && !version;
+  if (blind) return {};
+  if (!versions && !creating && !chat) throw Error('缺少资源版本，请更新后端并重新加载助手。');
+  if (!version && !creating && !chat && method !== 'store') throw Error('请允许读取当前资源并重新加载助手。');
+  const active = key === 'preset:' + slot.presetName;
+  const parts = () => active ? [versions.get('preset'), versions.get('regex:preset')]
+    : [versions.get('vars:' + key), versions.get('rules:' + key)];
+  const baseline = preset && p.op === 'delete' ? [version, ...parts()].join('.') : version;
+  return {
+    baseline: creating ? undefined : baseline,
+    accept(result) {
+      if (!versions || (!result?.stored && !chat)) return;
+      if (chat) {
+        if (result?.created && result.version) versions.set('book:' + result.name, result.version);
+        return;
+      }
+      if ((book || preset) && p.op === 'delete') { versions.delete(key); return; }
+      if (preset && p.op === 'create' && result.versions) {
+        const target = 'preset:' + result.name;
+        versions.set(target, result.versions.body);
+        versions.set('vars:' + target, result.versions.variables);
+        versions.set('rules:' + target, result.versions.regex);
+      } else if (preset && p.op === 'rename') {
+        const target = 'preset:' + result.name;
+        const [vars, rules] = parts();
+        versions.delete(key);
+        if (active) slot.presetName = result.name;
+        else {
+          versions.set('vars:' + target, vars);
+          versions.set('rules:' + target, rules);
+        }
+        versions.set(target, result.version);
+      } else if (result.version) versions.set(creating ? 'book:' + result.name : key, result.version);
+    },
+  };
+}
+
+// Never forward a frame's claims about the story, review or snapshot.
+export const frameFields = (p) => { const { id, revision, reviewed, baseline, versions, version, ...rest } = objOf(p); return rest; };
 
 // The script library as the backend will store it: folders flattened, every script in full.
 export function scriptReview(items) {
@@ -2336,11 +2392,19 @@ export function mount(container, api, context) {
       ? { ...owner.variables, jsonKeys: list(story.helperJsonKeys) } : null;
   }
 
+  function floorVersions() {
+    const versions = (resident ?? passive)?.versions;
+    // A later broadcast may cross an already queued write. Only pair versions
+    // with the initial snapshot, never silently rebase another frame's draft.
+    return versions && new Map([...versions].filter(([key]) => /^(global$|character$|script:|extension:)/.test(key)));
+  }
+
   function sendFloorVariables(token, slot) {
     const story = state.story;
     if (!story || slot.resident || !slot.loaded || slot.variableKey !== variableKey(story)) return;
     const vars = floorVariables(story);
     if (!vars) return;
+    slot.versions ??= floorVersions();
     const send = (key, value) => postFrame(sandboxFrames.get(token), token, 'ts:vars', { key, value });
     for (const name of ['global', 'character']) if (vars[name]) send(name, vars[name]);
     for (const name of ['message', 'script', 'extension'])
@@ -2420,8 +2484,10 @@ export function mount(container, api, context) {
       if (!chunk.length || chunk.length > 192 * 1024 || offset + chunk.length > bytes.length) throw Error('助手分片损坏。');
       for (let i = 0; i < chunk.length; i++) bytes[offset++] = chunk.charCodeAt(i);
     } while (offset < bytes.length);
-    const { scripts, ...resources } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    const { scripts, versions, ...resources } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
     if (scripts.length !== story.helperScriptSummary.enabledCount) throw Error('助手清单已更新。');
+    if (versions) slot.versions = new Map(Object.entries(versions));
+    slot.presetName = resources.preset?.name;
     const variables = objOf(resources.variables);
     // With scripts off, only restore this playthrough's message data to its plates.
     slot.variables = slot === passive ? { message: variables.message } : variables;
@@ -2905,6 +2971,7 @@ export function mount(container, api, context) {
     const story = state.story;
     if (!slot || slot.token !== token || !currentHelper(slot)) throw Error('助手帧已失效。');
     const access = accessOf(story);
+    const write = resourceWrite(slot, method, p);
     switch (method) {
       case 'emit':
         if (typeof p.name === 'string' && p.name.length <= 200) broadcastHelpers('ts:event', { name: p.name, args: list(p.args) }, token);
@@ -2977,7 +3044,7 @@ export function mount(container, api, context) {
         }
         const extra = reviewing ? { reviewed: true } : {};
         const owner = resident ?? passive;
-        const saved = await helperSave('helper.store', { scope, scopeId: p.scopeId, messageId: p.messageId, value: p.value, ...extra }, slot, () => {
+        const saved = await helperSave('helper.store', { scope, scopeId: p.scopeId, messageId: p.messageId, value: p.value, ...extra, baseline: write.baseline }, slot, () => {
           if ((!library && scope !== 'message') || owner !== (resident ?? passive) || bridgeFrames.get(token) !== slot) return;
           const key = scope === 'message' ? `message:${intOf(p.messageId, -1)}`
             : scope === 'script' || scope === 'extension' ? `${scope}:${str(p.scopeId)}` : scope;
@@ -2992,6 +3059,7 @@ export function mount(container, api, context) {
           else (owner.pendingVariables ??= []).push(update);
           broadcastHelpers('ts:vars', { key, value }, token);
         }, reviewing ? story.revision : undefined);
+        write.accept?.(saved);
         return reviewing ? { revision: viewIn(saved)?.revision ?? story.revision } : true;
       }
       case 'messages': {
@@ -3009,7 +3077,8 @@ export function mount(container, api, context) {
             return { name: entry.name, enabled: entry.enabled, strategy: { type: strategy.type, keys: strategy.keys, keys_secondary: strategy.keys_secondary },
               position: entry.position, content: entry.content };
           }), null, 2));
-        const result = await helperSave('helper.worldbook', { ...frameFields(p), ...extra }, slot);
+        const result = await helperSave('helper.worldbook', { ...frameFields(p), ...extra, baseline: write.baseline }, slot);
+        write.accept?.(result);
         if (op === 'append') return { uids: list(result?.uids) };
         return true;
       }
@@ -3019,7 +3088,8 @@ export function mount(container, api, context) {
           : op === 'rename' ? `把预设「${str(p.name)}」改名为「${str(p.newName)}」`
           : `${op === 'create' ? '新建' : '改写'}预设「${str(p.name)}」`;
         const extra = await reviewedUnless(token, title, JSON.stringify(p.preset ?? { name: p.name }, null, 2));
-        await helperSave('helper.preset', { ...frameFields(p), ...extra }, slot);
+        const result = await helperSave('helper.preset', { ...frameFields(p), ...extra, baseline: write.baseline }, slot);
+        write.accept?.(result);
         return true;
       }
       case 'library': {
@@ -3052,7 +3122,8 @@ export function mount(container, api, context) {
         if (op === 'scripts' && [...detail].length > REVIEW_CHARS) throw Error('脚本内容太长，无法完整显示供确认，改动没有保存。');
         const extra = op === 'scripts' ? (await helperConfirm(token, titles[op], detail), { reviewed: true })
           : await reviewedUnless(token, titles[op], detail);
-        const result = await helperSave('helper.library', { ...fields, ...extra }, slot);
+        const result = await helperSave('helper.library', { ...fields, ...extra, baseline: write.baseline }, slot);
+        write.accept?.(result);
         return { stored: true, ...(op === 'chatBook' && { created: result?.created === true }),
           ...(typeof objOf(result).name === 'string' && { name: result.name }) };
       }
@@ -6327,7 +6398,8 @@ export function mount(container, api, context) {
     frame.style.height = `${sandboxHeights.get(sizeKey) ?? SANDBOX_START}px`;
     sandboxFrames.set(token, frame);
     if (bridge) {
-      const slot = { token, storyId: bridge.story.id, variableKey: variableKey(bridge.story), floorIndex };
+      const slot = { token, storyId: bridge.story.id, variableKey: variableKey(bridge.story), floorIndex,
+        versions: floorVariables(bridge.story) ? floorVersions() : undefined };
       bridgeFrames.set(token, slot);
       // Both the resource fetch and the nested sandbox load can finish first.
       frame.addEventListener('load', () => {

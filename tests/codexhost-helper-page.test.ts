@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dynamicImports, frameFields, networkHosts, sandboxPolicy, scriptReview } from '../src/codexhost/page.mjs';
+import { dynamicImports, frameFields, resourceWrite, networkHosts, sandboxPolicy, scriptReview } from '../src/codexhost/page.mjs';
 
 describe('CodexHost helper page sandbox options', () => {
   it('rewrites https module imports into awaited imports and leaves everything else alone', () => {
@@ -35,8 +35,22 @@ describe('CodexHost helper page sandbox options', () => {
   });
 
   it('drops the fields a frame could use to pose as another story or as a reviewed write', () => {
-    expect(frameFields({ id: 'other', revision: 9, reviewed: true, op: 'scripts', name: 'x' })).toEqual({ op: 'scripts', name: 'x' });
+    expect(frameFields({ id: 'other', revision: 9, reviewed: true, baseline: 'fake', version: 'fake', versions: {}, op: 'scripts', name: 'x' })).toEqual({ op: 'scripts', name: 'x' });
     expect(frameFields(null)).toEqual({});
+  });
+
+  it('fails closed on old chunks and advances only the acknowledged preset component', () => {
+    expect(() => resourceWrite({}, 'worldbook', { op: 'replace', name: 'x' })).toThrow(/更新后端/);
+    expect(resourceWrite({}, 'worldbook', { op: 'append', name: 'x' })).toEqual({});
+    expect(() => resourceWrite({}, 'store', { scope: ' global ' })).toThrow(/更新后端/);
+    const slot = { presetName: 'P', versions: new Map([['preset:P', 'a'], ['preset', 'b'], ['regex:preset', 'c']]) };
+    const remove = () => resourceWrite(slot, 'preset', { op: 'delete', name: 'P' });
+    const pending = remove();
+    resourceWrite(slot, 'store', { scope: 'preset' }).accept({ stored: true, version: 'd' });
+    expect(pending.baseline).toBe('a.b.c');
+    expect(remove().baseline).toBe('a.d.c');
+    resourceWrite(slot, 'preset', { op: 'replace', name: 'in_use' }).accept({ stored: true, version: 'e' });
+    expect(remove().baseline).toBe('e.d.c');
   });
 
   it('shows every script the backend will store, folders flattened, with buttons, data keys and full code', () => {

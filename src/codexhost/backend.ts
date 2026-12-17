@@ -442,6 +442,22 @@ function helperSummary({ id, name, enabled, info, content }: TavernHelperScript)
 
 const bridged = (s: Story) => s.richDisplayEnabled && s.richBridgeEnabled;
 
+type SnapshotWrite = { baseline?: unknown };
+function checkBaseline(p: SnapshotWrite, current: string) {
+  if (p.baseline !== current) throw Error('资源已变更或缺少读取基线，请重新加载助手并重读后再保存。');
+}
+const bookVersion = (book: Lorebook, owner = '') => helperDigest([owner, book]);
+const variableVersion = (scope: string, id: string, value: unknown) => helperDigest([scope, id, value]);
+const regexVersion = (owner: string, rules: unknown) => helperDigest([owner, rules ?? []]);
+const presetVars = (preset: Preset) => (preset.extensions?.tavern_helper as { variables?: unknown })?.variables ?? {};
+function presetVersions(preset: Preset) {
+  return {
+    body: helperDigest([preset.id, preset.name, preset.prompts, preset.samplingMeta, preset.tavernHelperScripts]),
+    variables: helperDigest([preset.id, presetVars(preset)]),
+    regex: regexVersion(preset.id, preset.regexScripts),
+  };
+}
+
 // Only the reader may request this projection. No library, binding, provider or task objects.
 function helperPackage(s: Story, data: Library, preset: Preset | null, expanded: boolean) {
   const { card } = s;
@@ -843,9 +859,31 @@ export class Studio {
   helperChunk(p: Revision & { key: string; offset: number; expanded?: boolean; digest?: string }) {
     const s = this.get(p);
     if (!s.richDisplayEnabled || !s.richBridgeEnabled || s.revision !== p.revision) throw Error('助手已关闭或周目已更新，请刷新。');
-    const bundle = helperPackage(s, this.data, resources(s, this.data).preset, p.expanded === true);
+    const { preset, books } = resources(s, this.data);
+    const bundle = helperPackage(s, this.data, preset, p.expanded === true);
+    const versions: Record<string, string> = {};
+    const vars = bundle.variables;
+    versions.global = variableVersion('global', '', vars.global);
+    versions.character = variableVersion('character', s.cardId, vars.character);
+    for (const { id, data } of bundle.scripts)
+      versions['script:' + id] = variableVersion('script', id, vars.script[id] ?? data ?? {});
+    for (const [id, value] of Object.entries(vars.extension))
+      versions['extension:' + id] = variableVersion('extension', id, value);
+    if (p.expanded === true) {
+      for (const book of books) versions['book:' + book.name] ??= bookVersion(book);
+      const embedded = s.embeddedLorebookEnabled && s.card.embeddedLorebook;
+      if (embedded) versions['book:' + embedded.name] = bookVersion(embedded, s.id);
+      versions['regex:global'] = regexVersion('global', this.data.regexScripts);
+      versions['regex:character'] = regexVersion(s.id, s.card.regexScripts);
+      if (preset) {
+        const v = presetVersions(preset);
+        versions['preset:' + preset.name] = v.body;
+        versions.preset = v.variables;
+        versions['regex:preset'] = v.regex;
+      }
+    }
     if (helperDigest(bundle.scripts) !== p.key) throw Error('脚本已更新，请刷新。');
-    const bytes = Buffer.from(JSON.stringify(bundle));
+    const bytes = Buffer.from(JSON.stringify({ ...bundle, versions }));
     const digest = createHash('sha256').update(bytes).digest('hex');
     const { offset } = p;
     if (!Number.isSafeInteger(offset) || offset < 0 || offset >= bytes.length || (offset && digest !== p.digest))
@@ -1313,16 +1351,26 @@ export class Studio {
     return s;
   }
   /** Variables in every scope a Tavern Helper script can write. Library scopes need no idle story. */
-  helperStore(p: Revision & { scope: string; scopeId?: unknown; messageId?: unknown; value: unknown; reviewed?: unknown }) {
+  helperStore(p: Revision & SnapshotWrite & { scope: string; scopeId?: unknown; messageId?: unknown; value: unknown; reviewed?: unknown }) {
     const library = ['global', 'character', 'script', 'extension'].includes(p.scope);
     if (library) {
       const s = this.get(p);
       if (!bridged(s)) throw Error('本故事没有启用酒馆助手。');
       if (p.scope === 'character' && p.scopeId !== s.cardId) throw Error('只能写入当前角色的变量。');
-      if (p.scope === 'script' && !helperPackage(s, this.data, resources(s, this.data).preset, false).scripts
-        .some(item => item.id === p.scopeId)) throw Error('脚本不存在或未启用。');
-      this.updateLibrary({ helperVariables: storeLibraryVariables(this.data.helperVariables, p.scope, p.scopeId, p.value) });
-      return { stored: true };
+      const script = p.scope === 'script' && helperPackage(s, this.data, resources(s, this.data).preset, false).scripts
+        .find(item => item.id === p.scopeId);
+      if (p.scope === 'script' && !script) throw Error('脚本不存在或未启用。');
+      const current = this.data.helperVariables;
+      const helperVariables = storeLibraryVariables(current, p.scope, p.scopeId, p.value);
+      const scope = p.scope as 'global' | 'character' | 'extension' | 'script';
+      const id = scope === 'global' ? '' : String(p.scopeId).trim();
+      const value = (store: typeof current) => (scope === 'global' ? store?.global : store?.[scope]?.[id])
+        ?? (script ? script.data : undefined) ?? {};
+      const old = value(current);
+      // Legacy callers may initialize an empty group, never overwrite an existing value.
+      if (p.baseline !== undefined || Object.keys(old).length) checkBaseline(p, variableVersion(scope, id, old));
+      this.updateLibrary({ helperVariables });
+      return { stored: true, version: variableVersion(scope, id, value(helperVariables)) };
     }
     if (p.scope === 'preset') {
       const s = this.helperWrite(p, false);
@@ -1330,8 +1378,9 @@ export class Studio {
       if (!preset) throw Error('本故事没有使用预设。');
       const variables = plainVariables(p.value, '预设变量');
       const helper = { ...(preset.extensions?.tavern_helper as Record<string, unknown> | undefined), variables };
-      this.savePreset(preset, { ...preset, extensions: { ...preset.extensions, tavern_helper: helper } });
-      return { stored: true };
+      if (p.baseline !== undefined || Object.keys(presetVars(preset)).length) checkBaseline(p, presetVersions(preset).variables);
+      const next = this.savePreset(preset, { ...preset, extensions: { ...preset.extensions, tavern_helper: helper } });
+      return { stored: true, version: presetVersions(next).variables };
     }
     const s = this.helperWrite(p);
     const value = plainVariables(p.value, '助手变量');
@@ -1387,7 +1436,7 @@ export class Studio {
     if (!book) throw Error('世界书不存在：' + name.slice(0, 80));
     return { embedded: false as const, book };
   }
-  async helperWorldbook(p: Revision & { op: string; name?: unknown; entries?: unknown; primary?: unknown;
+  async helperWorldbook(p: Revision & SnapshotWrite & { op: string; name?: unknown; entries?: unknown; primary?: unknown;
     additional?: unknown; reviewed?: unknown }) {
     const entriesOf = (raw: unknown, old: Lorebook['entries']) => {
       if (!Array.isArray(raw) || raw.length > 5000) throw Error('世界书条目必须是不超过 5000 条的列表。');
@@ -1421,6 +1470,8 @@ export class Studio {
       const s = this.helperWrite(p, false);
       const { embedded, book } = this.helperBook(s, p.name);
       const append = p.op === 'append';
+      const blind = append && p.baseline === undefined;
+      if (!blind) checkBaseline(p, bookVersion(book, embedded ? s.id : ''));
       if (append && embedded && this.data.lorebooks.some(b => b.id === s.helperChatLorebookId && b.name === p.name))
         throw Error('聊天世界书与内置世界书同名，请先改名再追加。');
       const entries = entriesOf(p.entries, append ? [] : book.entries);
@@ -1428,12 +1479,13 @@ export class Studio {
         if (entries.length + book.entries.length > 5000) throw Error('世界书条目不能超过 5000 条。');
         const used = new Set(book.entries.map(e => String(e.uid)));
         for (const entry of entries) {
-          if (used.has(entry.uid)) entry.uid = randomUUID();
+          if (blind || used.has(entry.uid)) entry.uid = randomUUID();
           used.add(entry.uid);
         }
       }
       const next = { ...book, entries: append ? book.entries.concat(entries) : entries };
-      const result = { stored: true, ...(append && { uids: entries.map(e => e.uid) }) };
+      const result = { stored: true, ...(!blind && { version: bookVersion(next, embedded ? s.id : '') }),
+        ...(append && { uids: entries.map(e => e.uid) }) };
       checkSize(next, '世界书');
       if (embedded) return { ...result, view: await this.saveCard(this.helperWrite(p), { ...s.card, embeddedLorebook: next }) };
       this.updateLibrary({ lorebooks: this.data.lorebooks.map(b => b === book ? next : b) });
@@ -1448,18 +1500,19 @@ export class Studio {
       const next = { ...book, entries: entriesOf(p.entries ?? [], []) };
       checkSize(next, '世界书');
       this.updateLibrary({ lorebooks: [...this.data.lorebooks, next] });
-      return { stored: true };
+      return { stored: true, version: bookVersion(next), name };
     }
     if (p.op === 'delete') {
       const s = this.helperWrite(p, false);
       const { embedded, book } = this.helperBook(s, p.name);
       if (embedded) throw Error('角色卡内置世界书不能删除。');
+      checkBaseline(p, bookVersion(book));
       this.deleteLorebook({ id: book.id });
       return { stored: true };
     }
     throw Error('世界书操作无效。');
   }
-  helperPreset(p: Revision & { op: string; name?: unknown; newName?: unknown; preset?: unknown; reviewed?: unknown }) {
+  helperPreset(p: Revision & SnapshotWrite & { op: string; name?: unknown; newName?: unknown; preset?: unknown; reviewed?: unknown }) {
     const s = p.op === 'load' ? this.helperWrite(p) : this.helperWrite(p, false);
     const named = (name: unknown) => {
       const preset = name === 'in_use' ? resources(s, this.data).preset : this.data.presets.find(x => x.name === name);
@@ -1487,8 +1540,9 @@ export class Studio {
     };
     if (p.op === 'replace') {
       const preset = named(p.name ?? 'in_use');
-      this.savePreset(preset, build(p.preset, preset));
-      return { stored: true };
+      checkBaseline(p, presetVersions(preset).body);
+      const next = this.savePreset(preset, build(p.preset, preset));
+      return { stored: true, version: presetVersions(next).body };
     }
     if (p.op === 'create') {
       const name = typeof p.name === 'string' ? [...p.name.trim()].slice(0, 120).join('') : '';
@@ -1496,10 +1550,13 @@ export class Studio {
       const preset = { ...build(p.preset ?? { prompts: [] }), name };
       checkSize(preset, '预设');
       this.updateLibrary({ presets: [...this.data.presets, preset] });
-      return { stored: true };
+      return { stored: true, name, versions: presetVersions(preset) };
     }
     if (p.op === 'delete') {
-      this.deletePreset({ id: named(p.name).id });
+      const preset = named(p.name);
+      const { body, variables, regex } = presetVersions(preset);
+      checkBaseline(p, [body, variables, regex].join('.'));
+      this.deletePreset({ id: preset.id });
       return { stored: true };
     }
     if (p.op === 'load') return this.configure({ id: s.id, revision: s.revision, presetId: named(p.name).id });
@@ -1507,14 +1564,15 @@ export class Studio {
       const preset = named(p.name);
       const name = typeof p.newName === 'string' ? [...p.newName.trim()].slice(0, 120).join('') : '';
       if (!name || name === 'in_use' || this.data.presets.some(x => x !== preset && x.name === name)) throw Error('预设名无效或已存在。');
-      this.savePreset(preset, { ...preset, name });
-      return { stored: true };
+      checkBaseline(p, presetVersions(preset).body);
+      const next = this.savePreset(preset, { ...preset, name });
+      return { stored: true, version: presetVersions(next).body, name };
     }
     throw Error('预设操作无效。');
   }
   /** Tavern Helper writes beyond one story's messages and variables: the chat and global worldbooks, regexes,
    *  the current character, personas, script trees and raw imports. Checked like the other helper writes. */
-  async helperLibrary(p: Revision & { op: string; reviewed?: unknown } & Record<string, unknown>) {
+  async helperLibrary(p: Revision & SnapshotWrite & { op: string; reviewed?: unknown } & Record<string, unknown>) {
     const text = (value: unknown, label: string, max = 120) => {
       const out = typeof value === 'string' ? [...value.trim()].slice(0, max).join('') : '';
       if (!out) throw Error('请提供' + label + '。');
@@ -1553,7 +1611,7 @@ export class Studio {
           }
           throw error;
         }
-        return { name: book?.name ?? null, created: p.create === true, view: this.view(story) };
+        return { name: book?.name ?? null, created: p.create === true, ...(p.create === true && book && { version: bookVersion(book) }), view: this.view(story) };
       }
       case 'globalBooks': {
         this.helperWrite(p, false);
@@ -1590,19 +1648,22 @@ export class Studio {
         });
         if (p.type === 'global') {
           this.helperWrite(p, false);
+          checkBaseline(p, regexVersion('global', this.data.regexScripts));
           this.saveRegexLibrary(rules);
-          return { stored: true };
+          return { stored: true, version: regexVersion('global', rules) };
         }
         if (p.type === 'preset') {
           const s = this.helperWrite(p, false);
           const preset = resources(s, this.data).preset;
           if (!preset) throw Error('本故事没有使用预设。');
+          checkBaseline(p, regexVersion(preset.id, preset.regexScripts));
           this.savePreset(preset, { ...preset, regexScripts: rules });
-          return { stored: true };
+          return { stored: true, version: regexVersion(preset.id, rules) };
         }
         if (p.type !== 'character') throw Error('正则类型无效。');
         const s = this.helperWrite(p);
-        return { stored: true, view: await this.saveCard(s, { ...s.card, regexScripts: rules }) };
+        checkBaseline(p, regexVersion(s.id, s.card.regexScripts));
+        return { stored: true, version: regexVersion(s.id, rules), view: await this.saveCard(s, { ...s.card, regexScripts: rules }) };
       }
       case 'character': {
         // The current character only: SillyTavern's other characters are other stories here.
