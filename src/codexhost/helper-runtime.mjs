@@ -2,6 +2,9 @@
 import jquery from 'jquery';
 import lodash from 'lodash';
 import { z } from 'zod4';
+// MVU's ES module expects these globals at evaluation time, before DOMContentLoaded.
+import * as Vue from 'vue';
+import * as YAML from 'yaml';
 import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES, IFRAME_EVENT_TYPES } from '../ui/st-context.ts';
 import { evaluateMacros } from '../core/macro-engine.ts';
 import { applyMvuUpdates } from '../core/mvu-engine.ts';
@@ -204,6 +207,32 @@ export function startHelper(initial, resources, scripts, resident = true) {
   let messageEpoch = 0;
   const scopes = new Map();
   const flushes = new Map();
+  // The chat rows exposed below are snapshots. saveChat waits for writes made
+  // through the helper APIs, never writes a reconstructed chat over the archive.
+  const chatSaves = new Set();
+  function trackChatSave(promise) {
+    chatSaves.add(promise);
+    const done = () => chatSaves.delete(promise);
+    promise.then(done, done);
+    return promise;
+  }
+  async function saveChat() {
+    const pending = [...chatSaves];
+    for (const [key, item] of flushes) {
+      if (key !== 'chat' && !key.startsWith('message:')) continue;
+      clearTimeout(item.timer);
+      pending.push(item.flush());
+    }
+    for (const [key, item] of reviews) {
+      if (!key.startsWith('message:')) continue;
+      clearTimeout(item.timer);
+      item.ready = true;
+      item.receipt ??= new Promise((resolve, reject) => { item.resolve = resolve; item.reject = reject; });
+      pending.push(item.receipt);
+    }
+    void drainReviews();
+    await Promise.all(pending);
+  }
   function save(key, value = readScope(key), revision, sourceRevision = s.revision) {
     const at = key.indexOf(':');
     const scope = at < 0 ? key : key.slice(0, at), rest = at < 0 ? undefined : key.slice(at + 1);
@@ -211,7 +240,8 @@ export function startHelper(initial, resources, scripts, resident = true) {
     if (scope === 'character') params.scopeId = s.cardId;
     else if (scope === 'script' || scope === 'extension') params.scopeId = rest;
     else if (scope === 'message') params.messageId = Number(rest);
-    return rpc('store', params, 130000, revision ?? sourceRevision);
+    const write = rpc('store', params, 130000, revision ?? sourceRevision);
+    return scope === 'message' || scope === 'chat' ? trackChatSave(write) : write;
   }
   // The reader has one confirmation panel. Snapshot each replacement before
   // showing it, and advance queued revisions only on our own acknowledged save.
@@ -228,12 +258,13 @@ export function startHelper(initial, resources, scripts, resident = true) {
         reviewing = item;
         try {
           const result = await save(key, value, revision);
+          item.resolve?.();
           if (Number.isSafeInteger(result?.revision)) {
             for (const queued of reviews.values()) {
               if (queued.revision === revision) queued.revision = result.revision;
             }
           }
-        } catch (error) { report(error); }
+        } catch (error) { item.reject?.(error); report(error); }
       }
     } finally { reviewing = undefined; }
   }
@@ -241,6 +272,7 @@ export function startHelper(initial, resources, scripts, resident = true) {
     const item = reviews.get(key) ?? flushes.get(key);
     if (item) {
       clearTimeout(item.timer);
+      item.reject?.(Error('周目或变量已更新，待保存的修改已取消。'));
       reviews.delete(key);
       flushes.delete(key);
       report('周目或变量已更新，待保存的修改已取消。');
@@ -269,6 +301,7 @@ export function startHelper(initial, resources, scripts, resident = true) {
       const queued = reviews.get(key);
       if (queued && queued.revision === s.revision && same(queued.value, value)) return;
       clearTimeout(queued?.timer);
+      queued?.reject?.(Error('变量已被更新的修改替代。'));
       if (reviewing?.key === key && same(reviewing.value, value)) {
         reviews.delete(key);
         return;
@@ -281,11 +314,12 @@ export function startHelper(initial, resources, scripts, resident = true) {
     if (!isLibraryKey(key) && key !== 'chat' && key !== 'preset' && !key.startsWith('message:')) return;
     clearTimeout(flushes.get(key)?.timer);
     const value = readScope(key), revision = s.revision;
-    const timer = setTimeout(() => {
+    const flush = () => {
       flushes.delete(key);
-      save(key, value, undefined, revision).catch(report);
-    }, 200);
-    flushes.set(key, { timer });
+      return save(key, value, undefined, revision);
+    };
+    const timer = setTimeout(() => flush().catch(report), 200);
+    flushes.set(key, { timer, flush });
   }
   function chatValue() {
     const keys = new Set(Array.isArray(s.jsonKeys) ? s.jsonKeys : []);
@@ -331,7 +365,7 @@ export function startHelper(initial, resources, scripts, resident = true) {
   }
 
   // ---------- messages: each change becomes floors on the reader's side, reviewed unless direct writes are on
-  const messageChange = change => rpc('messages', { change });
+  const messageChange = change => trackChatSave(rpc('messages', { change }));
   async function setChatMessages(rows) {
     if (!Array.isArray(rows) || !rows.length) throw TypeError('需要消息列表。');
     const row = rows[0];
@@ -1256,7 +1290,7 @@ export function startHelper(initial, resources, scripts, resident = true) {
   }
 
   const context = {
-    ...tools,
+    ...tools, saveChat,
     eventTypes: ST_EVENT_TYPES, eventSource: events, getCurrentChatId: () => s.storyId,
     get chatId() { return s.storyId; }, get characterId() { return s.cardId; },
     get name1() { return s.userName; }, get name2() { return s.charName; },
@@ -1352,13 +1386,13 @@ export function startHelper(initial, resources, scripts, resident = true) {
   // Keep the legacy bridge's synchronous request API separate from the richer helper namespace.
   Object.assign(window, api, { TavernHelper: api, SillyTavern: context, getContext: context.getContext,
     Mvu, EjsTemplate, default_preset: defaultPreset(), placeholder_prompt_default_order: extras.builtin_prompt_default_order,
-    _: lodash, z, $: jquery, jQuery: jquery, tavern_events: ST_EVENT_TYPES, iframe_events: IFRAME_EVENT_TYPES,
+    _: lodash, z, Vue, YAML, $: jquery, jQuery: jquery, tavern_events: ST_EVENT_TYPES, iframe_events: IFRAME_EVENT_TYPES,
     toastr: { info: report, warning: report, error: report, success: report } });
   if (scripts.length || access().hostDom) {
     // Opaque frames cannot access the real parent DOM. Scripts expecting a
     // document on their parent see this stage's document and libraries only.
     const localParent = { document, SillyTavern: context, TavernHelper: api, getContext: context.getContext,
-      postMessage: shell.postMessage.bind(shell), $: jquery, jQuery: jquery, _: lodash, z, toastr: window.toastr };
+      postMessage: shell.postMessage.bind(shell), $: jquery, jQuery: jquery, _: lodash, z, Vue, YAML, toastr: window.toastr };
     try { Object.defineProperty(window, 'parent', { value: localParent, configurable: true }); } catch {}
   }
   window.__tsScope = index => {

@@ -161,7 +161,10 @@ export async function buildHostExtension({
       if (name === 'page.mjs' && fs.readFileSync(file, 'utf8').includes(marker)) {
         // Keep all third-party globals in the opaque frame and the Host package at six files.
         const runtime = await build({ entryPoints: [requireFile(sourceDir, 'helper-runtime.mjs')],
-          bundle: true, platform: 'browser', target: 'es2022', format: 'iife', minify: true, write: false });
+          bundle: true, platform: 'browser', target: 'es2022', format: 'iife', minify: true, write: false,
+          // Keep Vue's runtime-only bundler entry. Templates must be precompiled under the card CSP.
+          define: { __VUE_OPTIONS_API__: 'true', __VUE_PROD_DEVTOOLS__: 'false',
+            __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false' } });
         const source = JSON.stringify(runtime.outputFiles[0].text);
         const contents = fs.readFileSync(file, 'utf8').replace(marker, () => source);
         await build({ stdin: { contents, resolveDir: sourceDir, sourcefile: name },

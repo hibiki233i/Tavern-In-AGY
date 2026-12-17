@@ -43,6 +43,7 @@ git log --left-right --oneline main...origin/main
 
 ## 同步记录
 
+- Host v0.10.4（基于 918926e）在助手沙箱加载外部模块前提供 Vue 3 运行时与 YAML，通过现有写入队列支持 SillyTavern.saveChat，修复 MVU 启动报错。浏览器回归见 tests/host-browser.mjs。AGY 保持 v0.10.0，本次未合并 upstream/main。
 - Host v0.10.3（基于 c28f902）支持按周目单独授权 HTTPS 图片域名，修复单独头像标签和同一行多条模块导入的兼容性，区分资源拦截和加载失败。验证入口见 tests/host-browser.mjs、tests/codexhost-helper-page.test.ts 和 tests/codexhost-helper-runtime.test.ts。AGY 保持 v0.10.0，本次未合并 upstream/main。
 - Host v0.10.2（基于 958664a）修复聊天变量类型往返和人设编辑，增加共享资源冲突检查、分片快照复用及确认队列失效处理。阅读器协议见 src/codexhost/helper-protocol.mjs。运行 npm run test:host:browser 可在 Chrome 中验证双层沙箱、主页面和侧栏交互。AGY 保持 v0.10.0，本次未合并 upstream/main。
 - Host v0.10.1（基于 9eb675b）分三批修复酒馆助手。第一批隔离跨卡变量，保护消息移动、世界书追加和候选往返。第二批校验人设回执、常驻助手授权和生成结果归属。第三批加入变量确认队列，隔离新周目和剧情分支的聊天世界书及消息变量。验证入口见 tests/codexhost-build.test.ts、tests/codexhost-helper-runtime.test.ts 和 tests/codexhost.test.ts。AGY 保持 v0.10.0，本次未合并 upstream/main。

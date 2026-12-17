@@ -370,3 +370,38 @@ test('a failed request to an allowed image host is distinct from CSP denial',asy
   await notice.filter({hasText:'加载失败'}).waitFor();
   assert.doesNotMatch(await notice.innerText(), /安全策略拦截|SECRET|missing/);
 });
+
+test('MVU dependencies are available to an imported ES module before startup and stay in the card frame', async t=>{
+  const scripts = [{id:'mvu',name:'MVU',enabled:true,content:"import 'https://assets.example/mvu.js';"}];
+  const data = {name:'响应式状态',first_mes:'hi',extensions:{tavern_helper:{scripts}}};
+  const story = await rpc['story.configure']({...await rpc.create({json:JSON.stringify({data})}),
+    richDisplayEnabled:true,richBridgeEnabled:true,helperAccess:{network:true,networkHosts:['assets.example']}});
+  const requests = [];
+  const r = await reader(t,story,false,route=>{
+    requests.push(route.request().url());
+    return route.fulfill({contentType:'text/javascript',headers:{'Access-Control-Allow-Origin':'*'},body:`
+      const { createApp, h, ref, nextTick, computed } = Vue;
+      const save = _.debounce(SillyTavern.saveChat, 1000);
+      save();
+      await save.flush();
+      const count = ref(z.number().parse(YAML.parseDocument('score: 41').get('score')));
+      const label = computed(() => YAML.parse(YAML.stringify({ score: count.value })).score);
+      const node = document.createElement('div');
+      document.body.append(node);
+      createApp({ render: () => h('span', 'score=' + label.value) }).mount(node);
+      count.value++;
+      await nextTick();
+      document.querySelector('output').textContent = Vue.version.split('.')[0] + ':' + node.textContent;
+    `});
+  });
+  await r.panel.locator('summary').filter({hasText:'已载入'}).click();
+  const shell = r.panel.frameLocator('iframe');
+  const inner = shell.frameLocator('iframe');
+  const out = inner.locator('output');
+  await out.filter({hasText:/./}).waitFor({state:'attached'});
+  assert.equal(await out.textContent(),'3:score=42');
+  assert.deepEqual(requests,['https://assets.example/mvu.js']);
+  assert.equal(await r.page.evaluate(()=>('Vue' in window || 'YAML' in window)),false);
+  assert.equal(await shell.locator('body').evaluate(()=>('Vue' in window || 'YAML' in window)),false);
+  assert.doesNotMatch(await inner.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content'),/unsafe-eval/);
+});
