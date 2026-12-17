@@ -15,6 +15,15 @@ let origin, browser;
 const html = `<!doctype html><meta charset=utf-8><link rel=stylesheet href="/reader.css">
 <style>body{margin:0}main{height:100vh}</style><main></main><script type=module>
 const api = {backend:{async invoke(method, params){
+  // Host validates before transport. JSON.stringify alone silently drops undefined properties.
+  if (params !== undefined) JSON.stringify(params, (key, value) => {
+    if (value === undefined) {
+      const message = 'Undefined RPC parameter: ' + method + '.' + key;
+      console.error(message);
+      throw Error(message);
+    }
+    return value;
+  });
   const response = await fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({method,params})});
   const {error,value} = await response.json();
@@ -117,6 +126,8 @@ eventOnButton('生成',async()=>{
   catch(error){show(String(error))}
 });
 eventOnButton('停止',()=>stopGenerationById('demo'));
+eventOnButton('初始化',()=>replaceVariables({enabled:false,level:0,items:[null]}, {type:'global'}));
+eventOnButton('读全局',()=>show(getVariables({type:'global'})));
 eventOnButton('草稿',()=>replaceVariables({ticket:[7,true]},chat));
 eventOnButton('读取',()=>show(getVariables(chat)));
 eventOnButton('替换',async()=>{
@@ -132,7 +143,7 @@ eventOnButton('查书',async()=>show((await getWorldbook('shared')).map(e=>e.con
 `;
 async function card(name, lorebookIds = []) {
   const script = {id:'contract',name:'测试',enabled:true,content,button:{enabled:true,
-    buttons:['草稿','读取','替换','追加','并发','查书','人设','规则','资源','移动','消息','生成','停止'].map(name=>({name,visible:true}))}};
+    buttons:['草稿','读取','替换','追加','并发','查书','人设','规则','资源','移动','消息','生成','停止','初始化','读全局'].map(name=>({name,visible:true}))}};
   const data = {name,first_mes:'hi',extensions:{tavern_helper:{scripts:[script]}}};
   return rpc['story.configure']({...await rpc.create({json:JSON.stringify({data})}),lorebookIds,
     richDisplayEnabled:true,richBridgeEnabled:true});
@@ -146,6 +157,7 @@ async function reader(t, story, sidebar=false, intercept) {
     assert.deepEqual(errors, []);
   });
   page.setDefaultTimeout(8000);
+  page.on('console', msg=>{if(msg.text().startsWith('Undefined RPC parameter:')) errors.push(msg.text())});
   page.on('pageerror', error=>errors.push(error.message));
   await page.route('**/*', route => route.request().url().startsWith(origin+'/') ? route.continue() : route.abort());
   if(intercept) await page.route('https://assets.example/**',intercept);
@@ -169,6 +181,24 @@ async function reader(t, story, sidebar=false, intercept) {
   const result = text=>inner.locator('output').filter({hasText:text}).waitFor({state:'attached'});
   return {page,panel,click,review,open,result};
 }
+
+test('MVU-style global initialization survives Host parameter validation and restart',async t=>{
+  const r = await reader(t,await card('全局变量'));
+  await r.open();
+  const stored = r.page.waitForResponse(res=>res.url()===origin+'/rpc' &&
+    res.request().postDataJSON().method==='helper.store');
+  await r.click('初始化');
+  assert.equal((await (await stored).json()).value.stored,true);
+  const {params} = calls.find(c=>c.method==='helper.store');
+  assert.equal(params.scope,'global');
+  assert.ok(params.baseline);
+  assert.ok(!('scopeId' in params) && !('messageId' in params));
+  await restartBackend();
+  await r.page.reload();
+  await r.open();
+  await r.click('读全局');
+  await r.result('{"enabled":false,"level":0,"items":[null]}');
+});
 
 test('reject and confirm typed chat variables across reloads',async t=>{
   const r = await reader(t,await card('甲'));

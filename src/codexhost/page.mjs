@@ -8,7 +8,7 @@ export { frameFields, resourceWrite };
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
-export const READER_VERSION = '0.10.4';
+export const READER_VERSION = '0.10.5';
 export function versionWarning(versions) {
   if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
   if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
@@ -2939,7 +2939,13 @@ export function mount(container, api, context) {
       const before = displayKey(story);
       bridgeBusy = true;
       try {
-        let { view: result, seq } = await call(method, { ...extra, id: story.id, revision: story.revision });
+        // Host validates before serialization. Omit only absent helper metadata,
+        // preserving message 0, actual baselines and the payload as supplied.
+        const params = { ...extra, id: story.id, revision: story.revision };
+        for (const key of ['scopeId', 'messageId', 'baseline']) {
+          if (params[key] === undefined) delete params[key];
+        }
+        let { view: result, seq } = await call(method, params);
         // Older backends only returned the persona id, even when a binding changed.
         if (method === 'helper.library' && extra.op === 'persona' && result?.stored && !result.view) {
           const fresh = await call('get', { id: story.id });
