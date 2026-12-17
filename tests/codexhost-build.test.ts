@@ -205,13 +205,13 @@ it.each(['js', 'mjs', 'cjs'])('accepts exactly 2 MiB of .%s and rejects one extr
   expect(() => validateHostPackage(outDir)).toThrow(/extra\..*2 MiB/);
 });
 
-it('isolates floor variables before assistant sync and keeps the chat book caller alive', async () => {
+async function runReaderProbe(script: string) {
   const { outDir } = fixture();
   await buildHostExtension({ outDir });
   // Exercise the packaged reader closure with its real RPCs, skipping only the visual DOM.
   const page = readFileSync(join(outDir, 'page.mjs'), 'utf8');
   writeFileSync(join(outDir, 'probe.mjs'), page.replace('  render();\n  void load();\n  return dispose;',
-    '  return { state, syncAssistant, startAssistant, sandboxFrame, helperDo, bridgeFrames, helperTitle, get proposal(){return proposal}, get resident(){return resident} };')
+    '  return { state, applyView, async refresh(){const r=await call("get",{id:state.story.id});applyView(r.view,r.seq)}, readBackground, helperGens, renderBody, prime(){bodyKey=bodySignature()}, syncAssistant, startAssistant, sandboxFrame, helperDo, bridgeFrames, helperTitle, get proposal(){return proposal}, get resident(){return resident} };')
     .replace('  function render() {', '  function render() { syncAssistant(); return;'));
   expect(runBackend(outDir, `
     import assert from 'node:assert/strict';
@@ -220,11 +220,22 @@ it('isolates floor variables before assistant sync and keeps the chat book calle
     const dataDir = process.env.CODEXHOST_DATA_DIR = resolve('../data');
     const rpc = {};
     await activate({ dataDir, handle(k, fn) { rpc[k] = fn; } });
-    const el = () => ({ style: { setProperty(){}, removeProperty(){} }, value: '', dataset: {},
+    const control = {disabled:false};
+    const el = () => ({ querySelectorAll(){return [control]}, style: { setProperty(){}, removeProperty(){} }, value: '', dataset: {},
       classList: { contains(){return false}, toggle(){} }, replaceChildren(){}, append(){},
       setAttribute(k,v){this[k]=v}, addEventListener(){} });
     const doc = { createElement: el, documentElement: el(), addEventListener(){},
       defaultView: { MutationObserver: class {observe(){}}, addEventListener(){}, clearTimeout, setTimeout } };
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    const callFrame = (panel, method, p, slot = panel.resident) =>
+      panel.helperDo(method, p, slot.token, panel.bridgeFrames.get(slot.token));
+    ${script}
+    console.log('true');
+  `)).toBe(true);
+}
+
+it('isolates floor variables before assistant sync and keeps the chat book caller alive', async () => {
+  await runReaderProbe(`
     let gate;
     const o = mount({ ...el(), ownerDocument: doc }, { backend: { async invoke(k,v) {
       const result = await rpc[k](v);
@@ -243,7 +254,6 @@ it('isolates floor variables before assistant sync and keeps the chat book calle
       o.state.story = story;
       return o.sandboxFrame('plate','<div>widget</div>',true,'test','b',{story,place:'open'}).srcdoc;
     };
-    const tick = () => new Promise(resolve => setImmediate(resolve));
     Object.assign(o.state,{ story:a, view:'reader', loading:false });
     o.syncAssistant();
     await tick();
@@ -287,6 +297,187 @@ it('isolates floor variables before assistant sync and keeps the chat book calle
     await tick();
     assert(!frame(b).includes('ONLY_A_629'));
     assert.equal(o.resident,null);
-    console.log('true');
-  `)).toBe(true);
+  `);
+});
+
+it('keeps persona receipts out of story state and checks the live resident on EJS and reload', async () => {
+  await runReaderProbe(`
+    await rpc['helper.save']({ name:'test', content:'//test', enabled:true });
+    const a = await rpc['story.configure']({
+      ...await rpc.create({json:JSON.stringify({name:'A',first_mes:'hi'})}),
+      richDisplayEnabled:true, richBridgeEnabled:true, helperAccess:{directWrite:true}
+    });
+    let receipt, legacy = false, malformed;
+    const o = mount({...el(),ownerDocument:doc},{backend:{async invoke(k,p){
+      if (malformed && k === 'helper.library') return malformed;
+      const answer = await rpc[k](p);
+      if (k === 'helper.library') {
+        receipt = answer;
+        if (legacy) return {stored:true,id:answer.id};
+      }
+      return answer;
+    }}});
+    Object.assign(o.state,{story:a,view:'reader',loading:false});
+    o.syncAssistant();
+    await tick();
+    const ejs = (slot = o.resident) => o.helperDo('ejs',{template:'<%= 2 + 3 %>'},slot.token,slot);
+    await assert.rejects(ejs(),/允许读取/);
+    o.startAssistant(true);
+    await tick();
+    const old = o.resident;
+    assert.equal(o.bridgeFrames.get(old.token),old);
+    assert.equal((await ejs()).text,'5');
+    o.sandboxFrame('plate','<div>widget</div>',true,'test','b',{story:a,place:'open'});
+    const floor = [...o.bridgeFrames.values()].find(x=>!x.resident);
+    await assert.rejects(ejs(floor),/允许读取/);
+    await assert.rejects(callFrame(o,'reload',{},floor),/常驻/);
+    await callFrame(o,'reload',{});
+    await new Promise(resolve=>setTimeout(resolve,10));
+    assert.notEqual(old.token,o.resident.token);
+    await assert.rejects(ejs(old),/失效/);
+    await assert.rejects(o.helperDo('reload',{},old.token,old),/失效/);
+    assert.equal((await ejs()).text,'5');
+    const granted = o.resident;
+    o.startAssistant(false);
+    await tick();
+    await assert.rejects(ejs(granted),/失效/);
+    await assert.rejects(ejs(),/允许读取/);
+    const persona = async fields => {
+      await callFrame(o,'library',{op:'persona',...fields});
+      await tick();
+      assert.equal(o.state.story.id,a.id);
+      assert.equal(o.state.story.cardId,a.cardId);
+      assert.equal(o.state.story.opening,a.opening);
+      assert.deepEqual(o.state.story.floors,a.floors);
+      assert.deepEqual(o.state.story,await rpc.sync({id:a.id}));
+    };
+    await persona({name:'Guest'});
+    const personaId = receipt.id;
+    assert(personaId && personaId !== a.id);
+    o.state.story = await rpc['story.configure']({id:a.id,revision:o.state.story.revision,personaId});
+    o.syncAssistant();
+    await tick();
+    await persona({personaId,name:'Renamed'});
+    assert.equal(o.state.story.player,'Renamed');
+    legacy = true;
+    await persona({personaId,description:'updated'});
+    legacy = false;
+    await persona({personaId,remove:true});
+    assert.equal(o.state.story.personaId,null);
+    await persona({name:'Next'});
+    const before = o.state.story;
+    for (const view of [{id:a.id},{...a,id:'wrong'}]) {
+      malformed = {stored:true,view};
+      await assert.rejects(callFrame(o,'library',{op:'persona',name:'bad'}),/视图无效/);
+      assert.equal(o.state.story,before);
+    }
+  `);
+});
+
+it('routes packaged generation results to the initiating mount and frame only', async () => {
+  await runReaderProbe(`
+    await rpc['helper.save']({name:'test',content:'//test',enabled:true});
+    const a = await rpc.create({json:JSON.stringify({name:'A',first_mes:'hi'})});
+    const studio = new Studio(dataDir,async()=>{throw Error('unexpected runner')},dataDir,
+      async()=>({content:[],structuredContent:{status:200,body:{choices:[{message:{content:'synthetic result'}}]}}}));
+    studio.saveExternalApi({settings:{enabled:true,url:'https://example.com/v1/chat/completions',model:'mock'},apiKey:'fake'});
+    studio.configure({...studio.get(a),richDisplayEnabled:true,richBridgeEnabled:true,
+      backgroundExecutor:'external_api',helperAccess:{generate:true}});
+    const view = () => studio.view(studio.get(a));
+    const received = [], claims = [];
+    let delayDispatch, delayClaim;
+    const listen = (panel,label) => panel.resident.frame.contentWindow = {postMessage(m){
+      if (m.type==='ts:gen-result') received.push([label,m.payload]);
+    }};
+    const open = async label => {
+      const panel = mount({...el(),ownerDocument:doc},{backend:{async invoke(k,p){
+        switch(k){
+          case 'get': return view();
+          case 'helper.chunk': return studio.helperChunk(p);
+          case 'helper.generate': {
+            const result = studio.view(await studio.helperGenerate(p));
+            assert(!JSON.stringify(result).includes(p.claim));
+            if (delayDispatch) await delayDispatch;
+            return result;
+          }
+          case 'bg.sync': return studio.syncBackground(p);
+          case 'bg.stop': return studio.view(await studio.stopBackground(p));
+          case 'helper.generateResult':
+            claims.push(label);
+            if (delayClaim) await delayClaim;
+            return studio.helperGenerateResult(p);
+          default: throw Error(k);
+        }
+      }}});
+      Object.assign(panel.state,{story:view(),view:'reader',loading:false});
+      panel.syncAssistant();
+      await tick();
+      listen(panel,label);
+      return panel;
+    };
+    const first = await open('requester'), second = await open('observer');
+    const generate = () => callFrame(first,'generate',{request:'req',messages:[{role:'user',content:'hi'}]});
+    const {key} = await generate();
+    second.applyView(view(),0);
+    assert.equal(await callFrame(second,'stopGenerate',{}),false);
+    await tick();
+    await second.readBackground();
+    assert.deepEqual(claims,[]);
+    for (const claim of [undefined,'0'.repeat(32)]) assert.throws(()=>studio.helperGenerateResult({id:a.id,key,claim}));
+    await first.readBackground();
+    await tick();
+    assert.deepEqual(claims,['requester']);
+    assert.deepEqual(received,[['requester',{request:'req',text:'synthetic result',error:undefined}]]);
+    await generate();
+    assert(await callFrame(first,'stopGenerate',{request:'req'}));
+    await tick();
+    assert.match(received[1][1].error,/停止/);
+    assert.equal(first.helperGens.size,0);
+    let release;
+    delayDispatch = new Promise(resolve=>{release=resolve});
+    const pending = generate();
+    await tick();
+    second.applyView(view(),1);
+    await second.readBackground();
+    await first.refresh();
+    release();
+    await pending;
+    assert(!first.state.story.backgroundJob);
+    await tick();
+    assert.equal(received[2][1].text,'synthetic result');
+    await generate();
+    first.startAssistant(false);
+    await tick();
+    listen(first,'replacement');
+    await first.readBackground();
+    await tick();
+    assert.equal(first.helperGens.size,0);
+    assert.equal(received.length,3);
+    assert.deepEqual(claims,['requester','requester']);
+    delayClaim = new Promise(resolve=>{release=resolve});
+    await generate();
+    await tick();
+    await first.readBackground();
+    first.startAssistant(false);
+    await tick();
+    listen(first,'replacement2');
+    release();
+    await tick();
+    assert.equal(received.length,3);
+    assert.equal(first.helperGens.size,0);
+    const plate = first.sandboxFrame('plate','<div>widget</div>',true,'test','b',{story:first.state.story,place:'open'});
+    const floor = [...first.bridgeFrames.values()].find(slot=>!slot.resident);
+    plate.contentWindow = {postMessage(m){if(m.type==='ts:gen-result') received.push(['floor',m.payload])}};
+    first.prime();
+    await callFrame(first,'generate',{request:'req',messages:[{role:'user',content:'hi'}]},floor);
+    assert.equal(first.renderBody(),false);
+    assert(control.disabled);
+    assert.equal(await callFrame(first,'stopGenerate',{}),false);
+    await tick();
+    await first.readBackground();
+    await tick();
+    assert.equal(first.renderBody(),false);
+    assert(!control.disabled);
+    assert.deepEqual(received[3],['floor',{request:'req',text:'synthetic result',error:undefined}]);
+  `);
 });

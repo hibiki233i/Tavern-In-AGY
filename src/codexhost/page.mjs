@@ -589,8 +589,9 @@ function longTermMode(story) {
 
 // RPCs answer with a view, with { view, … } or with { skipped, reason, view }.
 function viewIn(result) {
-  if (isPlainObject(result) && typeof result.id === 'string') return result;
-  return isPlainObject(result?.view) && typeof result.view.id === 'string' ? result.view : null;
+  const view = result?.view ?? result;
+  return isPlainObject(view) && typeof view.id === 'string' && view.id && Number.isSafeInteger(view.revision)
+    && typeof view.name === 'string' && Array.isArray(view.floors) ? view : null;
 }
 
 // Timestamps arrive as epoch milliseconds or ISO strings.
@@ -1804,6 +1805,7 @@ export function mount(container, api, context) {
     appliedSeq = seq;
     const previous = state.story;
     if (previous?.id !== view.id) {
+      helperGens.clear();
       shelf.page = 0;
       chosenRuns.clear();
       if (previous) state.drafts.set(previous.id, draftBox.value);
@@ -2090,7 +2092,7 @@ export function mount(container, api, context) {
       const { view: result, seq } = await call('bg.sync', { id: before.id });
       if (disposed || state.story?.id !== before.id) return;
       const view = viewIn(result);
-      if (!view) throw new Error('没有收到后台任务的状态。可以重新读取，或停止这个任务。');
+      if (view?.id !== before.id) throw new Error('没有收到后台任务的状态。可以重新读取，或停止这个任务。');
       const next = jobOf(view);
       changed = view.revision !== before.revision || (next?.key ?? null) !== job.key
         || (next?.stage ?? null) !== (job.stage ?? null)
@@ -2315,7 +2317,7 @@ export function mount(container, api, context) {
     for (const [id, waiting] of helperCalls) if (waiting.token === resident?.token) { helperCalls.delete(id); waiting.reject('助手已关闭。'); }
     if (resident) {
       sandboxFrames.delete(resident.token);
-      bridgeFrames.delete(resident.token);
+      forgetFrame(resident.token);
     }
     resident = null;
     helperStage.replaceChildren();
@@ -2436,7 +2438,8 @@ export function mount(container, api, context) {
     slot.sent = bridgeBase(state.story).key;
     slot.frame = frame;
     sandboxFrames.set(token, frame);
-    bridgeFrames.set(token, { token, storyId: story.id, floorIndex, resident: true });
+    Object.assign(slot, { floorIndex, resident: true });
+    bridgeFrames.set(token, slot);
     helperStage.replaceChildren(frame);
     helperTitle.textContent = '酒馆助手 · 已载入 ' + scripts.length + ' 条脚本' + (slot.expanded ? ' · 已授权' : '');
   }
@@ -2801,8 +2804,16 @@ export function mount(container, api, context) {
       const before = displayKey(story);
       bridgeBusy = true;
       try {
-        const { view: result, seq } = await call(method, { ...extra, id: story.id, revision: story.revision });
+        let { view: result, seq } = await call(method, { ...extra, id: story.id, revision: story.revision });
+        // Older backends only returned the persona id, even when a binding changed.
+        if (method === 'helper.library' && extra.op === 'persona' && result?.stored && !result.view) {
+          const fresh = await call('get', { id: story.id });
+          result = { ...result, view: fresh.view };
+          seq = fresh.seq;
+        }
         const view = viewIn(result);
+        if ((view && view.id !== story.id) || (!view && (result?.view || method === 'helper.generate' ||
+            (method === 'helper.library' && extra.op === 'persona')))) throw Error('助手返回的故事视图无效。');
         if (disposed || state.story?.id !== story.id || !bridgeOn(state.story) ||
             (slot && bridgeFrames.get(slot.token) !== slot)) return result;
         if (view) {
@@ -2824,7 +2835,7 @@ export function mount(container, api, context) {
             }
           } else return result;
         }
-        onSaved?.();
+        onSaved?.(view);
         return result;
       } finally {
         bridgeBusy = false;
@@ -2886,11 +2897,12 @@ export function mount(container, api, context) {
     } catch (failure) {
       error = errorText(failure);
     }
-    if (Number.isSafeInteger(id) && id > 0) postFrame(frame, token, 'ts:rpc-result', { id, result, error });
+    if (Number.isSafeInteger(id) && id > 0 && currentHelper(slot)) postFrame(frame, token, 'ts:rpc-result', { id, result, error });
   }
 
   async function helperDo(method, p, token, slot) {
     const story = state.story;
+    if (!slot || slot.token !== token || !currentHelper(slot)) throw Error('助手帧已失效。');
     const access = accessOf(story);
     switch (method) {
       case 'emit':
@@ -2916,20 +2928,33 @@ export function mount(container, api, context) {
         if (!access.generate) throw Error('本故事没有允许脚本发起生成。');
         if (held(story) || state.busy) throw Error('书房正忙，稍后再试。');
         if (jobOf(story)) throw Error('已有后台任务在运行，稍后再试。');
-        const result = await helperSave('helper.generate', { messages: p.messages, request: str(p.request) }, slot);
-        const job = jobOf(viewIn(result));
-        if (job) {
-          helperGens.set(job.key, { token, request: str(p.request) });
-          scheduleBgPoll(400);
-        }
-        return { key: job?.key ?? '' };
+        const request = str(p.request), claim = randomToken();
+        let registered;
+        const rememberJob = view => {
+          const job = jobOf(view);
+          if (job?.kind !== 'helper_gen' || job.helperRequest !== request || !currentHelper(slot))
+            throw Error('生成请求已失效。');
+          helperGens.set(job.key, { slot, request, claim });
+          registered = job;
+        };
+        // Register before render so a requesting floor survives the job's start.
+        const result = await helperSave('helper.generate', { messages: p.messages, request, claim }, slot, rememberJob);
+        if (!registered) rememberJob(viewIn(result));
+        const job = registered;
+        // A newer read may already have observed completion while dispatch was awaiting its reply.
+        if (jobOf(state.story)?.key !== job.key) helperGenEnded(job, state.story);
+        else scheduleBgPoll(400);
+        return { key: job.key };
       }
       case 'stopGenerate': {
         const job = jobOf(story);
-        if (!job || job.kind !== 'helper_gen' || (p.request && job.helperRequest !== p.request)) return false;
+        if (!job || job.kind !== 'helper_gen' || helperGens.get(job.key)?.slot !== slot ||
+            (p.request && job.helperRequest !== p.request)) return false;
         const { view: result, seq } = await call('bg.stop', { id: story.id, key: job.key });
         const view = viewIn(result);
-        if (view) applyView(view, seq);
+        if (view?.id !== story.id || state.story?.id !== story.id) return false;
+        if (jobOf(view)?.key !== job.key) helperGenEnded({ ...job, stopping: true }, view);
+        applyView(view, seq);
         render();
         return true;
       }
@@ -3012,11 +3037,11 @@ export function mount(container, api, context) {
           ...(typeof objOf(result).name === 'string' && { name: result.name }) };
       }
       case 'ejs':
-        if (!slot.expanded) throw Error('请先在「酒馆助手权限」里允许读取当前资源。');
+        if (slot !== resident || !slot.expanded) throw Error('请先在「酒馆助手权限」里允许读取当前资源。');
         return invoke('helper.ejs', { id: story.id, template: p.template, context: p.context });
       case 'reload':
         if (!slot.resident || resident !== slot) throw Error('只有常驻助手可以重新加载。');
-        win.setTimeout(() => { if (!disposed && resident === slot) startAssistant(slot.expanded); }, 0);
+        win.setTimeout(() => { if (resident === slot && currentHelper(slot)) startAssistant(slot.expanded); }, 0);
         return true;
       case 'refresh':
         render();
@@ -3026,20 +3051,32 @@ export function mount(container, api, context) {
     }
   }
 
-  // A finished generation goes back to the frame that asked for it (or the resident, if that frame is gone).
+  function currentHelper(slot) {
+    return !disposed && bridgeOn(state.story) && slot.storyId === state.story.id &&
+      bridgeFrames.get(slot.token) === slot && sandboxFrames.has(slot.token) &&
+      (!slot.resident || (resident === slot && slot.key === assistantKey(state.story)));
+  }
+
+  function forgetFrame(token) {
+    bridgeFrames.delete(token);
+    for (const [key, asked] of helperGens) if (asked.slot.token === token) helperGens.delete(key);
+  }
+
   function helperGenEnded(job, view, completed) {
     const asked = helperGens.get(job.key);
+    if (!asked) return;
     helperGens.delete(job.key);
-    const token = asked && sandboxFrames.has(asked.token) ? asked.token : resident?.token;
-    const request = asked?.request ?? str(job.helperRequest);
-    if (!token || !request) return;
-    const send = (text, error) => postFrame(sandboxFrames.get(token), token, 'ts:gen-result', { request, text, error });
+    const { slot, request, claim } = asked;
+    if (slot.storyId !== view.id || !currentHelper(slot)) return;
+    const send = (text, error) => {
+      if (currentHelper(slot)) postFrame(sandboxFrames.get(slot.token), slot.token, 'ts:gen-result', { request, text, error });
+    };
     const failed = completed?.ok === false || Boolean(str(completed?.error));
     if (failed || job.stopping) {
       send(undefined, str(completed?.error) || (job.stopping ? '生成已停止。' : '生成没有完成。'));
       return;
     }
-    invoke('helper.generateResult', { id: view.id, key: job.key })
+    invoke('helper.generateResult', { id: view.id, key: job.key, claim })
       .then((answer) => send(str(answer?.text)), (error) => send(undefined, errorText(error)));
   }
 
@@ -6220,7 +6257,7 @@ export function mount(container, api, context) {
     function draw() {
       if (token) {
         sandboxFrames.delete(token);
-        bridgeFrames.delete(token);
+        forgetFrame(token);
       }
       token = '';
       const source = state.sandboxSource.has(key);
@@ -7305,7 +7342,7 @@ export function mount(container, api, context) {
 
   // The manuscript is rebuilt only when this changes. Floor tools and inline editors
   // depend on busy; a stage-two story only needs it for the greeting switcher.
-  function bodySignature() {
+  function bodySignature(ignoreJob = false) {
     if (state.loading) return 'loading';
     const warn = showWarnings() ? warnSignature() : '';
     if (state.view === 'import' || !state.story) {
@@ -7329,7 +7366,7 @@ export function mount(container, api, context) {
       s.dispatchMode ?? null, s.pending?.stage ?? null, s.pending?.writerThread ?? null, s.pending?.model ?? null,
       s.pending?.directorMode ?? null,
       // A background job holds the floor tools like a turn does, without touching the floors.
-      Boolean(jobOf(s)),
+      !ignoreJob && Boolean(jobOf(s)),
       state.writerRoles.length,
       Boolean(state.syncError), greetingAt(s), greetingTotal(s),
       isStage3(s) || !s.floors.length || draft ? state.busy : false, hasBindings(s),
@@ -7359,7 +7396,22 @@ export function mount(container, api, context) {
   }
 
   // Returns true when the manuscript was rebuilt.
+  const heldControls = new Set();
   function renderBody() {
+    // Rebuilding just to lock the tools would destroy a floor's pending generate() promise.
+    const job = jobOf(state.story);
+    const caller = job && helperGens.get(job.key)?.slot;
+    if (caller && !caller.resident && currentHelper(caller) && bodySignature(true) === bodyKey) {
+      for (const control of scroller.querySelectorAll('button, input, select, textarea')) {
+        if (!control.disabled) {
+          heldControls.add(control);
+          control.disabled = true;
+        }
+      }
+      return false;
+    }
+    for (const control of heldControls) control.disabled = false;
+    heldControls.clear();
     const key = bodySignature();
     if (key === bodyKey) {
       refreshLedger();
@@ -7369,7 +7421,7 @@ export function mount(container, api, context) {
     for (const token of sandboxFrames.keys()) {
       if (token === resident?.token) continue;
       sandboxFrames.delete(token);
-      bridgeFrames.delete(token);
+      forgetFrame(token);
     }
     ledgerSlot = null;
     let content;
@@ -11157,6 +11209,7 @@ export function mount(container, api, context) {
     root.removeEventListener('pointerenter', onReturn);
     sandboxFrames.clear();
     bridgeFrames.clear();
+    helperGens.clear();
     context?.setTitle?.(null);
     stopAssistant();
     root.remove();

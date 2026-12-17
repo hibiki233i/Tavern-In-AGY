@@ -14,7 +14,7 @@
 
 | 开关 | 打开后 |
 | --- | --- |
-| 允许脚本发起生成 | generate()、generateRaw()、generateQuietPrompt() 可用。请求由阅读器按当前故事组装（世界书、预设、历史与输入），再作为后台任务交给本故事的后台执行方（导演代理或外部 API）。结果只交还脚本，不写入楼层。stopGenerationById / stopAllGeneration 会停止该任务。同一时间只有一个后台任务。 |
+| 允许脚本发起生成 | generate()、generateRaw()、generateQuietPrompt() 可用。请求由阅读器按当前故事组装（世界书、预设、历史与输入），再作为后台任务交给本故事的后台执行方（导演代理或外部 API）。结果仅交还发起请求的阅读器和原脚本帧，不写入楼层。其他窗口可以轮询进度，重载后的帧无法接收旧结果。只有发起帧能通过 stopGenerationById / stopAllGeneration 停止该任务。同一时间只有一个后台任务。 |
 | 允许脚本改写发送前的请求 | 每次续写或重抽前，阅读器把真实请求交给常驻助手，依次触发 GENERATION_AFTER_COMMANDS、CHAT_COMPLETION_PROMPT_READY、CHAT_COMPLETION_SETTINGS_READY、GENERATE_AFTER_DATA，并按深度插入 injectPrompts 的内容。改写后的消息就是实际发出的请求。5 秒内没有回应时按原样发送并提示。 |
 | 允许脚本直接写入 | 聊天变量、消息变量、setChatMessages / createChatMessages / deleteChatMessages（含候选）、世界书、预设、正则、当前角色卡、人设、聊天和全局世界书、导入写入直接生效，不再逐条确认。未打开时，这些写入会在面板里弹出「确认写入」，110 秒内未确认则失效。开场白正文不能改。**替换脚本库（replaceScriptTrees）始终要逐次确认**，因为脚本能借此给自己装上新脚本。确认面板列出将要保存的每个脚本（文件夹已展开）、按钮、数据键和完整代码；内容太长放不下时直接拒绝，不会只给你看一部分。 |
 | 允许脚本注册的工具被调用 | registerFunctionTool 注册的工具可在脚本发起的生成中被模型调用。调用走文本协议 `<tool_call name="工具名">{参数}</tool_call>`，最多 5 轮。主线续写不经过工具。 |

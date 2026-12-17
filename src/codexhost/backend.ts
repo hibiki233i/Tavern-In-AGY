@@ -276,7 +276,7 @@ function privateDir(path: string) {
 }
 type Directed = Pending | BackgroundJob;
 type BackgroundMeta = Pick<BackgroundJob, 'targetOrdinal' | 'sheetUids' | 'inputHash' | 'taskId' | 'presetId' |
-  'imageTarget' | 'imageBase' | 'helperRequest'>;
+  'imageTarget' | 'imageBase' | 'helperRequest' | 'helperClaimHash'>;
 // An image job skips the analyzer's role and model and is delegated to the chosen image harness.
 type Delegate = { harness: Harness; model?: string; thinking?: string };
 function listedWriter(req: Directed, list: Reply) {
@@ -524,7 +524,7 @@ export class Studio {
   private readonly handoffDir: string;
   private readonly externalRuns = new ExternalRuns();
   /** Finished helper generations, until the reader collects them. Never written to disk. */
-  private readonly helperResults = new Map<string, { id: string; request: string; text: string }>();
+  private readonly helperResults = new Map<string, { id: string; request: string; text: string; claimHash?: string }>();
   constructor(private readonly dir: string, private run: Runner = cli(), private codexhostDir?: string,
     private proxy: ProxyFn = proxyChatApi) {
     mkdirSync(dir,{recursive:true});
@@ -1618,13 +1618,13 @@ export class Studio {
           const persona = this.data.personas.find(x => x.id === p.personaId || x.name === p.name);
           if (!persona) throw Error('人设不存在。');
           this.deletePersona({ id: persona.id });
-          return { stored: true };
+          return { stored: true, view: this.view(this.get(p)) };
         }
         const old = typeof p.personaId === 'string' ? this.data.personas.find(x => x.id === p.personaId)
           : this.data.personas.find(x => x.name === p.name);
         const description = typeof p.description === 'string' ? p.description : old?.description ?? '';
         const persona = this.savePersona({ id: old?.id, name: text(p.name ?? old?.name, '人设名', 64), description });
-        return { stored: true, id: persona.id };
+        return { stored: true, id: persona.id, view: this.view(this.get(p)) };
       }
       case 'scripts': {
         // A script that installs scripts can widen its own reach, so this always waits for the player.
@@ -1710,11 +1710,13 @@ export class Studio {
     return { text: await renderHostEjs(p.template, { statData: structuredClone(statData), vars, card: s.card, lorebooks, userName: s.player }) };
   }
   /** generate() / generateRaw(): one request through the story's background executor. */
-  async helperGenerate(p: Revision & { messages: unknown; request: unknown }) {
+  async helperGenerate(p: Revision & { messages: unknown; request: unknown; claim?: unknown }) {
     const run = rpcRunner(this.run), s = this.idle(p);
     if (!bridged(s)) throw Error('本故事没有启用酒馆助手。');
     if (!helperAccessOf(s.helperAccess).generate) throw Error('本故事没有允许脚本发起生成，请在「本故事」的酒馆助手权限里打开。');
     if (typeof p.request !== 'string' || !/^[\w.:-]{1,80}$/.test(p.request)) throw Error('生成请求编号无效。');
+    if (p.claim !== undefined && (typeof p.claim !== 'string' || !/^[a-f0-9]{32}$/.test(p.claim)))
+      throw Error('生成领取凭证无效。');
     const messages: ChatPart[] = chatParts(p.messages);
     const prompt = generationTask(messages);
     if (Buffer.byteLength(prompt) > REPLY_LIMIT) throw Error('生成请求超过 256 KiB，请精简。');
@@ -1727,11 +1729,14 @@ export class Studio {
       delegate = { harness: h, model: config?.model, thinking: config?.thinking };
     }
     return this.dispatchBackground(s, 'helper_gen', '酒馆助手生成', { prompt, messages },
-      { helperRequest: p.request }, run, delegate);
+      { helperRequest: p.request, ...(typeof p.claim === 'string' && {
+        helperClaimHash: createHash('sha256').update(p.claim).digest('hex'),
+      }) }, run, delegate);
   }
-  helperGenerateResult(p: Ref & { key: unknown }) {
+  helperGenerateResult(p: Ref & { key: unknown; claim?: unknown }) {
     const hit = typeof p.key === 'string' ? this.helperResults.get(p.key) : undefined;
-    if (!hit || hit.id !== p.id) throw Error('生成结果已取走或已过期。');
+    if (!hit || hit.id !== p.id || (hit.claimHash && (typeof p.claim !== 'string' || p.claim.length !== 32 ||
+        createHash('sha256').update(p.claim).digest('hex') !== hit.claimHash))) throw Error('生成结果已取走或已过期。');
     this.helperResults.delete(p.key as string);
     return { request: hit.request, text: hit.text };
   }
@@ -2330,7 +2335,7 @@ export class Studio {
       if (req.kind === 'helper_gen') {
         const text = raw.trim();
         if (!text) throw Error('模型没有返回内容。');
-        this.helperResults.set(req.key, { id: current.id, request: req.helperRequest ?? '', text });
+        this.helperResults.set(req.key, { id: current.id, request: req.helperRequest ?? '', text, claimHash: req.helperClaimHash });
         while (this.helperResults.size > 16) this.helperResults.delete(this.helperResults.keys().next().value!);
         completed = { kind: req.kind, label: req.label, key: req.key, request: req.helperRequest ?? '', summary: '脚本的生成请求已完成。' };
         const saved = this.save({ ...current, backgroundJob: undefined });

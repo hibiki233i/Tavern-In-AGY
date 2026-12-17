@@ -121,6 +121,8 @@ export type BackgroundJob = {
   imageTarget?: ImageTarget; imageBase?: string;
   /** A Tavern Helper generate() call: the script's own request id, echoed back with the result. */
   helperRequest?: string;
+  /** Only the digest is visible to other readers. Older jobs have no claim. */
+  helperClaimHash?: string;
 };
 
 export type Story = {
