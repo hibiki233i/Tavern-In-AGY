@@ -143,7 +143,7 @@ function bookEntry(e) {
   };
 }
 
-export function startHelper(initial, resources, scripts) {
+export function startHelper(initial, resources, scripts, resident = true) {
   const shell = window.parent;
   let s = initial;
   const access = () => table(s.helperAccess);
@@ -203,17 +203,66 @@ export function startHelper(initial, resources, scripts) {
   let messageVars = table(stored.message);
   const scopes = new Map();
   const flushes = new Map();
-  function save(key) {
+  function save(key, value = readScope(key), revision) {
     const at = key.indexOf(':');
     const scope = at < 0 ? key : key.slice(0, at), rest = at < 0 ? undefined : key.slice(at + 1);
-    const params = { scope, value: readScope(key) };
+    const params = { scope, value, revision };
     if (scope === 'character') params.scopeId = s.cardId;
     else if (scope === 'script' || scope === 'extension') params.scopeId = rest;
     else if (scope === 'message') params.messageId = Number(rest);
     return rpc('store', params);
   }
-  function persist(key) {
-    if (!isLibraryKey(key) && !(access().directWrite && (key === 'chat' || key === 'preset' || key.startsWith('message:')))) return;
+  // The reader has one confirmation panel. Snapshot each replacement before
+  // showing it, and advance queued revisions only on our own acknowledged save.
+  const reviews = new Map();
+  let reviewing;
+  async function drainReviews() {
+    if (reviewing) return;
+    try {
+      for (;;) {
+        const item = [...reviews.values()].find(entry => entry.ready);
+        if (!item) return;
+        const { key, value, revision } = item;
+        reviews.delete(key);
+        reviewing = item;
+        try {
+          const result = await save(key, value, revision);
+          if (Number.isSafeInteger(result?.revision)) {
+            for (const queued of reviews.values()) {
+              if (queued.revision === revision) queued.revision = result.revision;
+            }
+          }
+        } catch (error) { report(error); }
+      }
+    } finally { reviewing = undefined; }
+  }
+  function persist(key, previous) {
+    if (!isLibraryKey(key) && !access().directWrite) {
+      if (!resident || (key !== 'preset' && !key.startsWith('message:'))) return;
+      const value = readScope(key);
+      // A state-only edit must never propose clearing ordinary message variables.
+      if (key.startsWith('message:') && Object.hasOwn(value, 'stat_data')) {
+        const stateChanged = !same(value.stat_data, previous?.stat_data);
+        delete value.stat_data;
+        if (stateChanged && !Object.keys(value).length) return;
+        if (previous) {
+          delete previous.stat_data;
+          if (same(previous, value)) return;
+        }
+      }
+      const queued = reviews.get(key);
+      if (queued && queued.revision === s.revision && same(queued.value, value)) return;
+      clearTimeout(queued?.timer);
+      if (reviewing?.key === key && same(reviewing.value, value)) {
+        reviews.delete(key);
+        return;
+      }
+      const item = { key, value, revision: s.revision, ready: false };
+      reviews.set(key, item);
+      item.timer = setTimeout(() => { item.ready = true; void drainReviews(); }, 200);
+      return;
+    }
+    if (!isLibraryKey(key) && key !== 'chat' && key !== 'preset' && !key.startsWith('message:')) return;
     let flush = flushes.get(key);
     if (!flush) flushes.set(key, flush = lodash.debounce(() => save(key).catch(report), 200));
     flush();
@@ -291,8 +340,10 @@ export function startHelper(initial, resources, scripts) {
       if (id === 0 && (change.message !== undefined || change.swipes)) throw Error('开场白只能切换版本，不能改写。');
       if (Object.keys(change).length > 2) await messageChange(change);
       if (item.data && table(item.data) === item.data) {
-        scopes.set('message:' + id, copy(item.data));
-        persist('message:' + id);
+        const key = 'message:' + id;
+        const previous = readScope(key);
+        scopes.set(key, copy(item.data));
+        persist(key, previous);
       }
     }
   }
@@ -332,11 +383,12 @@ export function startHelper(initial, resources, scripts) {
         if (stat_data) {
           const message = 'message:' + last();
           scopes.set(message, { ...readScope(message), stat_data: copy(stat_data) });
-          persist(message);
+          if (access().directWrite) persist(message);
         }
       } else {
+        const previous = key.startsWith('message:') ? readScope(key) : undefined;
         (isLibraryKey(key) || key === 'preset' ? persisted : scopes).set(key, copy(value));
-        persist(key);
+        persist(key, previous);
       }
       drawButtons();
     }
@@ -1244,7 +1296,7 @@ export function startHelper(initial, resources, scripts) {
     if (type !== 'tavern:statSync' || !next || next.storyId !== s.storyId || same(next, s)) return;
     const prev = s, before = last();
     s = next;
-    if (!same(prev.chatVariables, s.chatVariables)) scopes.delete('chat');
+    if (!same(prev.chatVariables, s.chatVariables) || !same(prev.jsonKeys, s.jsonKeys)) scopes.delete('chat');
     if (!same(prev.statData, s.statData) || before !== last()) scopes.delete('message:' + last());
     if (last() < before) {
       for (const key of scopes.keys()) if (key.startsWith('message:') && Number(key.slice(8)) > last()) scopes.delete(key);

@@ -510,6 +510,11 @@ function helperView(s: Story, data: Library, preset: Preset | null) {
     helperPresetName: preset?.name ?? '' };
 }
 
+function retainedMessageVars(s: Story, floors: Floor[]) {
+  const keys = new Set(messageRefs({ floors }).map(r => r.key));
+  return Object.fromEntries(Object.entries(s.helperMessageVars ?? {}).filter(([key]) => keys.has(key)));
+}
+
 export class Studio {
   private readonly file: string;
   private stories: Story[];
@@ -546,7 +551,8 @@ export class Studio {
     for (const s of this.stories) {
       if (s.presetId !== null && !presets.has(s.presetId)) s.presetId = null;
       if (s.personaId !== null && !personas.has(s.personaId)) s.personaId = null;
-      s.lorebookIds = s.lorebookIds.filter(id => books.has(id));
+      s.lorebookIds = (s.lorebookIds ?? []).filter(id => books.has(id));
+      if (s.helperChatLorebookId && !s.lorebookIds.includes(s.helperChatLorebookId)) delete s.helperChatLorebookId;
     }
     this.collectImages();
   }
@@ -975,7 +981,9 @@ export class Studio {
     const book = this.getLorebook({ id });
     this.updateLibrary({ lorebooks: this.data.lorebooks.filter(b => b !== book),
       ...(this.data.globalLorebookIds?.includes(id) && { globalLorebookIds: this.data.globalLorebookIds.filter(x => x !== id) }) },
-      s => s.lorebookIds.includes(id) ? { ...s, lorebookIds: s.lorebookIds.filter(x => x !== id) } : s);
+      s => s.lorebookIds.includes(id) || s.helperChatLorebookId === id ? { ...s,
+        lorebookIds: s.lorebookIds.filter(x => x !== id),
+        ...(s.helperChatLorebookId === id && { helperChatLorebookId: undefined }) } : s);
     return { id };
   }
   savePersona({ id, name, description }: Omit<Persona, 'id'> & { id?: string }) {
@@ -1194,6 +1202,7 @@ export class Studio {
     if (p.lorebookIds !== undefined) {
       if (!Array.isArray(p.lorebookIds)) throw Error('世界书列表无效。');
       next.lorebookIds = [...new Set(p.lorebookIds)];
+      if (next.helperChatLorebookId && !next.lorebookIds.includes(next.helperChatLorebookId)) delete next.helperChatLorebookId;
     }
     if (p.embeddedLorebookEnabled !== undefined) next.embeddedLorebookEnabled = flag(p.embeddedLorebookEnabled);
     if (p.personaId !== undefined) {
@@ -1229,9 +1238,10 @@ export class Studio {
     // Re-check the revision and bindings after the asynchronous load.
     return this.view(this.configure(p));
   }
-  configure(p: Configuration) {
+  configure(p: Configuration, chatBinding?: { id?: string }) {
     const s = this.idle(p);
     const next = this.configuredStory(s, p);
+    if (chatBinding) next.helperChatLorebookId = chatBinding.id;
     if (!s.floors.length && next.greetingIndex === s.greetingIndex && next.player === s.player &&
         next.embeddedLorebookEnabled === s.embeddedLorebookEnabled &&
         JSON.stringify(next.lorebookIds) === JSON.stringify(s.lorebookIds)) {
@@ -1365,8 +1375,7 @@ export class Studio {
     const edit = applyMessageOp(s, p.change as MessageOp, greetings, raw => narrative(raw));
     if (edit.greetingIndex !== undefined) return this.configure({ id: s.id, revision: s.revision, greetingIndex: edit.greetingIndex });
     if (edit.floors === s.floors) return s;
-    const keys = new Set(messageRefs({ floors: edit.floors }).map(r => r.key));
-    const vars = Object.fromEntries(Object.entries(s.helperMessageVars ?? {}).filter(([key]) => keys.has(key)));
+    const vars = retainedMessageVars(s, edit.floors);
     const next = { ...s, revision: s.revision + 1, floors: edit.floors, bindings: {}, helperMessageVars: vars };
     if (jsonBytes(next) > 64 * 1024 * 1024) throw Error('存档过大。');
     return this.saveFloors(next, edit.unchanged);
@@ -1536,7 +1545,7 @@ export class Studio {
         const lorebookIds = book ? [...kept.filter(id => id !== book!.id), book.id] : kept;
         let story: Story;
         try {
-          story = this.configure({ id: s.id, revision: s.revision, lorebookIds });
+          story = this.configure({ id: s.id, revision: s.revision, lorebookIds }, { id: book?.id });
         } catch (error) {
           // A new book the story could not take is not left behind in the library.
           if (p.create === true && book) {
@@ -1545,8 +1554,7 @@ export class Studio {
           }
           throw error;
         }
-        const saved = this.save({ ...story, helperChatLorebookId: book?.id });
-        return { name: book?.name ?? null, created: p.create === true, view: this.view(saved) };
+        return { name: book?.name ?? null, created: p.create === true, view: this.view(story) };
       }
       case 'globalBooks': {
         this.helperWrite(p, false);
@@ -1763,13 +1771,17 @@ export class Studio {
     this.save(next);
     return result;
   }
-  private newPlaythrough(s: Story, count: number, name?: string, greetingIndex = s.greetingIndex) {
+  private newPlaythrough(s: Story, count: number, name?: string, greetingIndex = s.greetingIndex, clone?: Lorebook) {
     const used = new Set(this.stories.filter(x => x.cardId === s.cardId).map(x => x.playthroughName));
     let label = count ? '第 ' + count + ' 楼分支' : '周目 1';
     for (let n = 2; used.has(label); n++) label = '周目 ' + n;
-    const copy = structuredClone({ ...s, floors: s.floors.slice(0, count), bindings: {}, pending: undefined });
+    const floors = s.floors.slice(0, count);
+    const lorebookIds = s.lorebookIds.flatMap(id => id !== s.helperChatLorebookId ? [id] : clone ? [clone.id] : []);
+    const copy = structuredClone({ ...s, floors, bindings: {}, pending: undefined, lorebookIds,
+      helperChatLorebookId: clone?.id, helperMessageVars: count ? retainedMessageVars(s, floors) : {} });
     return this.prepare({ ...copy, id: randomUUID(), revision: 0, greetingIndex, pendingPlotPlan: undefined,
-      playthroughName: name === undefined ? label : playthroughName(name) });
+      playthroughName: name === undefined ? label : playthroughName(name) },
+      clone ? { ...this.data, lorebooks: [...this.data.lorebooks, clone] } : this.data);
   }
   private addPlaythrough<T extends object>(story: Story, details: T) {
     const response = checkedResponse({ ...details, story: this.view(story), stories: this.list([story, ...this.stories]) });
@@ -1779,13 +1791,29 @@ export class Studio {
   branch(p: Revision & { fromFloor?: number; playthroughName?: string }) {
     const s = this.idle(p);
     const count = p.fromFloor === undefined ? 0 : inRange(p.fromFloor, 0, s.floors.length, '分支楼层');
-    const branch = this.newPlaythrough(s, count, p.playthroughName);
+    const original = count && s.helperChatLorebookId && this.data.lorebooks.find(b => b.id === s.helperChatLorebookId);
+    let clone: Lorebook | undefined;
+    if (original) {
+      const names = new Set(this.data.lorebooks.map(b => b.name));
+      if (s.card.embeddedLorebook) names.add(s.card.embeddedLorebook.name);
+      for (let n = 1; ; n++) {
+        const suffix = ' · 分支 ' + n;
+        const name = [...original.name].slice(0, 120 - suffix.length).join('') + suffix;
+        if (names.has(name)) continue;
+        clone = { ...structuredClone(original), id: randomUUID(), name };
+        break;
+      }
+    }
+    const branch = this.newPlaythrough(s, count, p.playthroughName, s.greetingIndex, clone);
+    const previous = this.data.lorebooks;
+    if (clone) this.updateLibrary({ lorebooks: [...previous, clone] });
     try {
       addons.cloneTableDbState(this.dir, s, branch);
       addons.cloneAnalyzerState(this.dir, s, branch);
       if (count < s.floors.length) addons.syncAddonsAfterFloorChange(this.dir, branch, this.opening(branch));
       return this.addPlaythrough(branch, {});
     } catch (error) {
+      if (clone) this.updateLibrary({ lorebooks: previous });
       addons.deleteTableDbState(this.dir, branch.id);
       addons.deleteAnalyzerState(this.dir, branch.id);
       throw error;
@@ -2776,7 +2804,8 @@ export class Studio {
     return this.save({...s,bindings,pending:undefined});
   }
   private saveFloors(next: Story, unchangedCount?: number) {
-    const saved = { ...next, pendingPlotPlan: undefined };
+    const saved = { ...next, pendingPlotPlan: undefined,
+      ...(next.helperMessageVars && { helperMessageVars: retainedMessageVars(next, next.floors) }) };
     if (unchangedCount === undefined) return this.save(saved);
     const prefix = { ...saved, floors: saved.floors.slice(0, unchangedCount) };
     addons.syncAddonsAfterFloorChange(this.dir, prefix, this.opening(prefix), () => this.save(saved));

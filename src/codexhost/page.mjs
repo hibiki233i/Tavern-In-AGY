@@ -1328,7 +1328,7 @@ function helperRuntimeTag(bridge) {
   const meta = list(bridge.scripts).map(({ content, ...item }) => item);
   const source = HELPER_RUNTIME.replace(/<\/(script)/gi, '<\\/$1').replace(/<!--/g, '<\\!--');
   // JSON.parse also makes "__proto__" an ordinary data key.
-  const args = scriptJson(JSON.stringify([bridge.snapshot, bridge.resources ?? {}, meta]));
+  const args = scriptJson(JSON.stringify([bridge.snapshot, bridge.resources ?? {}, meta, Boolean(bridge.resident)]));
   return `<script>${source}\nwindow.__tsStart(...JSON.parse(${args}));</script>`;
 }
 
@@ -2467,10 +2467,10 @@ export function mount(container, api, context) {
     } else if (kind === 'chat' && isPlainObject(value)) {
       const entries = Object.entries(value).filter(([key]) => !guardedKey(key));
       if (entries.some(([key]) => varKeyProblem(key) || key !== key.trim())) return reply('变量名无效。');
-      const variables = Object.fromEntries(entries.map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]));
+      const variables = Object.fromEntries(entries.filter(([key]) => key !== 'stat_data'));
       title = '替换聊天变量（未列出的普通变量将被删除）';
-      method = 'helper.vars';
-      extra = { variables };
+      method = 'helper.store';
+      extra = { scope: 'chat', value: variables, reviewed: true };
       preview = JSON.stringify(variables, null, 2);
     } else if (kind === 'state' && isPlainObject(value)) {
       const ops = statDiff(objOf(story.state), value, [], []);
@@ -2794,12 +2794,13 @@ export function mount(container, api, context) {
     }
   }
 
-  function helperSave(method, extra, slot, onSaved) {
+  function helperSave(method, extra, slot, onSaved, reviewedRevision) {
     return helperSerial(async () => {
       const story = state.story;
       if (!story || !bridgeOn(story)) throw Error('本故事没有启用酒馆助手。');
       if (slot && (slot.storyId !== story.id || bridgeFrames.get(slot.token) !== slot)) throw Error('这个脚本属于另一个故事，改动没有保存。');
       if (held(story) || state.busy || state.stateEdit) throw Error('书房正忙，脚本的改动没有保存。');
+      if (reviewedRevision !== undefined && story.revision !== reviewedRevision) throw Error('周目已更新，请重新提交。');
       const base = quietRevision?.id === story.id && quietRevision.to === story.revision ? quietRevision.from : story.revision;
       const before = displayKey(story);
       bridgeBusy = true;
@@ -2962,9 +2963,21 @@ export function mount(container, api, context) {
         const scope = str(p.scope);
         const library = ['global', 'character', 'script', 'extension'].includes(scope);
         if (!library && !SCOPE_NAMES[scope]) throw Error('变量作用域无效。');
-        const extra = library ? {} : await reviewedUnless(token, `写入${SCOPE_NAMES[scope]}变量`, JSON.stringify(p.value, null, 2));
+        const reviewing = !library && !access.directWrite;
+        if (!library && p.revision !== undefined && (!reviewing || p.revision !== story.revision)) throw Error('周目已更新，请重新提交。');
+        if (scope === 'message' && !Number.isSafeInteger(p.messageId)) throw Error('消息编号无效。');
+        if (reviewing && scope === 'message' && Object.hasOwn(objOf(p.value), 'stat_data'))
+          throw Error('请通过「提交状态」确认 MVU 修改。');
+        const target = scope === 'message' ? `消息 #${p.messageId}`
+          : scope === 'preset' ? `预设「${story.helperPresetName}」` : SCOPE_NAMES[scope];
+        if (reviewing) {
+          const detail = JSON.stringify(p.value, null, 2);
+          if (!detail || detail.length > REVIEW_CHARS) throw Error('无法完整显示变量，改动没有保存。');
+          await helperConfirm(token, `替换${target}变量（未列出的普通变量将被删除）`, detail);
+        }
+        const extra = reviewing ? { reviewed: true } : {};
         const owner = resident ?? passive;
-        await helperSave('helper.store', { scope, scopeId: p.scopeId, messageId: p.messageId, value: p.value, ...extra }, slot, () => {
+        const saved = await helperSave('helper.store', { scope, scopeId: p.scopeId, messageId: p.messageId, value: p.value, ...extra }, slot, () => {
           if ((!library && scope !== 'message') || owner !== (resident ?? passive) || bridgeFrames.get(token) !== slot) return;
           const key = scope === 'message' ? `message:${intOf(p.messageId, -1)}`
             : scope === 'script' || scope === 'extension' ? `${scope}:${str(p.scopeId)}` : scope;
@@ -2978,8 +2991,8 @@ export function mount(container, api, context) {
           if (owner.variables) update(owner.variables);
           else (owner.pendingVariables ??= []).push(update);
           broadcastHelpers('ts:vars', { key, value }, token);
-        });
-        return true;
+        }, reviewing ? story.revision : undefined);
+        return reviewing ? { revision: viewIn(saved)?.revision ?? story.revision } : true;
       }
       case 'messages': {
         const extra = await reviewedUnless(token, messageTitle(p.change), JSON.stringify(p.change, null, 2));

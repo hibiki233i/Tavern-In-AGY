@@ -399,3 +399,46 @@ it('appends blindly without treating a reused chat worldbook as readable or empt
   await expect(api.replaceWorldbook(name, [])).rejects.toThrow(/整本覆盖/);
   expect(rpcs()).toHaveLength(2);
 });
+
+it('serializes debounced variable reviews, advances only acknowledged revisions and never includes MVU', async () => {
+  vi.useFakeTimers();
+  const { api, answer, rpcs } = opened({});
+  const message = { type: 'message', message_id: 4 };
+  api.replaceVariables({ n: 1 }, message);
+  api.replaceVariables({ n: 2, stat_data: { score: -1 } }, message);
+  api.replaceVariables({ p: [1] }, { type: 'preset' });
+  api.replaceVariables({ n: 3 }, { type: 'message', message_id: 3 });
+  await vi.advanceTimersByTimeAsync(300);
+  expect(rpcs()).toHaveLength(1);
+  expect(rpcs()[0].params).toEqual({ scope: 'message', messageId: 4, value: { n: 2 }, revision: 2 });
+  answer(1, { revision: 3 });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(rpcs()[1].params).toEqual({ scope: 'preset', value: { p: [1] }, revision: 3 });
+  answer(2, undefined, '拒绝');
+  await vi.advanceTimersByTimeAsync(0);
+  expect(rpcs()[2].params).toMatchObject({ messageId: 3, revision: 3 });
+  api.replaceVariables({ p: 2 }, { type: 'preset' });
+  await vi.advanceTimersByTimeAsync(130001);
+  expect(rpcs()[3].params).toMatchObject({ scope: 'preset', value: { p: 2 } });
+  answer(4, true);
+  await vi.advanceTimersByTimeAsync(200000);
+  expect(rpcs()).toHaveLength(4);
+});
+
+it('keeps the pending snapshot fixed and reviews deletion of the last ordinary key separately from MVU', async () => {
+  vi.useFakeTimers();
+  const { api, answer, rpcs } = opened({});
+  const latest = { type: 'message' };
+  api.replaceVariables({ stat_data: { score: 5 } }, latest);
+  await vi.advanceTimersByTimeAsync(300);
+  expect(rpcs()).toEqual([]);
+  api.insertVariables({ flag: true }, latest);
+  await vi.advanceTimersByTimeAsync(300);
+  api.deleteVariable('flag', latest);
+  await vi.advanceTimersByTimeAsync(300);
+  expect(rpcs().map(r => r.params.value)).toEqual([{ flag: true }]);
+  answer(1, { revision: 3 });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(rpcs()[1].params).toEqual({ scope: 'message', messageId: 4, value: {}, revision: 3 });
+  answer(2, { revision: 4 });
+});

@@ -4268,3 +4268,77 @@ it('appends against live entries and only returns identifiers for the additions'
   expect(result.uids[0]).not.toBe('0');
   expect(studio.data.lorebooks.find(b => b.name === made.name)!.entries.map(e => e.content)).toEqual(['private', 'new']);
 });
+
+it('isolates chat books and message variables on new runs, imports, branches and rollback', async () => {
+  const { studio, ref, dir } = await helperStory({ directWrite: true });
+  const parent = () => studio.get(ref);
+  const ordinary = studio.importLorebook({ name: '角色资料', json: '{"entries":{}}' });
+  studio.configure({ ...ref, lorebookIds: [ordinary.id] });
+  const made = await studio.helperLibrary({ ...parent(), op: 'chatBook', create: true }) as any;
+  const original = parent().helperChatLorebookId!;
+  await studio.helperWorldbook({ ...parent(), op: 'append', name: made.name, entries: [{ content: '原文' }] });
+  for (const messageId of [0, 1, 2, 3, 4])
+    studio.helperStore({ ...parent(), scope: 'message', messageId, value: { messageId } });
+  const before = structuredClone(parent());
+  const jsonl = [{ user_name: 'A', character_name: '青禾' }, { name: 'A', is_user: true, mes: 'u' },
+    { name: '青禾', is_user: false, mes: 'a' }].map(row => JSON.stringify(row)).join('\n');
+  for (const run of [studio.branch({ ...parent(), fromFloor: 0 }), studio.importChat({ ...parent(), jsonl }),
+    studio.importArchive({ ...parent(), json: studio.exportStory(ref).json })]) {
+    const story = studio.get(run.story);
+    expect(story.lorebookIds).toEqual([ordinary.id]);
+    expect(story.helperChatLorebookId).toBeUndefined();
+    expect(story.helperMessageVars).toEqual({});
+  }
+  const branch = studio.get(studio.branch({ ...parent(), fromFloor: 1 }).story);
+  const id = branch.helperChatLorebookId!;
+  expect(id).not.toBe(original);
+  expect(branch.lorebookIds).toEqual([ordinary.id, id]);
+  expect(branch.helperMessageVars).toEqual({ opening: { messageId: 0 },
+    [branch.floors[0].key + ':u']: { messageId: 1 }, [branch.floors[0].key + ':a']: { messageId: 2 } });
+  const clone = studio.getLorebook({ id });
+  expect(clone.entries).toEqual(studio.getLorebook({ id: original }).entries);
+  expect(clone.name).not.toBe(made.name);
+  await studio.helperWorldbook({ ...branch, op: 'replace', name: clone.name, entries: [{ content: '改写' }] });
+  studio.rollback({ ...studio.get(branch), keepFloors: 0 });
+  const restarted = new Studio(dir);
+  expect(restarted.get(branch).helperMessageVars).toEqual({ opening: { messageId: 0 } });
+  expect(restarted.get(branch).helperChatLorebookId).toBe(id);
+  expect(restarted.getLorebook({ id: original }).entries[0].content).toBe('原文');
+  expect(restarted.getLorebook({ id }).entries[0].content).toBe('改写');
+  expect(parent()).toEqual(before);
+  restarted.configure({ ...restarted.get(branch), lorebookIds: [ordinary.id] });
+  expect(restarted.get(branch).helperChatLorebookId).toBeUndefined();
+  expect(restarted.getLorebook({ id }).name).toBe(clone.name);
+  restarted.deleteLorebook({ id: original });
+  expect(new Studio(dir).get(ref).helperChatLorebookId).toBeUndefined();
+});
+
+it('rolls back only the cloned chat book if saving the branch fails', async () => {
+  const { studio, ref, dir } = await helperStory({ directWrite: true });
+  await studio.helperLibrary({ ...ref, op: 'chatBook', create: true });
+  const ids = studio.data.lorebooks.map(b => b.id);
+  const list = studio.list();
+  const fail = vi.spyOn(studio as any, 'save').mockImplementationOnce(() => { throw Error('写入失败'); });
+  expect(() => studio.branch({ ...studio.get(ref), fromFloor: 1 })).toThrow('写入失败');
+  fail.mockRestore();
+  for (const db of [studio, new Studio(dir)]) {
+    expect(db.data.lorebooks.map(b => b.id)).toEqual(ids);
+    expect(db.list()).toEqual(list);
+  }
+});
+
+it('loads legacy helper fields without rewriting history or resurrecting a detached chat book', async () => {
+  const { dir, studio, ref } = await helperStory({ directWrite: true });
+  const file = join(dir, 'stories-v1.json');
+  const book = studio.importLorebook({ name: '保留原书', json: '{"entries":{}}' });
+  const legacy = { ...studio.get(ref), helperMessageVars: undefined, helperChatLorebookId: book.id, lorebookIds: [] };
+  const text = JSON.stringify([legacy]);
+  writeFileSync(file, text);
+  const restored = new Studio(dir);
+  expect(restored.get(ref).helperChatLorebookId).toBeUndefined();
+  expect(readFileSync(file, 'utf8')).toBe(text);
+  const child = restored.branch({ ...ref, fromFloor: 1 }).story;
+  expect(restored.get(child).helperMessageVars).toEqual({});
+  expect(restored.get(child).lorebookIds).toEqual([]);
+  expect(restored.getLorebook({ id: book.id }).name).toBe(book.name);
+});

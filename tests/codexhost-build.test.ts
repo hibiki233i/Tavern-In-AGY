@@ -211,7 +211,7 @@ async function runReaderProbe(script: string) {
   // Exercise the packaged reader closure with its real RPCs, skipping only the visual DOM.
   const page = readFileSync(join(outDir, 'page.mjs'), 'utf8');
   writeFileSync(join(outDir, 'probe.mjs'), page.replace('  render();\n  void load();\n  return dispose;',
-    '  return { state, applyView, async refresh(){const r=await call("get",{id:state.story.id});applyView(r.view,r.seq)}, readBackground, helperGens, renderBody, prime(){bodyKey=bodySignature()}, syncAssistant, startAssistant, sandboxFrame, helperDo, bridgeFrames, helperTitle, get proposal(){return proposal}, get resident(){return resident} };')
+    '  return { state, applyView, async refresh(){const r=await call("get",{id:state.story.id});applyView(r.view,r.seq)}, readBackground, helperGens, renderBody, prime(){bodyKey=bodySignature()}, syncAssistant, startAssistant, sandboxFrame, helperDo, bridgeFrames, helperTitle, helperReview, reviewRequest, get proposal(){return proposal}, get resident(){return resident} };')
     .replace('  function render() {', '  function render() { syncAssistant(); return;'));
   expect(runBackend(outDir, `
     import assert from 'node:assert/strict';
@@ -222,8 +222,8 @@ async function runReaderProbe(script: string) {
     await activate({ dataDir, handle(k, fn) { rpc[k] = fn; } });
     const control = {disabled:false};
     const el = () => ({ querySelectorAll(){return [control]}, style: { setProperty(){}, removeProperty(){} }, value: '', dataset: {},
-      classList: { contains(){return false}, toggle(){} }, replaceChildren(){}, append(){},
-      setAttribute(k,v){this[k]=v}, addEventListener(){} });
+      classList: { contains(){return false}, toggle(){} }, replaceChildren(...kids){this.kids=kids}, append(){},
+      setAttribute(k,v){this[k]=v}, addEventListener(k,f){this[k]=f} });
     const doc = { createElement: el, documentElement: el(), addEventListener(){},
       defaultView: { MutationObserver: class {observe(){}}, addEventListener(){}, clearTimeout, setTimeout } };
     const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -479,5 +479,64 @@ it('routes packaged generation results to the initiating mount and frame only', 
     assert.equal(first.renderBody(),false);
     assert(!control.disabled);
     assert.deepEqual(received[3],['floor',{request:'req',text:'synthetic result',error:undefined}]);
+  `);
+});
+
+it('commits only the displayed variable replacement through the packaged reader and reloads it', async () => {
+  await runReaderProbe(`
+    const writes = [];
+    const o = mount({ ...el(), ownerDocument:doc }, {backend:{ async invoke(k,p) {
+      if (k === 'helper.store') writes.push(p);
+      return rpc[k](p);
+    }}});
+    await rpc['helper.save']({name:'test',content:'//test',enabled:true});
+    const {preset} = await rpc['preset.import']({json:JSON.stringify({name:'P',main_prompt:'hello'})});
+    const story = await rpc['story.configure']({
+      ...await rpc.create({json:JSON.stringify({name:'A',first_mes:'hi'})}),
+      presetId:preset.id,richDisplayEnabled:true,richBridgeEnabled:true
+    });
+    Object.assign(o.state,{ story,view:'reader',loading:false });
+    o.syncAssistant();
+    await tick();
+    const read = () => {
+      const db = new Studio(dataDir), current = db.get(story);
+      return JSON.parse(Buffer.from(db.helperChunk({...current,key:db.view(current).helperKey,
+        expanded:true,offset:0}).data,'base64').toString());
+    };
+    const p = {scope:'message',messageId:0,value:{note:'first'},revision:story.revision,reviewed:true};
+    const denied = callFrame(o,'store',p);
+    assert.match(o.helperTitle.textContent,/消息 #0.*删除/);
+    assert.match(o.helperReview.kids[1].textContent,/first/);
+    assert.equal(writes.length,0);
+    o.helperReview.kids[2].click();
+    await assert.rejects(denied,/拒绝/);
+    assert.deepEqual(read().variables.message,{});
+    const accepted = callFrame(o,'store',p);
+    o.helperReview.kids[3].click();
+    const {revision} = await accepted;
+    assert.equal(revision,story.revision+1);
+    assert.deepEqual(read().variables.message[0],p.value);
+    await assert.rejects(callFrame(o,'store',p),/更新/);
+    await assert.rejects(callFrame(o,'store',{...p,revision,value:{stat_data:{danger:true}}}),/提交状态/);
+    const presetWrite = callFrame(o,'store',{scope:'preset',value:{arr:[2]},revision});
+    assert.match(o.helperTitle.textContent,/预设「P」/);
+    o.helperReview.kids[3].click();
+    await presetWrite;
+    assert.deepEqual(read().preset.variables,{arr:[2]});
+    o.reviewRequest({token:o.resident.token,payload:{kind:'chat',request:7,revision,value:{count:2,bag:[3]}}},
+      o.resident.frame,o.state.story);
+    await o.helperReview.kids[3].click();
+    assert.deepEqual(read().variables.jsonKeys,['bag','count']);
+    const stale = callFrame(o,'store',{...p,revision:o.state.story.revision});
+    o.state.story = {...o.state.story,revision:o.state.story.revision+1};
+    o.syncAssistant();
+    await assert.rejects(stale,/更新/);
+    const switched = callFrame(o,'store',{...p,revision:o.state.story.revision});
+    const lateClick = o.helperReview.kids[3].click;
+    o.state.story = null;
+    o.syncAssistant();
+    lateClick();
+    await assert.rejects(switched,/关闭|更新/);
+    assert.equal(writes.length,3);
   `);
 });
