@@ -1887,21 +1887,26 @@ export class Studio {
       return stories.map(x => {
         const last = x.floors.at(-1);
         const text = last?.text ?? '';
-        return { file_name: fileName(x), file_id: x.id, char_name: x.card.name, chat_items: this.chatLines(x),
+        return { file_name: fileName(x), file_id: x.id, char_name: x.card.name, ch_name: x.card.name, avatar_url: null,
+          chat_items: this.chatLines(x),
           file_size: jsonBytes(x.floors), mes: [...text].slice(0, 200).join(''),
           last_mes: last?.startedAt !== undefined ? new Date(last.startedAt).toISOString() : null, current: x.id === s.id };
       });
     }
     if (p.op !== 'detail') throw Error('聊天记录操作无效。');
-    if (!Array.isArray(p.files) || !p.files.length || p.files.length > 20) throw Error('请选择 1 到 20 个聊天记录。');
+    if (!Array.isArray(p.files) || p.files.length > 1000) throw Error('聊天记录列表无效。');
+    // Like getChatsFromFiles: unknown files are skipped, and the answer stops at the IPC budget.
     const out: Record<string, unknown[]> = {};
+    let bytes = 0;
     for (const file of p.files) {
-      const story = stories.find(x => fileName(x) === file || x.id === file);
-      if (!story) throw Error('聊天记录不存在：' + String(file).slice(0, 80));
+      const story = stories.find(x => x.id === file) ?? stories.find(x => fileName(x) === file);
+      if (!story || Object.hasOwn(out, fileName(story))) continue;
       // SillyTavern's chat lines without the metadata header, as getChatsFromFiles returns them.
-      out[fileName(story)] = this.exportFile(story, 'jsonl').text.trim().split('\n').slice(1).map(line => JSON.parse(line));
+      const text = this.exportFile(story, 'jsonl').text;
+      bytes += Buffer.byteLength(text);
+      if (bytes > IPC_LIMIT - 64 * 1024) throw Error('所选聊天记录太大，请少选几个。');
+      out[fileName(story)] = text.trim().split('\n').slice(1).map(line => JSON.parse(line));
     }
-    if (jsonBytes(out) > IPC_LIMIT - 64 * 1024) throw Error('所选聊天记录太大，请少选几个。');
     return out;
   }
   /** EjsTemplate.evaltemplate(): renders in the story's own sandbox with its latest state. Read-only. */
@@ -2119,8 +2124,12 @@ export class Studio {
   }
   // As many messages as the SillyTavern export holds: the opening, then each input and reply.
   private chatLines(s: Story) {
-    const { persona, books } = resources(s, this.data);
-    return (renderOpening(s, persona, books).trim() ? 1 : 0) + s.floors.reduce((n, f) => n + (f.input ? 2 : 1), 0);
+    let opening = 0;
+    try {
+      const { persona, books } = resources(s, this.data);
+      opening = renderOpening(s, persona, books).trim() ? 1 : 0;
+    } catch { /* one playthrough's broken opening must not break the whole list */ }
+    return opening + s.floors.reduce((n, f) => n + (f.input ? 2 : 1), 0);
   }
   private exportFile(s: Story, format: 'archive' | 'jsonl') {
     const { persona, books } = resources(s, this.data);

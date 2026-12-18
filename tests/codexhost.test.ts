@@ -4054,8 +4054,11 @@ it('lists and reads the current card\'s playthroughs as SillyTavern chats, and n
   expect(mine.map(m => m.is_user)).toEqual([false, true, false, true, false]);
   expect(mine[3]).toMatchObject({ is_user: true, mes: '登船' });
   expect(brief.find(b => b.file_id === ref.id).chat_items).toBe(mine.length);
-  expect(() => studio.helperChatHistory({ id: ref.id, op: 'detail', files: ['不存在'] })).toThrow(/不存在/);
-  expect(() => studio.helperChatHistory({ id: ref.id, op: 'detail', files: [] })).toThrow(/1 到 20/);
+  expect(brief[0]).toMatchObject({ ch_name: '青禾', avatar_url: null });
+  expect(studio.helperChatHistory({ id: ref.id, op: 'detail', files: ['不存在', branch.id, branch.id] })).toEqual({
+    [brief.find(b => b.file_id === branch.id).file_name]: expect.any(Array) });
+  expect(studio.helperChatHistory({ id: ref.id, op: 'detail', files: [] })).toEqual({});
+  expect(() => studio.helperChatHistory({ id: ref.id, op: 'detail', files: 'x' })).toThrow(/无效/);
   studio.configure({ ...ref, richBridgeEnabled: false });
   expect(() => studio.helperChatHistory({ id: ref.id, op: 'brief' })).toThrow(/酒馆助手/);
 });

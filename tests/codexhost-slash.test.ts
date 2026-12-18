@@ -79,3 +79,28 @@ it('stops at /abort and names what it cannot run', async () => {
   await expect(runSlash('/frobnicate', h)).rejects.toThrow(/不支持的斜杠命令：\/frobnicate/);
   await expect(runSlash('/sendas hi', h)).rejects.toThrow(/name=/);
 });
+
+it('keeps stray quotes as text, skips comments and handles numbers, paths and indexes like SillyTavern', async () => {
+  const h = host({ stats: { hp: 3 } }, { g: '5' });
+  expect(await runSlash('/echo 5\'11" tall | /setvar key=q 1 | /pass done', h)).toBe('done');
+  expect(h.tables.chat.q).toBe(1);
+  await expect(runSlash('/echo "open | /pass x', h)).rejects.toThrow(/引号/);
+  expect(await runSlash('// a note | /# another | /pass ok', h)).toBe('ok');
+  for (const raw of ['007', '1.0', '12345678901234567890']) {
+    await runSlash(`/setvar key=n ${raw}`, h);
+    expect(h.tables.chat.n).toBe(raw);
+  }
+  expect(await runSlash('/add 1 g', h)).toBe('6');
+  expect(await runSlash('/sub 10 1 2', h)).toBe('7');
+  expect(await runSlash('/add 1e3 .5', h)).toBe('1000.5');
+  expect(await runSlash('/getvar stats.hp', h)).toBe('3');
+  await runSlash('/setvar key=list index=0 a', h);
+  expect(h.tables.chat.list).toEqual(['a']);
+  await expect(runSlash('/setvar key=list index=x b', h)).rejects.toThrow(/数字/);
+  await expect(runSlash('/setvar key=__proto__ 1', h)).rejects.toThrow(/变量名/);
+  await runSlash('/setvar key=c index=k 1 | /incvar key=c index=k', h);
+  expect(h.tables.chat.c).toEqual({ k: 2 });
+  await runSlash('/inject id=n position=chat', h);
+  expect(h.uninject).toHaveBeenLastCalledWith('n');
+  await expect(runSlash('/cut', h)).rejects.toThrow(/范围/);
+});

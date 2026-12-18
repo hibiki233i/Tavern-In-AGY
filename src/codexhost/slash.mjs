@@ -23,10 +23,12 @@ export function splitPipeline(text) {
     if (two === '}}' && macro) { macro--; current += two; i++; continue; }
     if (two === '{:') { closure++; current += two; i++; continue; }
     if (two === ':}' && closure) { closure--; current += two; i++; continue; }
-    if (c === '"' && !macro && !closure) quote = !quote;
+    // A quote opens only where an argument starts, so a stray " in plain text (5'11") stays text.
+    if (c === '"' && !macro && !closure) quote = quote ? false : i === 0 || /[\s=]/.test(text[i - 1]);
     if (c === '|' && !quote && !macro && !closure) { parts.push(current); current = ''; continue; }
     current += c;
   }
+  if (quote) throw Error('斜杠命令里的引号没有配对。');
   parts.push(current);
   return parts.map(p => p.trim()).filter(Boolean);
 }
@@ -53,11 +55,17 @@ const PIPE = '\u0000pipe\u0000';
 const show = v => v === undefined || v === null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
 const parse = v => {
   const t = String(v).trim();
-  if (/^-?\d+(\.\d+)?$/.test(t)) return Number(t);
+  // Only numbers that print back unchanged: 007, 1.0 and long ids stay strings.
+  if (t && String(Number(t)) === t) return Number(t);
   if (/^[[{]/.test(t)) try { return JSON.parse(t); } catch {}
   return v;
 };
-const numeric = v => typeof v === 'number' || (typeof v === 'string' && /^-?\d+(\.\d+)?$/.test(v.trim()));
+const numeric = v => typeof v === 'number' ? Number.isFinite(v)
+  : typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v));
+const UNSAFE = new Set(['__proto__', 'constructor', 'prototype']);
+const safeKey = k => { if (UNSAFE.has(String(k))) throw Error('不能使用这个变量名：' + k); return k; };
+const dotted = (table, key) => String(key).split('.').reduce((v, k) =>
+  v && typeof v === 'object' && Object.hasOwn(v, k) ? v[k] : undefined, table);
 
 /**
  * Runs one command line. `host` provides:
@@ -69,6 +77,7 @@ const numeric = v => typeof v === 'number' || (typeof v === 'string' && /^-?\d+(
 export async function runSlash(command, host) {
   let pipe = '';
   for (const raw of splitPipeline(String(command ?? ''))) {
+    if (/^\/(\/|#)/.test(raw)) continue; // `// note` and `/# note` are comments
     if (raw.includes('{:')) throw Error('暂不支持斜杠命令里的代码块 {: … :}。');
     // {{pipe}} is filled in after the macros, so a previous result is never read as a macro itself.
     const { name, named, unnamed: given } = parseCommand(raw.replace(/\{\{pipe\}\}/gi, PIPE));
@@ -89,10 +98,11 @@ async function step(name, named, unnamed, host) {
   const keyOf = () => {
     const key = named.key ?? named.name ?? (/^(get|flush|inc|dec)/.test(name) ? unnamed : '');
     if (!String(key).trim()) throw Error(`/${name} 需要变量名。`);
-    return String(key).trim();
+    return safeKey(String(key).trim());
   };
   const read = (key, index) => {
-    const value = vars().get()[key];
+    const table = vars().get();
+    const value = Object.hasOwn(table, key) ? table[key] : key.includes('.') ? dotted(table, key) : undefined;
     if (index === undefined || index === '') return value;
     const inner = typeof value === 'string' ? parse(value) : value;
     return inner && typeof inner === 'object' ? inner[index] : undefined;
@@ -101,9 +111,13 @@ async function step(name, named, unnamed, host) {
     const table = { ...vars().get() };
     if (index === undefined || index === '') table[key] = value;
     else {
+      safeKey(index);
       const current = typeof table[key] === 'string' ? parse(table[key]) : table[key];
-      const inner = Array.isArray(current) ? [...current] : current && typeof current === 'object' ? { ...current } : {};
-      inner[Array.isArray(inner) && /^\d+$/.test(index) ? Number(index) : index] = value;
+      const position = /^\d+$/.test(index);
+      const inner = Array.isArray(current) ? [...current] : current && typeof current === 'object' ? { ...current }
+        : position ? [] : {};
+      if (Array.isArray(inner) && !position) throw Error(`变量 ${key} 是列表，index= 要用数字。`);
+      inner[Array.isArray(inner) ? Number(index) : index] = value;
       table[key] = inner;
     }
     await vars().set(table);
@@ -111,7 +125,8 @@ async function step(name, named, unnamed, host) {
   };
   const operands = () => unnamed.split(/\s+/).filter(Boolean).map(t => {
     if (numeric(t)) return Number(t);
-    const v = vars().get()[t];
+    const chat = host.vars('chat').get(), global = host.vars('global').get();
+    const v = Object.hasOwn(chat, t) ? chat[t] : Object.hasOwn(global, t) ? global[t] : undefined;
     if (!numeric(v)) throw Error(`/${name} 的参数不是数字：${t.slice(0, 40)}`);
     return Number(v);
   });
@@ -131,9 +146,9 @@ async function step(name, named, unnamed, host) {
       return write(key, next, named.index);
     }
     case 'incvar': case 'incglobalvar': case 'decvar': case 'decglobalvar': {
-      const key = keyOf(), old = read(key);
+      const key = keyOf(), old = read(key, named.index);
       if (old !== undefined && old !== '' && !numeric(old)) throw Error(`变量 ${key} 不是数字。`);
-      return write(key, Number(old || 0) + (name.startsWith('inc') ? 1 : -1));
+      return write(key, Number(old || 0) + (name.startsWith('inc') ? 1 : -1), named.index);
     }
     case 'flushvar': case 'flushglobalvar': {
       const key = keyOf(), table = { ...vars().get() };
@@ -144,11 +159,16 @@ async function step(name, named, unnamed, host) {
     case 'listvar': return { local: host.vars('chat').get(), global: host.vars('global').get() };
     case 'add': return operands().reduce((a, b) => a + b, 0);
     case 'mul': return operands().reduce((a, b) => a * b, 1);
-    case 'sub': case 'div': case 'mod': {
+    case 'sub': {
+      const [first, ...rest] = operands();
+      if (!rest.length) throw Error('/sub 需要至少两个数。');
+      return rest.reduce((a, b) => a - b, first);
+    }
+    case 'div': case 'mod': {
       const [a, b] = operands();
       if (b === undefined) throw Error(`/${name} 需要两个数。`);
-      if (name !== 'sub' && b === 0) throw Error('不能除以 0。');
-      return name === 'sub' ? a - b : name === 'div' ? a / b : a % b;
+      if (b === 0) throw Error('不能除以 0。');
+      return name === 'div' ? a / b : a % b;
     }
     case 'len': {
       const v = parse(unnamed);
@@ -166,11 +186,14 @@ async function step(name, named, unnamed, host) {
       await host.createMessage({ role: 'assistant', name: named.name, message: unnamed });
       return '';
     }
-    case 'cut': await host.deleteMessages(unnamed); return '';
+    case 'cut':
+      if (!unnamed.trim()) throw Error('/cut 需要消息编号或范围。');
+      await host.deleteMessages(unnamed); return '';
     case 'inject': {
       if (!named.id) throw Error('/inject 需要 id=。');
       if ((named.position ?? 'after') !== 'chat')
         throw Error('/inject 只支持 position=chat（按深度插入聊天记录）。');
+      if (!unnamed.trim()) { host.uninject(named.id); return ''; } // an empty value removes it, as in SillyTavern
       host.inject({ id: named.id, position: 'in_chat', depth: Number(named.depth ?? 4) || 0,
         role: ['user', 'assistant', 'system'].includes(named.role) ? named.role : 'system', content: unnamed });
       return '';
