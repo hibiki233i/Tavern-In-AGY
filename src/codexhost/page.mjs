@@ -1,6 +1,8 @@
 import { str, isPlainObject, objOf, frameFields, resourceWrite } from './helper-protocol.mjs';
 import { stripLiteral } from 'strip-literal';
 export { frameFields, resourceWrite };
+// For tests: the shell's relay script, which only ever runs inside the sandbox.
+export { sandboxRelay };
 
 // Tavern Studio reader for the CodexHost page and Web right sidebar.
 // Bundled as standalone ESM so the Host can load it as-is. Every RPC here maps
@@ -8,7 +10,7 @@ export { frameFields, resourceWrite };
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
-export const READER_VERSION = '0.11.4';
+export const READER_VERSION = '0.11.5';
 export function versionWarning(versions) {
   if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
   if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
@@ -59,6 +61,14 @@ const READING_KEY = 'tavern-studio:reading';
 const DOCK_KEY = 'tavern-studio:dock';
 const DOCK_MIN = 96; // px: the grip, one line of the input and a row of buttons
 const DOCK_MAX_SHARE = 0.75;
+// v0.11.5: the resident assistant's stage and hand-sized plates, kept per browser like the dock.
+const HELPER_KEY = 'tavern-studio:helper';
+const HELPER_MIN = 160; // px: room for a script's button row and a small popup
+const HELPER_MAX_SHARE = 0.8;
+const PLATE_KEY = 'tavern-studio:plates';
+const PLATE_MIN_H = 80;
+const PLATE_MIN_W = 200;
+const PLATE_KEEP = 300; // remembered plate sizes, oldest dropped first
 const READING_LIMITS = { size: [12, 24], leading: [1.4, 2.4], zoom: [80, 130] };
 const READING_WIDTHS = [['', '默认（约 38 字宽）'], ['30rem', '窄'], ['46rem', '宽'], ['56rem', '更宽'], ['none', '铺满']];
 const READING_DEFAULT = { size: null, leading: null, width: '', zoom: 100 };
@@ -1046,6 +1056,9 @@ const SANDBOX_MAX = 2400;
 const SANDBOX_START = 120;
 const SANDBOX_MESSAGE = 'ts-sandbox-height';
 const SANDBOX_INNER = 'ts-sandbox-inner';
+// reader -> shell: a fixed frame (the resident assistant, a plate sized by hand) lets the card's
+// document fill the shell and scroll inside it, so fixed popups and vh units get a real viewport.
+const SANDBOX_FIT = 'ts-sandbox-fit';
 const SANDBOX_INK = {
   dark: { ink: '#d8cfbf', bright: '#eee6d7', rule: '#554c40', stop: '#e07259' },
   light: { ink: '#2a2721', bright: '#14120e', rule: '#a2a498', stop: '#ab3d28' },
@@ -1245,18 +1258,22 @@ function sandboxProbe() {
 // Runs in the shell. Accepts heights only from its own card frame and relays them with the token.
 // Any blocked child-frame navigation fires a frame-src CSP violation on the shell (even when a
 // script redirects synchronously before the first load) or a second load; the frame is removed
-// and a short note takes its place. Without the bridge this is the stage-five relay, byte for byte.
-function sandboxRelay(token, bridge = false) {
-  return `(function(){var t=${JSON.stringify(token)},f=document.querySelector("iframe"),loads=0,last=-1;`
+// and a short note takes its place. A fixed shell leaves the card frame at the shell's own size
+// (the stylesheet's 100%) and keeps reporting the content height, so turning auto back on is instant.
+function sandboxRelay(token, bridge = false, fixed = false) {
+  return `(function(){var t=${JSON.stringify(token)},f=document.querySelector("iframe"),loads=0,last=-1,ih=-1,fixed=${fixed ? 'true' : 'false'};`
     + `function send(h){h=Math.max(0,Math.min(${SANDBOX_MAX},Math.ceil(h)));if(h===last)return;last=h;`
     + `parent.postMessage({type:${JSON.stringify(SANDBOX_MESSAGE)},token:t,height:h},"*");}`
+    + 'function fit(){if(f)f.style.height=fixed||ih<0?"":ih+"px";}'
+    + 'addEventListener("message",function(e){var d=e.data;if(e.source!==parent||!d||typeof d!=="object"'
+    + `||d.type!==${JSON.stringify(SANDBOX_FIT)}||d.token!==t)return;fixed=d.fixed===true;fit();if(!fixed&&ih>=0){last=-1;send(ih);}});`
     + 'function stop(){if(!f)return;f.remove();f=null;'
     + `var p=document.createElement("p");p.textContent=${JSON.stringify(SANDBOX_STOP_TEXT)};document.body.append(p);`
     + 'send(p.getBoundingClientRect().bottom);}'
     + 'addEventListener("securitypolicyviolation",function(e){if(/frame-src/i.test(e.effectiveDirective||e.violatedDirective||""))stop();});'
     + 'addEventListener("message",function(e){if(!f||e.source!==f.contentWindow)return;var d=e.data;'
     + `if(!d||typeof d!=="object"||d.type!==${JSON.stringify(SANDBOX_INNER)}||typeof d.height!=="number"||!isFinite(d.height))return;`
-    + `var h=Math.max(0,Math.min(${SANDBOX_MAX},Math.ceil(d.height)));f.style.height=h+"px";send(h);});`
+    + `var h=Math.max(0,Math.min(${SANDBOX_MAX},Math.ceil(d.height)));ih=h;if(!fixed)f.style.height=h+"px";send(h);});`
     + 'if(f)f.addEventListener("load",function(){loads+=1;if(loads>=2)stop();});'
     + (bridge ? sandboxBridgeRelay() : '')
     + '})();';
@@ -1428,7 +1445,7 @@ function helperRuntimeTag(bridge) {
 // Widgets and the resident assistant receive a bridge. Their script-src is
 // 'unsafe-inline' and must stay so (CSP ignores 'unsafe-inline' once any nonce is listed), so the
 // shim and helper scripts share the probe's nonce slot — a nonce on a static plate, none on a widget.
-function buildSandboxDoc(rawHtml, { token, allowCardScripts, ink, bridge = null, imageHosts = [], httpsImages = false }) {
+function buildSandboxDoc(rawHtml, { token, allowCardScripts, ink, bridge = null, imageHosts = [], httpsImages = false, fixed = false }) {
   const tone = ink === 'light' ? 'light' : 'dark';
   const markup = String(rawHtml ?? '').replace(/<base\b[^>]*>/gi, '');
   const nonce = allowCardScripts ? '' : randomToken();
@@ -1452,7 +1469,7 @@ function buildSandboxDoc(rawHtml, { token, allowCardScripts, ink, bridge = null,
     + markup;
   return sandboxHead(policy, tone, sandboxShellStyle(tone)) + '</head><body>'
     + `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" title="卡片内容" srcdoc="${attrText(card)}"></iframe>`
-    + `<script${nonceAttr}>${sandboxRelay(token, Boolean(bridge))}</script></body></html>`;
+    + `<script${nonceAttr}>${sandboxRelay(token, Boolean(bridge), fixed)}</script></body></html>`;
 }
 
 // Recovery is a separate RPC with its own time budget. A retry must never
@@ -1657,8 +1674,29 @@ export function mount(container, api, context) {
   const helperTitle = h('summary', {});
   const helperActions = h('div', {});
   const helperReview = h('div', {});
-  const helperStage = h('div', {});
-  helperPanel.append(helperTitle, helperActions, helperReview, helperStage);
+  // The assistant's frame has a stage of its own: a height the reader drags, or the whole reader at once,
+  // so a script's page, floating buttons and popups are not squeezed into a strip.
+  const helperStage = h('div', { class: 'ts-helper-stage' });
+  const helperBar = h('div', { class: 'ts-helper-bar' },
+    h('span', { text: '酒馆助手 · 铺满阅读器' }),
+    h('button', { type: 'button', class: 'ts-mini', text: '退出铺满', onclick: () => setHelperFull(false) }));
+  const helperGrip = h('div', {
+    class: 'ts-helper-grip ts-frame-grip', role: 'separator', 'aria-orientation': 'horizontal', tabindex: '0',
+    'aria-label': '酒馆助手高度', title: '拖动调整助手高度，双击恢复默认',
+    'aria-description': '上下方向键调整高度，按住 Shift 调得更快，Esc 恢复默认高度',
+    onpointerdown: (event) => gripDrag(helperGrip, event, (dx, dy) => setHelperHeight(helperDragStart + dy, false),
+      () => setHelperHeight(helperHeight), () => { helperDragStart = helperStage.getBoundingClientRect().height; }),
+    onkeydown: (event) => {
+      const next = gripStep(event, helperStage.getBoundingClientRect().height, HELPER_MIN, helperLimit());
+      if (next === undefined) return;
+      setHelperHeight(next);
+      announce(next === null ? '酒馆助手恢复默认高度' : `酒馆助手高度 ${helperHeight} 像素`);
+    },
+    ondblclick: () => setHelperHeight(null),
+  });
+  helperPanel.append(helperTitle, helperActions, helperReview, helperStage, helperGrip);
+  helperPanel.addEventListener('toggle', () => { if (!helperPanel.open && helperFull) setHelperFull(false); });
+  let helperHeight = null, helperFull = false, helperDragStart = 0;
   let resident = null, proposal = null;
   // Helper calls into the reader: the resident's answers to the reader's own calls, globals it shared,
   // generation requests waiting for their job, and the persisted variable scopes plates start from.
@@ -1781,6 +1819,117 @@ export function mount(container, api, context) {
     setDockHeight(next);
     announce(next === null ? '底部栏恢复自动高度' : `底部栏高度 ${dockHeight} 像素`);
   }
+  // ---------- frame grips: the resident assistant's stage and hand-sized plates
+  // While a grip is held, frames ignore the pointer (the stylesheet keys on is-frame-resizing), so a
+  // drag that crosses a sandbox never loses its pointer to the card's document.
+
+  function gripDrag(grip, event, onMove, onEnd, onStart) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const x0 = event.clientX, y0 = event.clientY;
+    let moved = false, done = false;
+    onStart?.();
+    grip.setPointerCapture?.(event.pointerId);
+    const move = (e) => {
+      const dx = e.clientX - x0, dy = e.clientY - y0;
+      // A click (or the first of a double click) leaves the size as it was.
+      if (!moved && Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
+      if (!moved) root.classList.add('is-frame-resizing');
+      moved = true;
+      onMove(dx, dy);
+    };
+    const end = () => {
+      if (done) return;
+      done = true;
+      for (const [type, fn] of listeners) grip.removeEventListener(type, fn);
+      root.classList.remove('is-frame-resizing');
+      if (moved) onEnd();
+    };
+    const listeners = [['pointermove', move], ['pointerup', end], ['pointercancel', end], ['lostpointercapture', end]];
+    for (const [type, fn] of listeners) grip.addEventListener(type, fn);
+  }
+  // Arrow keys step a grip, Home and End go to the limits, Escape goes back to automatic (null).
+  // Returns undefined for any other key.
+  function gripStep(event, current, min, max, keys = ['ArrowDown', 'ArrowUp']) {
+    const step = event.shiftKey ? 64 : 16;
+    let next;
+    if (event.key === keys[0]) next = current + step;
+    else if (event.key === keys[1]) next = current - step;
+    else if (event.key === 'Home') next = min;
+    else if (event.key === 'End') next = max;
+    else if (event.key === 'Escape') next = null;
+    else return undefined;
+    event.preventDefault();
+    event.stopPropagation();
+    return next;
+  }
+
+  try {
+    const saved = JSON.parse(win.localStorage?.getItem(HELPER_KEY) ?? 'null')?.height;
+    if (Number.isFinite(saved) && saved >= HELPER_MIN) helperHeight = Math.round(saved);
+  } catch { /* storage may be blocked */ }
+  // The manuscript keeps a fifth of the page however tall the stage was saved on a bigger window.
+  const helperLimit = () => {
+    const total = root.clientHeight;
+    return total > 0 ? Math.max(HELPER_MIN, Math.round(total * HELPER_MAX_SHARE)) : HELPER_MIN * 12;
+  };
+  function applyHelperHeight() {
+    const px = helperHeight === null ? null : Math.min(Math.max(helperHeight, HELPER_MIN), helperLimit());
+    if (px === null) helperStage.style.removeProperty('--ts-helper-h');
+    else helperStage.style.setProperty('--ts-helper-h', `${px}px`);
+    helperGrip.setAttribute('aria-valuetext', px === null ? '默认高度' : `${px} 像素`);
+  }
+  function setHelperHeight(px, persist = true) {
+    helperHeight = px === null ? null : Math.round(Math.min(Math.max(px, HELPER_MIN), helperLimit()));
+    applyHelperHeight();
+    if (!persist) return;
+    try {
+      if (helperHeight === null) win.localStorage?.removeItem(HELPER_KEY);
+      else win.localStorage?.setItem(HELPER_KEY, JSON.stringify({ height: helperHeight }));
+    } catch { /* storage may be blocked */ }
+  }
+  // Covering the reader is for this sitting only; a proposal waiting for confirmation always ends it,
+  // because its buttons sit in the panel the stage would cover.
+  function setHelperFull(on) {
+    helperFull = Boolean(on) && !helperPanel.hidden && Boolean(resident?.frame);
+    if (helperFull) helperPanel.open = true;
+    helperPanel.classList.toggle('is-full', helperFull);
+  }
+  applyHelperHeight();
+
+  // A plate sized by hand keeps that size for every plate of the same card with the same title and kind,
+  // in this browser, until the reader double-clicks its grip. Anything else stays automatic.
+  let plateSizes = null;
+  function plateSizesNow() {
+    if (plateSizes) return plateSizes;
+    plateSizes = new Map();
+    try {
+      const saved = JSON.parse(win.localStorage?.getItem(PLATE_KEY) ?? 'null');
+      if (Array.isArray(saved)) {
+        for (const entry of saved.slice(-PLATE_KEEP)) {
+          if (!Array.isArray(entry) || typeof entry[0] !== 'string' || entry[0].length > 400) continue;
+          const size = plateSizeOf(entry[1]);
+          if (size) plateSizes.set(entry[0], size);
+        }
+      }
+    } catch { /* storage may be blocked */ }
+    return plateSizes;
+  }
+  function plateSizeOf(value) {
+    if (!value || typeof value !== 'object') return null;
+    const height = Number.isFinite(value.height) ? Math.round(Math.min(Math.max(value.height, PLATE_MIN_H), SANDBOX_MAX)) : null;
+    if (height === null) return null;
+    const width = Number.isFinite(value.width) && value.width >= PLATE_MIN_W ? Math.round(value.width) : null;
+    return { height, width };
+  }
+  function rememberPlate(id, size) {
+    const sizes = plateSizesNow();
+    sizes.delete(id);
+    if (size) sizes.set(id, size);
+    while (sizes.size > PLATE_KEEP) sizes.delete(sizes.keys().next().value);
+    try { win.localStorage?.setItem(PLATE_KEY, JSON.stringify([...sizes])); } catch { /* storage may be blocked */ }
+  }
+
   // ---------- full screen: the browser's own where it has one, otherwise the reader covers the screen.
   // iPhone Safari cannot put an element in full screen, and a phone browser shows the web client's
   // sidebar inside its own chrome; there the reader turns into a fixed layer over the whole viewport.
@@ -2605,6 +2754,13 @@ export function mount(container, api, context) {
     }
     if (data.type !== SANDBOX_MESSAGE || typeof data.height !== 'number' || !Number.isFinite(data.height)) return;
     const px = Math.round(Math.min(SANDBOX_MAX, Math.max(SANDBOX_MIN, data.height)));
+    // The resident assistant and a plate sized by hand keep the size the reader chose. A plate
+    // still remembers its content height for the moment its grip is reset.
+    if (frame.getAttribute('data-fit') === 'fixed') {
+      const key = frame.getAttribute('data-sandbox');
+      if (key) sandboxHeights.set(key, px);
+      return;
+    }
     if (frame.style.height === `${px}px`) return;
     // A reader parked at the end of the story stays there while plates settle.
     const atEnd = scroller.scrollHeight > scroller.clientHeight
@@ -2634,6 +2790,7 @@ export function mount(container, api, context) {
       forgetFrame(resident.token);
     }
     resident = null;
+    setHelperFull(false);
     helperStage.replaceChildren();
     helperActions.replaceChildren();
     helperPanel.hidden = true;
@@ -2715,6 +2872,8 @@ export function mount(container, api, context) {
       h('button', { type: 'button', class: 'ts-mini', text: expanded ? (accessOf(story).compatibility ? '本次停用资源并重载' : '撤销资源授权并重载') : '允许读取当前资源并重载',
         onclick: () => startAssistant(!expanded) }),
       h('button', { type: 'button', class: 'ts-mini', text: '重新加载', onclick: () => startAssistant(expanded) }),
+      h('button', { type: 'button', class: 'ts-mini', text: '铺满阅读器', title: '让助手占满整个阅读器，脚本的弹窗和悬浮按钮有足够空间',
+        onclick: () => { if (resident === slot) setHelperFull(true); } }),
       h('button', { type: 'button', class: 'ts-mini', text: '用助手预览当前输入', onclick: () => {
         if (!slot.frame || proposal || resident !== slot || held(state.story) || state.busy) return;
         if (!draftBox.isConnected) return bridgeRefused('请先在书房启用输入框，再预览草稿。');
@@ -2769,15 +2928,17 @@ export function mount(container, api, context) {
     helperGlobals.clear();
     const { token } = slot, floorIndex = lastIndex(state.story);
     const snapshot = { ...bridgeBase(state.story).base, floorIndex };
+    // The assistant is a page, not a plate: its document fills the stage and scrolls there, so the
+    // scripts' fixed buttons and popups are laid out against the stage rather than their own content.
     const frame = h('iframe', { class: 'ts-sandbox-frame', title: '酒馆助手脚本', sandbox: 'allow-scripts',
-      referrerpolicy: 'no-referrer', srcdoc: buildSandboxDoc('', { token, allowCardScripts: true, ink: root.dataset.ink,
-        imageHosts: state.story.imageHosts, bridge: { snapshot, scripts, resources, resident: true } }) });
+      referrerpolicy: 'no-referrer', 'data-fit': 'fixed', srcdoc: buildSandboxDoc('', { token, allowCardScripts: true, ink: root.dataset.ink,
+        imageHosts: state.story.imageHosts, bridge: { snapshot, scripts, resources, resident: true }, fixed: true }) });
     slot.sent = bridgeBase(state.story).key;
     slot.frame = frame;
     sandboxFrames.set(token, frame);
     Object.assign(slot, { floorIndex, resident: true });
     bridgeFrames.set(token, slot);
-    helperStage.replaceChildren(frame);
+    helperStage.replaceChildren(helperBar, frame);
     helperTitle.textContent = '酒馆助手 · 已载入 ' + scripts.length + ' 条脚本' + (slot.expanded ? ' · 已授权' : '');
   }
 
@@ -2838,6 +2999,7 @@ export function mount(container, api, context) {
     }, previous: helperTitle.textContent };
     item.timer = win.setTimeout(() => item.finish('修改已过期。'), deadline - Date.now());
     helperTitle.textContent = '酒馆助手 · 待确认 · ' + title;
+    setHelperFull(false);
     helperReview.replaceChildren(h('strong', { text: title }), h('pre', { text: preview }),
       h('button', { type: 'button', class: 'ts-mini', text: '拒绝修改', onclick: () => {
         if (!item.saving) item.finish('已拒绝修改。');
@@ -3224,6 +3386,7 @@ export function mount(container, api, context) {
         } };
       item.timer = win.setTimeout(() => item.finish('修改已过期。'), deadline - Date.now());
       helperTitle.textContent = '酒馆助手 · 待确认 · ' + title;
+      setHelperFull(false);
       helperPanel.open = true;
       helperReview.replaceChildren(h('strong', { text: title }), h('pre', { text: [...detail].slice(0, REVIEW_CHARS).join('') }),
         h('button', { type: 'button', class: 'ts-mini', text: '拒绝修改', onclick: () => item.finish('已拒绝修改。') }),
@@ -6629,6 +6792,7 @@ export function mount(container, api, context) {
     const bridged = widget && bridgeOn(story);
     const key = `${story.id}:${place}:${index}`;
     const sizeKey = `${key}:${seg.html.length}`;
+    const handKey = `${story.cardId ?? story.id}:${widget ? 'widget' : 'html'}:${typeof seg.title === 'string' ? seg.title.trim().slice(0, 120) : ''}`;
     const focus = `sandbox-${place}-${index}`;
     const title = (typeof seg.title === 'string' && seg.title.trim()) || (widget ? '美化面板' : '排版块');
     const seal = bridged ? '交互沙箱' : widget ? '空源沙箱' : '静态沙箱';
@@ -6664,8 +6828,10 @@ export function mount(container, api, context) {
         token = randomToken();
         // A plate redrawn alone after a quiet revision bakes in the story as it is now.
         const now = state.story?.id === story.id ? state.story : story;
-        body = sandboxFrame(token, seg.html, widget, `${title}（${seal}）`, sizeKey, bridged ? { story: now, place } : null, now.imageHosts,
-          bridgeOn(now) && accessOf(now).openHttps !== false);
+        const size = plateSizesNow().get(handKey) ?? null;
+        const frame = sandboxFrame(token, seg.html, widget, `${title}（${seal}）`, sizeKey, bridged ? { story: now, place } : null, now.imageHosts,
+          bridgeOn(now) && accessOf(now).openHttps !== false, Boolean(size));
+        body = plateStage(frame, token, sizeKey, handKey, size, title);
       }
       plate.replaceChildren(
         h('figcaption', { class: 'ts-sandbox-head' },
@@ -6683,17 +6849,94 @@ export function mount(container, api, context) {
     return plate;
   }
 
+  // The frame's mount on its plate, with a grip on the bottom edge (height) and one in the corner
+  // (height and width). A size set by hand fixes the frame: the card's document fills it and scrolls
+  // inside. Double-click or Escape on a grip goes back to the content's own height and the full width.
+  function plateStage(frame, token, sizeKey, handKey, size, title) {
+    const stage = h('div', { class: 'ts-sandbox-stage' });
+    let current = size, start = null;
+    const widthLimit = () => {
+      const plate = stage.parentElement;
+      if (!plate || typeof win.getComputedStyle !== 'function') return Infinity;
+      const style = win.getComputedStyle(stage);
+      const free = plate.clientWidth - (parseFloat(style.marginLeft) || 0) - (parseFloat(style.marginRight) || 0);
+      return free > 0 ? Math.max(PLATE_MIN_W, Math.floor(free)) : Infinity;
+    };
+    function apply(next, persist) {
+      const wasFixed = current !== null;
+      if (next) {
+        const height = Math.round(Math.min(Math.max(next.height, PLATE_MIN_H), SANDBOX_MAX));
+        const limit = widthLimit();
+        const width = next.width === null || next.width >= limit - 1 ? null : Math.round(Math.max(PLATE_MIN_W, next.width));
+        current = { height, width };
+        frame.setAttribute('data-fit', 'fixed');
+        frame.style.height = `${height}px`;
+        if (width === null) stage.style.removeProperty('width');
+        else stage.style.setProperty('width', `${width}px`);
+      } else {
+        current = null;
+        frame.removeAttribute('data-fit');
+        stage.style.removeProperty('width');
+        frame.style.height = `${sandboxHeights.get(sizeKey) ?? SANDBOX_START}px`;
+      }
+      stage.classList.toggle('is-sized', current !== null);
+      const text = current === null ? '自动高度' : `${current.height} 像素高${current.width === null ? '' : `，${current.width} 像素宽`}`;
+      heightGrip.setAttribute('aria-valuetext', text);
+      cornerGrip.setAttribute('aria-valuetext', text);
+      // The shell learns the new mode only on a change; a fixed frame built that way already knows.
+      if (wasFixed !== (current !== null)) frame.contentWindow?.postMessage({ type: SANDBOX_FIT, token, fixed: current !== null }, '*');
+      if (persist) rememberPlate(handKey, current);
+    }
+    const measure = () => {
+      const rect = frame.getBoundingClientRect();
+      start = { height: rect.height, width: current?.width ?? null, box: stage.getBoundingClientRect().width };
+    };
+    const heightGrip = h('div', {
+      class: 'ts-plate-grip ts-frame-grip', role: 'separator', 'aria-orientation': 'horizontal', tabindex: '0',
+      'aria-label': `${title}的高度`, title: '拖动调整面板高度，双击恢复自动',
+      'aria-description': '上下方向键调整高度，按住 Shift 调得更快，Esc 恢复自动高度',
+      onpointerdown: (event) => gripDrag(heightGrip, event, (dx, dy) => apply({ height: start.height + dy, width: start.width }, false),
+        () => apply(current, true), measure),
+      onkeydown: (event) => {
+        const next = gripStep(event, frame.getBoundingClientRect().height, PLATE_MIN_H, SANDBOX_MAX);
+        if (next === undefined) return;
+        apply(next === null ? null : { height: next, width: current?.width ?? null }, true);
+        announce(next === null ? '面板恢复自动高度' : `面板高度 ${current.height} 像素`);
+      },
+      ondblclick: () => apply(null, true),
+    });
+    const cornerGrip = h('div', {
+      class: 'ts-plate-corner ts-frame-grip', role: 'separator', tabindex: '0',
+      'aria-label': `${title}的大小`, title: '拖动调整面板宽度和高度，双击恢复自动',
+      'aria-description': '左右方向键调整宽度，按住 Shift 调得更快，Esc 恢复自动大小',
+      onpointerdown: (event) => gripDrag(cornerGrip, event,
+        (dx, dy) => apply({ height: start.height + dy, width: start.box + dx }, false), () => apply(current, true), measure),
+      onkeydown: (event) => {
+        const box = stage.getBoundingClientRect().width;
+        const next = gripStep(event, box, PLATE_MIN_W, widthLimit(), ['ArrowRight', 'ArrowLeft']);
+        if (next === undefined) return;
+        apply(next === null ? null : { height: frame.getBoundingClientRect().height, width: next }, true);
+        announce(next === null ? '面板恢复自动大小' : current.width === null ? '面板宽度铺满' : `面板宽度 ${current.width} 像素`);
+      },
+      ondblclick: () => apply(null, true),
+    });
+    stage.append(frame, heightGrip, cornerGrip);
+    if (size) apply(size, false);
+    else stage.classList.toggle('is-sized', false);
+    return stage;
+  }
+
   // sandbox="allow-scripts" and nothing else: no same-origin, forms, popups, modals, downloads
   // or top navigation. The shell inside holds no card markup, so this frame never navigates.
   // `bridge` bakes in the current snapshot and a fallback for older backends. The
   // opening is floor 0, like SillyTavern's first message.
-  function sandboxFrame(token, html, widget, label, sizeKey, bridge = null, imageHosts = [], httpsImages = false) {
+  function sandboxFrame(token, html, widget, label, sizeKey, bridge = null, imageHosts = [], httpsImages = false, fixed = false) {
     const floorIndex = bridge ? (bridge.place === 'open' ? 0 : Math.max(0, intOf(bridge.place, 0))) : 0;
     const frame = h('iframe', {
       class: 'ts-sandbox-frame', sandbox: 'allow-scripts', referrerpolicy: 'no-referrer', loading: 'lazy',
-      title: label, 'data-sandbox': sizeKey,
+      title: label, 'data-sandbox': sizeKey, ...(fixed ? { 'data-fit': 'fixed' } : {}),
       srcdoc: buildSandboxDoc(html, {
-        token, allowCardScripts: widget, ink: root.dataset.ink, imageHosts, httpsImages,
+        token, allowCardScripts: widget, ink: root.dataset.ink, imageHosts, httpsImages, fixed,
         bridge: bridge ? {
           snapshot: { ...bridgeBase(bridge.story).base, floorIndex },
           scripts: bridge.story.helperKey ? [] : activeHelpers(bridge.story),

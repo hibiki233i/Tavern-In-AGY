@@ -887,7 +887,113 @@
   margin-left: auto;
 }
 
-/* Height arrives from the frame's own report; the mount margin keeps the card's art off the plate edge. */
+/* The mount on the plate: its margin keeps the card's art off the plate edge and holds the grips.
+   A width set by hand never goes past the plate. */
+.ts-sandbox-stage {
+  position: relative;
+  max-width: calc(100% - 24px);
+  margin: 10px 12px 12px;
+}
+
+.ts-sandbox-stage > .ts-sandbox-frame {
+  width: 100%;
+  margin: 0;
+}
+
+/* The bottom edge sizes the height, the corner both. Shown on hover, and always once sized by hand. */
+.ts-plate-grip,
+.ts-plate-corner {
+  position: absolute;
+  z-index: 1;
+  touch-action: none;
+}
+
+.ts-plate-grip {
+  left: 0;
+  right: 16px;
+  bottom: -11px;
+  height: 10px;
+  cursor: ns-resize;
+}
+
+.ts-plate-corner {
+  right: -11px;
+  bottom: -11px;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+}
+
+.ts-plate-grip::after,
+.ts-helper-grip::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 50%;
+  width: 40px;
+  height: 4px;
+  margin-left: -20px;
+  border-radius: 2px;
+  background: var(--ts-rule-strong);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.ts-plate-corner::after {
+  content: "";
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 8px;
+  height: 8px;
+  border-right: 2px solid var(--ts-rule-strong);
+  border-bottom: 2px solid var(--ts-rule-strong);
+  border-bottom-right-radius: 2px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.ts-sandbox:hover .ts-frame-grip::after,
+.ts-sandbox-stage.is-sized .ts-frame-grip::after,
+.ts-helper-panel:hover .ts-helper-grip::after {
+  opacity: 0.55;
+}
+
+.ts-frame-grip:hover::after,
+.ts-frame-grip:focus-visible::after {
+  opacity: 1;
+  border-color: var(--hand);
+}
+
+.ts-plate-grip:hover::after,
+.ts-helper-grip:hover::after,
+.ts-plate-grip:focus-visible::after,
+.ts-helper-grip:focus-visible::after {
+  background: var(--hand);
+}
+
+.ts-frame-grip:focus-visible {
+  outline: none;
+}
+
+/* Touch screens have no hover: keep the grips in sight and give the finger a bigger target. */
+@media (hover: none) {
+  .ts-frame-grip::after { opacity: 0.55; }
+  .ts-plate-grip { bottom: -14px; height: 22px; }
+  .ts-plate-corner { right: -13px; bottom: -14px; width: 26px; height: 26px; }
+}
+
+/* While a grip is held, frames let the pointer pass so the drag never lands in a card's document. */
+.ts-root.is-frame-resizing iframe {
+  pointer-events: none;
+}
+
+.ts-root.is-frame-resizing,
+.ts-root.is-frame-resizing * {
+  user-select: none;
+}
+
+/* Height arrives from the frame's own report, or from the grip once the reader sized it by hand. */
 .ts-sandbox-frame {
   display: block;
   width: calc(100% - 24px);
@@ -4156,6 +4262,7 @@ textarea.ts-helper-code {
   .ts-director-setup { padding-inline: 10px; }
   .ts-sandbox-head { padding-left: 8px; }
   .ts-sandbox-frame { width: calc(100% - 16px); margin: 8px; }
+  .ts-sandbox-stage { max-width: calc(100% - 16px); margin: 8px 8px 12px; }
   .ts-sandbox-src { padding-inline: 8px; }
   .ts-bg-bar.is-asking { padding-right: 8px; }
   .ts-qrf-note { display: none; }
@@ -4416,10 +4523,85 @@ textarea.ts-helper-code {
 .ts-helper-panel summary { cursor: pointer; color: var(--ts-gamboge); }
 .ts-helper-panel .ts-mini { margin: 6px 10px 4px 0; }
 .ts-helper-panel pre { max-height: 10rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
-.ts-helper-panel .ts-sandbox-frame { min-height: 4rem; max-height: 28vh; }
 
-/* Leave room for the manuscript when the compact sidebar also shows the writer controls. */
+/* Open, the panel is as tall as its stage (capped by the grid row below). The stage is the assistant's
+   page: a height the reader drags, or a default that leaves the manuscript in view. */
 .ts-root:has(.ts-helper-panel[open]:not([hidden])) {
-  grid-template-rows: auto minmax(0, 1fr) fit-content(36%) var(--ts-dock-row, fit-content(40%));
+  grid-template-rows: auto minmax(0, 1fr) fit-content(85%) var(--ts-dock-row, fit-content(40%));
 }
-.ts-root .ts-helper-panel[open] { position: relative; z-index: 1; min-height: 0; }
+.ts-root .ts-helper-panel[open] { position: relative; z-index: 1; min-height: 0; max-height: none; }
+
+.ts-helper-stage {
+  position: relative;
+  height: var(--ts-helper-h, clamp(180px, 45vh, 560px));
+  margin: 6px 0 12px;
+  border: 1px solid var(--ts-rule);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.ts-helper-stage:empty,
+.ts-helper-stage:empty + .ts-helper-grip,
+.ts-helper-bar {
+  display: none;
+}
+
+.ts-helper-panel .ts-helper-stage > .ts-sandbox-frame {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  max-height: none;
+  margin: 0;
+}
+
+.ts-helper-grip {
+  position: relative;
+  height: 12px;
+  margin-top: -12px;
+  cursor: ns-resize;
+  touch-action: none;
+}
+
+@media (hover: none) {
+  .ts-helper-grip { height: 20px; margin-top: -16px; }
+}
+
+/* Covering the reader: the stage lifts out of the panel over the manuscript and the dock, under the
+   sheet and the desk, with a bar to come back. The panel itself stays where it was. */
+.ts-root .ts-helper-panel.is-full { position: static; }
+
+.ts-helper-panel.is-full .ts-helper-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  height: auto;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--ts-paper);
+}
+
+.ts-helper-panel.is-full .ts-helper-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 10px 4px 16px;
+  border-bottom: 1px solid var(--ts-rule);
+  background: var(--ts-sheet);
+  color: var(--ts-gamboge);
+  font-size: 12.5px;
+}
+
+.ts-helper-panel.is-full .ts-helper-bar .ts-mini { margin: 0; }
+
+.ts-helper-panel.is-full .ts-helper-stage > .ts-sandbox-frame {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+}
+
+.ts-helper-panel.is-full .ts-helper-grip { display: none; }

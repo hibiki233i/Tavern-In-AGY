@@ -211,7 +211,7 @@ async function runReaderProbe(script: string) {
   // Exercise the packaged reader closure with its real RPCs, skipping only the visual DOM.
   const page = readFileSync(join(outDir, 'page.mjs'), 'utf8');
   writeFileSync(join(outDir, 'probe.mjs'), page.replace('  render();\n  void load();\n  return dispose;',
-    '  return { state, applyView, async refresh(){const r=await call("get",{id:state.story.id});applyView(r.view,r.seq)}, readBackground, helperGens, renderBody, prime(){bodyKey=bodySignature()}, syncAssistant, startAssistant, sandboxFrame, floorVariables, helperDo, bridgeFrames, helperTitle, helperReview, reviewRequest, get proposal(){return proposal}, get resident(){return resident} };')
+    '  return { state, applyView, async refresh(){const r=await call("get",{id:state.story.id});applyView(r.view,r.seq)}, readBackground, helperGens, renderBody, prime(){bodyKey=bodySignature()}, syncAssistant, startAssistant, sandboxFrame, floorVariables, helperDo, bridgeFrames, helperTitle, helperReview, reviewRequest, plateStage, plateSizesNow, setHelperFull, helperGrip, get helperFull(){return helperFull}, get proposal(){return proposal}, get resident(){return resident} };')
     .replace('  function render() {', '  function render() { syncAssistant(); return;'));
   expect(runBackend(outDir, `
     import assert from 'node:assert/strict';
@@ -222,8 +222,9 @@ async function runReaderProbe(script: string) {
     await activate({ dataDir, handle(k, fn) { rpc[k] = fn; } });
     const control = {disabled:false};
     const el = () => ({ querySelectorAll(){return [control]}, style: { setProperty(){}, removeProperty(){} }, value: '', dataset: {},
-      classList: { contains(){return false}, toggle(){} }, replaceChildren(...kids){this.kids=kids}, append(){},
-      setAttribute(k,v){this[k]=v}, addEventListener(k,f){this[k]=f} });
+      classList: { contains(){return false}, toggle(){} }, replaceChildren(...kids){this.kids=kids}, append(...kids){(this.kids ??= []).push(...kids)},
+      setAttribute(k,v){this[k]=v}, getAttribute(k){return this[k] ?? null}, removeAttribute(k){delete this[k]},
+      getBoundingClientRect(){return {width:500,height:200}}, addEventListener(k,f){this[k]=f} });
     const doc = { createElement: el, documentElement: el(), addEventListener(){},
       defaultView: { MutationObserver: class {observe(){}}, addEventListener(){}, clearTimeout, setTimeout } };
     const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -636,5 +637,47 @@ it('queues both review paths and never carries direct variable receipts over a r
     const retry = store();
     o.proposal.finish();
     await retry;
+  `);
+});
+
+it('keeps hand-set plate and assistant sizes, tells the shell, and resets to automatic', async () => {
+  await runReaderProbe(`
+    const store = new Map();
+    doc.defaultView.localStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: k => store.delete(k) };
+    const key = (k, shift = false) => ({ key: k, shiftKey: shift, preventDefault(){}, stopPropagation(){} });
+    const o = mount({...el(),ownerDocument:doc},{backend:{invoke:(k,p)=>rpc[k](p)}});
+    const posted = [];
+    const frame = { ...el(), style: {}, contentWindow: { postMessage(m){ posted.push(m); } } };
+    const stage = o.plateStage(frame, 'tok', 'plate-key', 'card:widget:状态栏', null, '状态栏');
+    const [, grip, corner] = stage.kids;
+    assert.equal(frame['data-fit'], undefined);
+    grip.keydown(key('ArrowDown'));
+    assert.equal(frame['data-fit'], 'fixed');
+    assert.equal(frame.style.height, '216px');
+    assert.deepEqual(posted, [{ type: 'ts-sandbox-fit', token: 'tok', fixed: true }]);
+    assert.deepEqual(JSON.parse(store.get('tavern-studio:plates')), [['card:widget:状态栏', { height: 216, width: null }]]);
+    corner.keydown(key('ArrowLeft', true));
+    assert.deepEqual(o.plateSizesNow().get('card:widget:状态栏'), { height: 200, width: 436 });
+    assert.equal(posted.length, 1);
+    // A second reader built from the same browser storage starts the plate fixed at that size.
+    const again = mount({...el(),ownerDocument:doc},{backend:{invoke:(k,p)=>rpc[k](p)}});
+    const size = again.plateSizesNow().get('card:widget:状态栏');
+    const frame2 = { ...el(), style: {}, contentWindow: { postMessage(m){ posted.push(m); } } };
+    again.plateStage(frame2, 'tok2', 'plate-key', 'card:widget:状态栏', size, '状态栏');
+    assert.equal(frame2['data-fit'], 'fixed');
+    assert.equal(frame2.style.height, '200px');
+    assert.equal(posted.length, 1);
+    grip.keydown(key('Escape'));
+    assert.equal(frame['data-fit'], undefined);
+    assert.equal(frame.style.height, '120px');
+    assert.deepEqual(posted.at(-1), { type: 'ts-sandbox-fit', token: 'tok', fixed: false });
+    assert.deepEqual(JSON.parse(store.get('tavern-studio:plates')), []);
+    o.helperGrip.keydown(key('ArrowDown', true));
+    assert.deepEqual(JSON.parse(store.get('tavern-studio:helper')), { height: 264 });
+    o.helperGrip.keydown(key('Escape'));
+    assert.equal(store.has('tavern-studio:helper'), false);
+    // Covering the reader needs a loaded assistant.
+    o.setHelperFull(true);
+    assert.equal(o.helperFull, false);
   `);
 });

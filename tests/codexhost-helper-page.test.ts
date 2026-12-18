@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { dynamicImports, frameFields, resourceWrite, networkHosts, sandboxPolicy, scriptReview } from '../src/codexhost/page.mjs';
+import { dynamicImports, frameFields, resourceWrite, networkHosts, sandboxPolicy, sandboxRelay, scriptReview } from '../src/codexhost/page.mjs';
+import { runInNewContext } from 'node:vm';
 
 describe('CodexHost helper page sandbox options', () => {
   it('rewrites https module imports into awaited imports and leaves everything else alone', () => {
@@ -78,4 +79,47 @@ it('keeps compact imports separate from comments, example strings, templates and
 it('scopes exact image hosts to img-src, including when the bridge is off', () => {
   const policy = sandboxPolicy("'nonce-abc'", [], ['pic.example','*.example.org','img.example; script-src *','bad:443']);
   expect(policy).toBe(sandboxPolicy("'nonce-abc'").replace('img-src data:;', 'img-src data: https://pic.example;'));
+});
+
+describe('CodexHost sandbox shell sizing', () => {
+  function shell(fixed: boolean) {
+    const listeners: ((e: { source: unknown; data: unknown }) => void)[] = [];
+    const posted: { height: number }[] = [];
+    const parent = { postMessage(m: { height: number }) { posted.push(m); } };
+    const inner = {};
+    const frame = { style: { height: '' }, contentWindow: inner, addEventListener() {} };
+    runInNewContext(sandboxRelay('tok', false, fixed), {
+      parent, document: { querySelector: () => frame },
+      addEventListener: (type: string, fn: (e: { source: unknown; data: unknown }) => void) => { if (type === 'message') listeners.push(fn); },
+    });
+    const fire = (source: unknown, data: unknown) => listeners.forEach(fn => fn({ source, data }));
+    return { frame, posted, report: (height: number) => fire(inner, { type: 'ts-sandbox-inner', height }),
+      fit: (data: unknown, source: unknown = parent) => fire(source, data) };
+  }
+
+  it('lets a fixed card frame fill the shell and keeps reporting its content height', () => {
+    const s = shell(true);
+    s.report(500);
+    expect(s.frame.style.height).toBe('');
+    expect(s.posted.at(-1)?.height).toBe(500);
+    s.fit({ type: 'ts-sandbox-fit', token: 'other', fixed: false });
+    s.fit({ type: 'ts-sandbox-fit', token: 'tok', fixed: false }, {});
+    expect(s.frame.style.height).toBe('');
+    s.fit({ type: 'ts-sandbox-fit', token: 'tok', fixed: false });
+    expect(s.frame.style.height).toBe('500px');
+    // The reader hears the content height again so the plate can go back to it.
+    expect(s.posted.map(m => m.height)).toEqual([500, 500]);
+  });
+
+  it('switches an automatic frame to fixed and back', () => {
+    const s = shell(false);
+    s.report(300);
+    expect(s.frame.style.height).toBe('300px');
+    s.fit({ type: 'ts-sandbox-fit', token: 'tok', fixed: true });
+    expect(s.frame.style.height).toBe('');
+    s.report(320);
+    expect(s.frame.style.height).toBe('');
+    s.fit({ type: 'ts-sandbox-fit', token: 'tok', fixed: false });
+    expect(s.frame.style.height).toBe('320px');
+  });
 });
