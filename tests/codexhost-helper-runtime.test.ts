@@ -188,12 +188,15 @@ it('lets the model call registered tools through the text protocol, only with th
 it('runs the request hooks on the real request and answers the reader with the rewritten messages', async () => {
   const { api, receive, rpcs } = opened({ requestHook: true });
   api.eventOn('chat_completion_prompt_ready', (data: any) => { data.chat.push({ role: 'system', content: '追加' }); });
+  api.eventOn('generate_after_data', (request: any) => {
+    request.prompt = request.prompt.map((part: any) => part.content === 'b' ? { ...part, content: '改写' } : part);
+  });
   api.injectPrompts([{ id: 'deep', role: 'user', position: 'in_chat', depth: 2, content: '深处' }], { once: true });
   receive({ type: 'ts:call', payload: { id: 9, method: 'hookRequest', params: { parts: [
     { role: 'system', content: 'a' }, { role: 'user', content: 'b' }] } } });
   await vi.waitFor(() => expect(rpcs()).toHaveLength(1));
   expect(rpcs()[0]).toEqual({ id: 0, method: 'callResult', params: { id: 9, result: [
-    { role: 'system', content: 'a' }, { role: 'user', content: '深处' }, { role: 'user', content: 'b' }, { role: 'system', content: '追加' }] } });
+    { role: 'system', content: 'a' }, { role: 'user', content: '深处' }, { role: 'user', content: '改写' }, { role: 'system', content: '追加' }] } });
   receive({ type: 'ts:call', payload: { id: 10, method: 'nope', params: {} } });
   await vi.waitFor(() => expect(rpcs()).toHaveLength(2));
   expect(rpcs()[1].params).toMatchObject({ id: 10, error: expect.any(String) });
@@ -605,7 +608,8 @@ it('rejects an async message updater that resumes after an identical-text rotati
 
 it('diagnoses MVU module failures without showing signed paths or granting extra network access', () => {
   const error = new TypeError('Failed to fetch dynamically imported module: https://testingcf.jsdelivr.net/gh/example/bundle.js?key=PRIVATE');
-  const explain = (network:boolean, networkHosts:string[]) => opened({network,networkHosts}).child.__tsErrorText(error);
+  const explain = (network:boolean, networkHosts:string[]) => opened({openHttps:false,network,networkHosts}).child.__tsErrorText(error);
+  expect(opened({network:false}).child.__tsErrorText(error)).toContain('依赖模块');
   expect(explain(false,[])).toMatch(/testingcf\.jsdelivr\.net.*联网开关未开启/);
   expect(explain(true,['cdn.jsdelivr.net'])).toContain('不在酒馆助手允许的网址中');
   for (const host of ['testingcf.jsdelivr.net','*.jsdelivr.net']) {

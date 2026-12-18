@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import type { LorebookEntry, PresetPromptItem } from '../core/types.js';
 import { activateCandidate, candidatesOf, type Candidate, type Floor, type Story } from './store.js';
 
-/** Per-story switches for what the helper may do beyond the reviewed bridge. All start off. */
+/** Per-story switches for what the helper may do beyond the reviewed bridge. HTTPS is enabled with the bridge by default. */
 export type HelperAccess = {
   /** generate() / generateRaw() start a real model request through the background executor. */
   generate: boolean;
@@ -14,18 +14,22 @@ export type HelperAccess = {
   requestHook: boolean;
   /** Tool calls: tool descriptions go into requests and the model's calls run the registered functions. */
   toolCalls: boolean;
-  /** Scripts may load modules and fetch from the listed hosts (https only). */
+  /** Enabled for existing and new bridged stories without rewriting the stored host lists. */
+  openHttps: boolean;
+  /** Restricted mode uses the previously saved hosts when network is enabled. */
   network: boolean;
   networkHosts: string[];
   /** The assistant document carries a SillyTavern-shaped skeleton (#chat, .mes, #send_textarea). */
   hostDom: boolean;
+  /** Provide a Tavern mount point, template compiler and active story resources at startup. */
+  compatibility: boolean;
   /** The assistant keeps running while another page of the studio is open. */
   keepAlive: boolean;
 };
 
 export const HELPER_ACCESS_DEFAULT: HelperAccess = Object.freeze({
   generate: false, directWrite: false, requestHook: false, toolCalls: false,
-  network: false, networkHosts: [] as string[], hostDom: false, keepAlive: false,
+  openHttps: true, network: false, networkHosts: [] as string[], hostDom: false, compatibility: false, keepAlive: false,
 }) as HelperAccess;
 
 const HOST = /^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
@@ -60,7 +64,7 @@ export function helperAccessOf(raw: unknown, strict = false): HelperAccess {
   }
   const v = raw as Record<string, unknown>;
   const out = { ...HELPER_ACCESS_DEFAULT, networkHosts: [] as string[] };
-  for (const key of ['generate', 'directWrite', 'requestHook', 'toolCalls', 'network', 'hostDom', 'keepAlive'] as const) {
+  for (const key of ['generate', 'directWrite', 'requestHook', 'toolCalls', 'openHttps', 'network', 'hostDom', 'compatibility', 'keepAlive'] as const) {
     if (v[key] === undefined) continue;
     if (typeof v[key] !== 'boolean') {
       if (strict) throw Error('助手权限设置无效。');

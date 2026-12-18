@@ -1,3 +1,4 @@
+import { renderTag, templateInjections, templateBooks, initialVariables, promptEntry } from './prompt-template.js';
 import { buildBopomofoFilterHint, filterSensitiveWordsToBopomofo } from '../core/bopomofo-filter.js';
 import { buildPromptPaddingBlock } from '../core/prompt-padding.js';
 import { scanLorebooks } from '../core/lorebook-engine.js';
@@ -8,7 +9,6 @@ import { compilePreset, compareInChatDepthBlocks } from '../core/preset-parser.j
 import { applyRegexScripts, closeDanglingCotTags, foldUnknownCustomTags, resolveRegexScripts,
   sanitizeStaticHtml, splitFloorSegments, type FloorSegment } from '../core/regex-engine.js';
 import { blankSpans, findProtectedSpans, removeSpans, type TextSpan } from '../core/text-ranges.js';
-import type { HostEjsContext } from './ejs-sandbox.js';
 import type { Lorebook, LorebookEntry, RegexScript } from '../core/types.js';
 import { getEffectiveDbBoundaryOrdinal, hasAnyDbDataRows } from '../core/table-db-engine.js';
 import type { PendingPlotPlan, StoryTableDatabaseState } from '../core/table-db-types.js';
@@ -112,14 +112,6 @@ export function macroContext(s: Story, persona: string, input?: string, turn = s
   };
 }
 
-// The sandbox exposes the current variable map as "variables". Keep its raw-template fallback.
-function renderWithVars(raw: string, context: HostEjsContext) {
-  if (!/\bvars\b/.test(raw)) return renderTemplate!(raw, context);
-  const template = raw.replace(/^(\s*@@preprocessing\s*\r?\n)?/i, '$1<% locals.vars = variables; %>');
-  const result = renderTemplate!(template, context);
-  return result === template ? raw : result;
-}
-
 function openingResult(s: Story, persona: string, books: Lorebook[]) {
   const raw = greeting(s.card, s.greetingIndex);
   let narrative = removeSpans(raw, findMvuBlocks(raw)).replace(/<initvar>[\s\S]*?<\/initvar>/gi, '');
@@ -127,8 +119,9 @@ function openingResult(s: Story, persona: string, books: Lorebook[]) {
   const statData = ejsEvaluated ? structuredClone(s.initState) : s.initState;
   const vars = { ...s.chatVariables };
   if (ejsEvaluated) {
-    narrative = renderWithVars(narrative, { statData, vars, card: s.card, userName: s.player,
-      lorebooks: selectedBooks(s.card, books, s.embeddedLorebookEnabled) });
+    const lorebooks = selectedBooks(s.card, books, s.embeddedLorebookEnabled);
+    narrative = renderTemplate!(narrative, { statData, vars, card: s.card, userName: s.player,
+      lorebooks, initial: initialVariables(templateBooks(lorebooks)), jsonKeys: s.helperJsonKeys });
     if (Buffer.byteLength(narrative) > VIEW_LIMIT) throw viewError();
   }
   guardExpansion(narrative, { char: s.card.name, charifnotgroup: s.card.name, user: s.player,
@@ -170,6 +163,8 @@ export function composePrompt(s: Story, input: string, library: Library,
   const { preset, books, persona, globalRegex } = resources(s, library);
   const ctx = macroContext({ ...s, floors }, persona, input);
   const active = activeBooks(s, books, options);
+  const templates = s.ejsEnabled ? templateBooks(active) : active;
+  const defaults = s.ejsEnabled ? initialVariables(templates) : {};
   const takeover = tableTakesOver(s, options);
   const ejsStatData = structuredClone(options.baseState ?? ctx.statData ?? {});
   const ejsVars = { ...s.chatVariables };
@@ -179,10 +174,17 @@ export function composePrompt(s: Story, input: string, library: Library,
   const opening = initial.opening;
   let ejsEvaluated = initial.ejsEvaluated;
   // Only authored settings go through this path. History and action are data.
+  const messages: PromptPart[] = [
+    { role: 'assistant', content: opening },
+    ...floors.slice(-256).flatMap(f => [...(f.input ? [{ role: 'user' as const, content: f.input }] : []),
+      { role: 'assistant' as const, content: f.text }]),
+    { role: 'user', content: input },
+  ];
   const renderEjs = (raw: string) => {
     if (!s.ejsEnabled || !hasEjsTemplate(raw) || !renderTemplate) return raw;
     ejsEvaluated = true;
-    return renderWithVars(raw, { statData: ejsStatData, vars: ejsVars, card, lorebooks: active, userName: player });
+    return renderTemplate(raw, { statData: ejsStatData, vars: ejsVars, card, lorebooks: active, userName: player,
+      messages, initial: defaults, jsonKeys: s.helperJsonKeys, presets: preset?.prompts });
   };
   const expand = (raw: string) => evaluateMacros(renderEjs(raw), ctx);
   const scripts = resolveRegexScripts(globalRegex, preset, card);
@@ -222,7 +224,8 @@ export function composePrompt(s: Story, input: string, library: Library,
   const names = new Map(active.map(b => [b.id, b.name]));
   // SillyTavern reads no per-book recursion flag (recursive_scanning exists only in its card spec
   // types): recursion and whole-word matching are global settings, both on by default.
-  const scan = scanLorebooks(active.map(b => ({ ...b, recursiveScanning: s.loreRecursion })), {
+  const scan = scanLorebooks(templates.map(b => ({ ...b, recursiveScanning: s.loreRecursion,
+    entries: s.ejsEnabled ? b.entries.filter(promptEntry) : b.entries })), {
     recentMessages: [opening, ...history.map(entry => entry.join('\n')), action], currentTurn: floors.length + 1,
     cooldownTurns: 0, injectedLorebookTurns: {}, matchWholeWords: s.loreWholeWords,
   });
@@ -232,7 +235,8 @@ export function composePrompt(s: Story, input: string, library: Library,
   const matchedLore = hits.map(({ bookId, entry }) => ({
     bookName: names.get(bookId)!, comment: entry.comment, position: place(entry),
   }));
-  const placed = (where: Place) => hits.filter(x => place(x.entry) === where)
+  const injections = s.ejsEnabled ? templateInjections(hits.map(x => x.entry), expand) : null;
+  const placed = (where: Place) => hits.filter(x => (!injections || injections.ordinary.has(x.entry)) && place(x.entry) === where)
     .sort((a, b) => a.entry.order - b.entry.order).map(x => x.entry);
   const worldInfo = (where: Place) => placed(where).map(entry => entry.content).join('\n');
   // Position 7: each named outlet is read back where a prompt writes {{outlet::name}}.
@@ -267,7 +271,7 @@ export function composePrompt(s: Story, input: string, library: Library,
   if (s.authorsNoteDepth !== null) inject(noteText, s.authorsNoteDepth, s.authorsNoteRole);
   blocks.sort(compareInChatDepthBlocks);
   const padding = s.promptPaddingConfig.enabled ? buildPromptPaddingBlock(s.promptPaddingConfig).block : '';
-  const head = [padding, '【人物与世界】' + card.name, settings, opening, '【近期剧情】'].filter(Boolean);
+  const head = [...(injections?.before ?? []), padding, '【人物与世界】' + card.name, settings, opening, '【近期剧情】'].filter(Boolean);
   const sys = (content: string): PromptPart => ({ role: 'system', content });
   const tailParts: PromptPart[] = [
     sys('【当前状态】'), sys(JSON.stringify(ctx.statData)),
@@ -280,6 +284,7 @@ export function composePrompt(s: Story, input: string, library: Library,
     sys(takeover ? '本轮由表格维护长期记忆，请省略楼层摘要。' : ''),
     sys(s.memoryEnabled && !takeover ? summaryInstruction(s) : ''),
   ];
+  if (injections) tailParts.push(...injections.finish().map(sys));
   const tail = tailParts.map(part => part.content).filter(Boolean);
   // A block at depth d sits before the d-th message from the end, counting this turn's action as the
   // first, as SillyTavern inserts in-chat prompts: depth 1 directly before the action section, deeper
@@ -321,7 +326,8 @@ export function composePrompt(s: Story, input: string, library: Library,
   }
   // Freeze macro/regex output across retries (random macros must only run once).
   for (;;) {
-    let prompt = [...head, ...withDepthBlocks(), ...tail].join('\n');
+    const parts = injections ? injections.apply(promptParts()) : promptParts();
+    let prompt = parts.map(p => p.content).join('\n');
     let filteredHitCount = 0;
     if (s.sensitiveFilterConfig.enabled) {
       const filtered = filterSensitiveWordsToBopomofo(prompt, s.sensitiveFilterConfig);
@@ -332,7 +338,7 @@ export function composePrompt(s: Story, input: string, library: Library,
     }
     const bytes = Buffer.byteLength(prompt);
     if (bytes <= limit) {
-      return { prompt, parts: promptParts(), bytes, truncatedFloors: floors.length - history.length,
+      return { prompt, parts, bytes, truncatedFloors: floors.length - history.length,
         matchedLore, presetName: preset?.name ?? null, ejsEvaluated, filteredHitCount, paddingApplied: !!padding };
     }
     if (!history.length) throw Error(limit < PROMPT_LIMIT
@@ -383,6 +389,43 @@ export function summaryInstruction(s: Pick<Story, 'summaryLength' | 'summaryProm
   const extra = s.summaryPrompt.trim();
   return `请在正文末尾、<update> 之前或之外，用 <memory_summary>...</memory_summary> 包裹约 ${range} 字的客观剧情小总结。`
     + (extra ? '\n摘要的额外要求：' + extra : '');
+}
+
+// Display decorations are isolated from saved replies and the next request.
+export function displayTemplates(s: Story, books: Lorebook[], persona: string) {
+  if (!s.ejsEnabled) return;
+  const active = selectedBooks(s.card, books, s.embeddedLorebookEnabled);
+  const templates = templateBooks(active);
+  const candidates = templates.map(b => ({ ...b,
+    entries: b.entries.filter(e => e.enabled && renderTag.test(e.comment.trim())),
+  })).filter(b => b.entries.length);
+  if (!candidates.length) return;
+  const initial = initialVariables(templates);
+  let current = 0;
+  const ids = s.floors.map(f => current += 1 + Number(!!f.input));
+  return (index: number) => {
+    const floor = s.floors[index];
+    const matched = scanLorebooks(candidates, {
+      recentMessages: [floor.input, floor.text], currentTurn: index + 1, cooldownTurns: 0,
+      injectedLorebookTurns: {}, matchWholeWords: s.loreWholeWords,
+    });
+    const entries = [...matched.constantBefore, ...matched.constantAfter, ...matched.triggered]
+      .map(m => m.entry).sort((a, b) => a.order - b.order);
+    if (!entries.length) return floor.text;
+    const ctx = macroContext(s, persona, undefined, index + 1);
+    const vars = { ...s.chatVariables };
+    const statData = structuredClone(floor.state);
+    const render = (e: LorebookEntry) => {
+      const text = renderTemplate && hasEjsTemplate(e.content) ? renderTemplate(e.content, {
+        card: s.card, vars, statData, initial, userName: s.player, lorebooks: active, jsonKeys: s.helperJsonKeys,
+        messages: [{ role: 'user', content: floor.input }, { role: 'assistant', content: floor.text }],
+        extra: { message_id: ids[index], message: floor.text },
+      }) : e.content;
+      return evaluateMacros(text, { ...ctx, vars, statData });
+    };
+    return [...entries.filter(e => /^\[RENDER:BEFORE\]/i.test(e.comment.trim())).map(render), floor.text,
+      ...entries.filter(e => /^\[RENDER:AFTER\]/i.test(e.comment.trim())).map(render)].filter(Boolean).join('\n');
+  };
 }
 
 export function renderDisplayText(text: string, scripts: RegexScript[], macroCtx: MacroContext,

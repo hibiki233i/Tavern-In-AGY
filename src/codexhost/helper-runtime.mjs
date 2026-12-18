@@ -1,9 +1,10 @@
 // Bundled as text, executed only in an opaque child frame. No Host API lives here.
 import jquery from 'jquery';
+import { installTavernDom } from './tavern-dom.mjs';
 import lodash from 'lodash';
 import { z } from 'zod4';
 // MVU's ES module expects these globals at evaluation time, before DOMContentLoaded.
-import * as Vue from 'vue';
+import * as Vue from 'vue/dist/vue.esm-bundler.js';
 import * as YAML from 'yaml';
 import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES, IFRAME_EVENT_TYPES } from '../ui/st-context.ts';
 import { evaluateMacros } from '../core/macro-engine.ts';
@@ -1060,16 +1061,16 @@ export function startHelper(initial, resources, scripts, resident = true) {
     builtin_prompt_default_order: ['world_info_before', 'persona_description', 'char_description', 'char_personality',
       'scenario', 'world_info_after', 'dialogue_examples', 'chat_history', 'user_input'],
   };
-  const ejsFeatures = () => ({ enabled: true, generate_enabled: true, generate_loader_enabled: false, inject_loader_enabled: false,
-    render_enabled: true, render_loader_enabled: false, code_blocks_enabled: false, raw_message_evaluation_enabled: false,
-    filter_message_enabled: false, depth_limit: -1, autosave_enabled: true, preload_worldinfo_enabled: false,
+  const ejsFeatures = () => ({ enabled: true, generate_enabled: true, generate_loader_enabled: true, inject_loader_enabled: true,
+    render_enabled: true, render_loader_enabled: true, code_blocks_enabled: false, raw_message_evaluation_enabled: false,
+    filter_message_enabled: false, depth_limit: -1, autosave_enabled: false, preload_worldinfo_enabled: false,
     with_context_disabled: false, debug_enabled: false, invert_enabled: false, compile_workers: false, sandbox: true, cache_enabled: 0, cache_size: 64, cache_hasher: 'h32ToString' });
   let features = ejsFeatures();
   const evaltemplate = async (code, context) => (await rpc('ejs', { template: String(code), context: plain(table(context)) }))?.text ?? '';
   const EjsTemplate = {
     evaltemplate, evalTemplate: evaltemplate,
     prepareContext: async (extra = {}) => ({ ...readScope('combined'), ...table(extra) }),
-    getSyntaxErrorInfo: async () => '',
+    getSyntaxErrorInfo: async code => (await rpc('ejs', { template: String(code), checkSyntax: true }))?.text ?? '',
     allVariables: () => readScope('combined'),
     getFeatures: () => copy(features), setFeatures: next => { features = { ...features, ...table(next) }; },
     resetFeatures: () => { features = ejsFeatures(); },
@@ -1096,6 +1097,16 @@ export function startHelper(initial, resources, scripts, resident = true) {
   }
 
   // ---------- the dry-run preview of the input box (user-initiated)
+  async function prepareRequest(type, payload) {
+    await events.emit(ST_EVENT_TYPES.CHAT_COMPLETION_PROMPT_READY, payload);
+    const request = { ...copy(context.chatCompletionSettings), type, messages: payload.chat, dryRun: payload.dryRun };
+    Object.defineProperty(request, 'prompt', { configurable: true,
+      get: () => request.messages, set: value => { request.messages = value; } });
+    await events.emit(ST_EVENT_TYPES.CHAT_COMPLETION_SETTINGS_READY, request);
+    await events.emit(ST_EVENT_TYPES.GENERATE_AFTER_DATA, request, payload.dryRun);
+    return request;
+  }
+
   let composing = false, draft;
   async function compose(text) {
     if (composing) return;
@@ -1109,11 +1120,7 @@ export function startHelper(initial, resources, scripts, resident = true) {
       const inputMessage = chat.at(-1);
       const original = new Map(chat.map(m => [m, m.content]));
       const knownText = new Set(original.values());
-      const payload = { chat, dryRun: true };
-      await events.emit(ST_EVENT_TYPES.CHAT_COMPLETION_PROMPT_READY, payload);
-      const request = { ...copy(context.chatCompletionSettings), type: 'normal', messages: payload.chat, dryRun: true };
-      await events.emit(ST_EVENT_TYPES.CHAT_COMPLETION_SETTINGS_READY, request);
-      await events.emit(ST_EVENT_TYPES.GENERATE_AFTER_DATA, request, true);
+      const request = await prepareRequest('normal', { chat, dryRun: true });
       const extra = [];
       for (const entry of injections.values()) {
         if (entry.position !== 'in_chat' || (entry.filter && !await entry.filter())) continue;
@@ -1147,10 +1154,7 @@ export function startHelper(initial, resources, scripts, resident = true) {
     const type = regenerate ? 'regenerate' : 'normal';
     await events.emit(ST_EVENT_TYPES.GENERATION_AFTER_COMMANDS, type, { automatic_trigger: false, quiet_prompt: false }, false);
     const payload = { chat: parts.map(p => ({ role: roleOf(p?.role), content: String(p?.content ?? '') })), dryRun: false };
-    await events.emit(ST_EVENT_TYPES.CHAT_COMPLETION_PROMPT_READY, payload);
-    const request = { ...copy(context.chatCompletionSettings), type, messages: payload.chat, dryRun: false };
-    await events.emit(ST_EVENT_TYPES.CHAT_COMPLETION_SETTINGS_READY, request);
-    await events.emit(ST_EVENT_TYPES.GENERATE_AFTER_DATA, request, false);
+    const request = await prepareRequest(type, payload);
     const messages = (Array.isArray(request.messages) ? request.messages : [])
       .filter(m => m && typeof m.content === 'string').map(m => ({ role: roleOf(m.role), content: m.content }));
     return injectInto(messages);
@@ -1261,14 +1265,14 @@ export function startHelper(initial, resources, scripts, resident = true) {
 
   // ---------- an imitation of SillyTavern's page for scripts that query it (opt-in): #chat .mes[mesid] .mes_text
   function hostSkeleton() {
-    if (!access().hostDom || !document.body || typeof document.createElement !== 'function') return;
+    if ((!access().hostDom && !access().compatibility) || !document.body || typeof document.createElement !== 'function') return;
     let host = document.getElementById('ts-host');
     if (!host) {
       host = document.createElement('div');
       host.id = 'ts-host';
       host.innerHTML = '<div id="sheld" style="display:none"><div id="chat"></div><div id="form_sheld">'
         + '<textarea id="send_textarea"></textarea><div id="send_but"></div></div></div>'
-        + '<div id="extensions_settings"></div><div id="extensions_settings2"></div>';
+        + '<div id="extensions_settings"></div><div id="extensions_settings2"></div><div id="extensionsMenu"></div><input type="file" hidden id="openai_preset_import_file"><div id="completion_prompt_manager"></div>';
       document.body.append(host);
     }
     const chat = host.querySelector('#chat');
@@ -1300,7 +1304,10 @@ export function startHelper(initial, resources, scripts, resident = true) {
       return draft ? [...rows, draft] : rows;
     },
     get chatMetadata() { return { variables: readScope('chat') }; },
-    chatCompletionSettings: copy(resources.preset?.settings ?? {}), extensionSettings: {},
+    chatCompletionSettings: { ...copy(resources.preset?.settings ?? {}), preset_settings_openai: s.presetName ?? '',
+      prompts: copy(resources.preset?.prompts ?? []).map(p => ({ ...p.extra, ...p })), extensions: { regex_scripts: copy(resources.regex?.preset ?? []),
+        ...copy(resources.preset?.extensions ?? {}) } },
+    extensionSettings: { regex: copy(resources.regex?.global ?? []) }, getPresetNames: extras.getPresetNames,
     // Match the AGY fallback when a provider tokenizer is unavailable.
     getTokenCountAsync: async text => new TextEncoder().encode(String(text)).length,
     saveSettingsDebounced: lodash.debounce(() => {
@@ -1388,10 +1395,14 @@ export function startHelper(initial, resources, scripts, resident = true) {
     Mvu, EjsTemplate, default_preset: defaultPreset(), placeholder_prompt_default_order: extras.builtin_prompt_default_order,
     _: lodash, z, Vue, YAML, $: jquery, jQuery: jquery, tavern_events: ST_EVENT_TYPES, iframe_events: IFRAME_EVENT_TYPES,
     toastr: { info: report, warning: report, error: report, success: report } });
-  if (scripts.length || access().hostDom) {
+  if (resident && (access().hostDom || access().compatibility)) {
+    hostSkeleton();
+    installTavernDom(context, jquery, substitute);
+  }
+  if (scripts.length || access().hostDom || access().compatibility) {
     // Opaque frames cannot access the real parent DOM. Scripts expecting a
     // document on their parent see this stage's document and libraries only.
-    const localParent = { document, SillyTavern: context, TavernHelper: api, getContext: context.getContext,
+    const localParent = { document, EjsTemplate, SillyTavern: context, TavernHelper: api, getContext: context.getContext,
       postMessage: shell.postMessage.bind(shell), $: jquery, jQuery: jquery, _: lodash, z, Vue, YAML, toastr: window.toastr };
     try { Object.defineProperty(window, 'parent', { value: localParent, configurable: true }); } catch {}
   }
@@ -1474,7 +1485,9 @@ export function startHelper(initial, resources, scripts, resident = true) {
       return message;
     const host = moduleURL?.hostname;
     const prefix = '模块加载失败' + (host ? '（' + host.slice(0, 253) + '）' : '') + '。';
-    if (moduleURL && (moduleURL.protocol !== 'https:' || moduleURL.port))
+    if (moduleURL && moduleURL.protocol !== 'https:') return prefix + '请使用 HTTPS 地址。';
+    if (access().openHttps !== false) return prefix + '请检查模块地址、依赖模块、跨域许可、网络或宿主安全策略。';
+    if (moduleURL?.port)
       return prefix + '仅支持使用默认端口的 HTTPS 地址。';
     if (access().network !== true) return prefix + '「本故事 → 酒馆助手权限」的联网开关未开启。';
     const hosts = access().networkHosts;

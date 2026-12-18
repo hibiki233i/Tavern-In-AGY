@@ -27,7 +27,8 @@ import { applyMvuUpdates, findMvuBlocks } from '../core/mvu-engine.js';
 import { parsePresetJson } from '../core/preset-parser.js';
 import { parseRegexImportJson } from '../core/regex-parser.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
-import { composePrompt, promptFromParts, ensureHostEjsLoaded, hasEjsInStory, macroContext, renderDisplayText, renderOpening, resolveInitState,
+import { initialVariables, templateBooks } from './prompt-template.js';
+import { composePrompt, promptFromParts, ensureHostEjsLoaded, hasEjsInStory, macroContext, displayTemplates, renderDisplayText, renderOpening, resolveInitState,
   isHostEjsLoaded, renderHostEjs, tableTakesOver, VIEW_LIMIT, viewError } from './composer.js';
 import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrary, readStories,
   MODEL_OPTION, resources, storeCard, storyDefaults, THREAD_ID, writeJson, writerMetadata,
@@ -42,7 +43,7 @@ import { applyMessageOp, chatParts, chatVariablesFrom, generationTask, helperAcc
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
   readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
-export const HOST_VERSION = '0.11.2';
+export const HOST_VERSION = '0.11.3';
 function hostVersions() {
   try {
     const { version } = JSON.parse(readFileSync(new URL('./manifest.json', import.meta.url), 'utf8'));
@@ -496,6 +497,7 @@ function helperPackage(s: Story, data: Library, preset: Preset | null, expanded:
   const { description, personality, scenario, firstMessage, alternateGreetings, messageExample, tags } = card;
   return { scripts, variables, persona, character: { description, personality, scenario, firstMessage, alternateGreetings, messageExample, tags },
     preset: preset && { name: preset.name, prompts: preset.prompts, settings: preset.samplingMeta,
+      extensions: preset.extensions?.SPreset ? { SPreset: preset.extensions.SPreset } : {},
       variables: (preset.extensions?.tavern_helper as { variables?: unknown })?.variables },
     regex: { global: globalRegex, preset: preset?.regexScripts ?? [], character: card.regexScripts ?? [] },
     primary: embedded ? embedded.name : null,
@@ -1256,8 +1258,8 @@ export class Studio {
   floorsPage(p: Ref & { before: number }) {
     const s = this.get(p);
     const before = inRange(p.before, 2, s.floors.length + 1, '楼层');
-    const { preset, persona, globalRegex } = resources(s, this.data);
-    const { floors, hasRich } = floorItems(s, resolveRegexScripts(globalRegex, preset, s.card), persona, before - 1);
+    const { preset, persona, books, globalRegex } = resources(s, this.data);
+    const { floors, hasRich } = floorItems(s, resolveRegexScripts(globalRegex, preset, s.card), persona, books, before - 1);
     return { id: s.id, revision: s.revision, floors, ...(hasRich && { hasRichDisplay: true }) };
   }
   view(s: Story) {
@@ -1869,19 +1871,24 @@ export class Studio {
     }
   }
   /** EjsTemplate.evaltemplate(): renders in the story's own sandbox with its latest state. Read-only. */
-  async helperEjs(p: Ref & { template: unknown; context?: unknown }) {
+  async helperEjs(p: Ref & { template: unknown; context?: unknown; checkSyntax?: boolean }) {
     const s = this.get(p);
     if (!bridged(s)) throw Error('本故事没有启用酒馆助手。');
     if (typeof p.template !== 'string' || Buffer.byteLength(p.template) > 256 * 1024) throw Error('模板超过 256 KiB。');
+    if (p.checkSyntax === true) return { text: await renderHostEjs(p.template, { checkSyntax: true, vars: {}, statData: {} }) };
     const extra = p.context && typeof p.context === 'object' && !Array.isArray(p.context)
       ? plainVariables(p.context, '模板变量') : {};
     const statData = (s.floors.at(-1)?.state ?? s.initState) as Record<string, unknown>;
     // The sandbox reads its variables as strings, like chat variables: context values join them, through getvar().
     const vars = Object.fromEntries(Object.entries({ ...s.chatVariables, ...extra })
       .map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]));
-    const { books } = resources(s, this.data);
+    const { books, preset } = resources(s, this.data);
     const lorebooks = s.embeddedLorebookEnabled && s.card.embeddedLorebook ? [s.card.embeddedLorebook, ...books] : books;
-    return { text: await renderHostEjs(p.template, { statData: structuredClone(statData), vars, card: s.card, lorebooks, userName: s.player }) };
+    return { text: await renderHostEjs(p.template, { statData: structuredClone(statData), vars, card: s.card, lorebooks, userName: s.player,
+      extra, initial: initialVariables(templateBooks(lorebooks)), presets: preset?.prompts,
+      messages: s.floors.slice(-256).flatMap(f => [...(f.input ? [{ role: 'user', content: f.input }] : []),
+        { role: 'assistant', content: f.text }]),
+      jsonKeys: [...(s.helperJsonKeys ?? []), ...Object.keys(extra).filter(k => typeof extra[k] !== 'string')] }) };
   }
   /** generate() / generateRaw(): one request through the story's background executor. */
   async helperGenerate(p: Revision & { messages: unknown; request: unknown; claim?: unknown }) {
@@ -3212,14 +3219,15 @@ const floorMessages = (f: Floor) => 1 + Number(!!f.input);
 
 // The floors before `end` (0-based, exclusive) as the reader shows them, newest first until the
 // budget runs out; the newest one always fits, so every page makes progress.
-function floorItems(s: Story, scripts: RegexScript[], persona: string, end: number, budget = 640 * 1024 - 2) {
+function floorItems(s: Story, scripts: RegexScript[], persona: string, books: Lorebook[], end: number, budget = 640 * 1024 - 2) {
+  const decorate = displayTemplates(s, books, persona);
   let depth = s.floors.slice(end).reduce((n, f) => n + floorMessages(f), 0);
   const floors = [];
   let hasRich = false;
   for (let i = end - 1; i >= 0; i--) {
     const floor = s.floors[i];
     const { text, input, harness, matchedLoreCount, durationMs, memorySummary } = floor;
-    const display = renderDisplayText(text, scripts, macroContext(s, persona, undefined, i + 1), {
+    const display = renderDisplayText(decorate?.(i) ?? text, scripts, macroContext(s, persona, undefined, i + 1), {
       depth, richDisplay: s.richDisplayEnabled, unknownTagMode: s.unknownTagMode,
     });
     depth += floorMessages(floor);
@@ -3257,7 +3265,7 @@ function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbS
     richDisplay: s.richDisplayEnabled, depth: s.floors.reduce((n, f) => n + floorMessages(f), 0),
     supplyStatusPlaceholder: false, unknownTagMode: s.unknownTagMode,
   });
-  const { floors, hasRich } = floorItems(s, scripts, persona, s.floors.length);
+  const { floors, hasRich } = floorItems(s, scripts, persona, books, s.floors.length);
   const hasRichDisplay = !!openingDisplay.hasRichBlocks || hasRich;
   const { card } = s;
   const embedded = card.embeddedLorebook;

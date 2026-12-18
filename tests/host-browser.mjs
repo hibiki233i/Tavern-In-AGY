@@ -370,7 +370,7 @@ test('image grants cannot load modules, explicit script grants handle compact im
     "import 'https://assets.example/start.js?sig=PRIVATE';import{x}from'https://assets.example/mod.js';document.querySelector('output').textContent=x;"}];
   const data = {name:'脚本',first_mes:'hi',extensions:{tavern_helper:{scripts}}};
   const story = await rpc['story.configure']({...await rpc.create({json:JSON.stringify({data})}),
-    richDisplayEnabled:true, richBridgeEnabled:true, imageHosts:['assets.example']});
+    richDisplayEnabled:true, richBridgeEnabled:true, helperAccess:{openHttps:false,compatibility:true}, imageHosts:['assets.example']});
   const requests = [];
   const r = await reader(t,story,true,route=>{
     requests.push(route.request().resourceType());
@@ -383,11 +383,34 @@ test('image grants cannot load modules, explicit script grants handle compact im
   await inner.locator('[data-ts-diagnostics]').filter({hasText:'酒馆助手联网权限'}).waitFor();
   assert.doesNotMatch(await inner.locator('body').innerText(), /PRIVATE|start\.js/);
   assert.deepEqual(requests,[]);
-  await rpc['story.configure']({id:story.id,revision:story.revision,helperAccess:{network:true,networkHosts:['assets.example']}});
+  await rpc['story.configure']({id:story.id,revision:story.revision,helperAccess:{openHttps:false,network:true,networkHosts:['assets.example']}});
   await r.page.reload();
   await show();
   await r.result('loaded');
   assert.deepEqual(requests,['script','script']);
+});
+
+test('existing bridged stories load HTTPS modules by default and can restore the old host list', async t => {
+  const scripts = [{id:'module',name:'脚本',enabled:true,content:
+    "import {value} from 'https://assets.example/other.js';document.querySelector('output').textContent=value;"}];
+  const data = {name:'联网',first_mes:'hi',extensions:{tavern_helper:{scripts}}};
+  const story = await rpc['story.configure']({...await rpc.create({json:JSON.stringify({data})}),
+    richDisplayEnabled:true,richBridgeEnabled:true,helperAccess:{network:true,networkHosts:['old.example']}});
+  const r = await reader(t,story,false,route=>route.fulfill({contentType:'text/javascript',
+    headers:{'Access-Control-Allow-Origin':'*'},body:'export const value="loaded"'}));
+  const show = () => r.panel.locator('summary').filter({hasText:'已载入'}).click();
+  await show();
+  await r.result('loaded');
+  const inner = r.panel.frameLocator('iframe').frameLocator('iframe');
+  const policy = await inner.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content');
+  assert.match(policy,/script-src 'unsafe-inline' https:;/);
+  assert.match(policy,/connect-src https:;/);
+  assert.doesNotMatch(policy,/unsafe-eval/);
+  const saved = await rpc['story.configure']({...story,helperAccess:{...story.helperAccess,openHttps:false}});
+  assert.deepEqual(saved.helperAccess.networkHosts,['old.example']);
+  await r.page.reload();
+  await show();
+  await r.result('不在酒馆助手允许的网址中');
 });
 
 test('a failed request to an allowed image host is distinct from CSP denial',async t=>{
@@ -538,4 +561,54 @@ test('Gemini App and the external API can be picked as writers, the API even bef
   assert.equal(rows.size, 1);
   assert.deepEqual(await pills.locator('.ts-hand-short').allTextContents(), ['Claude','AGY','Codex','Gemini','API']);
   await side.page.getByRole('radio',{name:'外部 API'}).waitFor();
+});
+
+test('preset scripts can mount dependencies in the local Tavern document and import ST modules',async t=>{
+  const scripts=[{id:'mount',name:'挂载',enabled:true,content:`
+    $(()=>{
+      let root=window.frameElement.parentElement;
+      while(root && root.tagName!=='BODY') root=root.parentElement;
+      const script=document.createElement('script');
+      script.src='https://assets.example/bootstrap.js';
+      root.appendChild(script);
+    });`}];
+  const data={name:'测试卡',first_mes:'hello'};
+  const {preset}=await rpc['preset.import']({name:'合成预设',json:JSON.stringify({
+    prompts:[{identifier:'main',content:'test'}],extensions:{tavern_helper:{scripts}}
+  })});
+  const story=await rpc['story.configure']({...await rpc.create({json:JSON.stringify({data})}),presetId:preset.id,
+    richDisplayEnabled:true,richBridgeEnabled:true,helperAccess:{compatibility:true}});
+  const r=await reader(t,story,false,route=>route.fulfill({contentType:'text/javascript',body:`
+    const ctx=SillyTavern.getContext();
+    const el=document.createElement('div');
+    el.id='test-vue';
+    document.body.append(el);
+    Vue.createApp({template:'<span>{{ 21 * 2 }}</span>'}).mount(el);
+    ctx.callGenericPopup('测试菜单',ctx.POPUP_TYPE.DISPLAY);
+    const mod=document.createElement("script");
+    mod.type="module";
+    mod.textContent='import {promptManager} from "./scripts/openai.js"; import {getContext} from "./script.js";'
+      +'document.querySelector("#completion_prompt_manager").textContent=promptManager.preparePrompt({content:"mounted"}).content+":"+getContext().chatCompletionSettings.prompts[0].content;';
+    document.body.appendChild(mod);
+  `}));
+  await r.panel.locator('summary').filter({hasText:'已载入'}).click();
+  const inner=r.panel.frameLocator('iframe').frameLocator('iframe');
+  await inner.locator('#completion_prompt_manager').filter({hasText:'mounted:test'}).waitFor({state:'attached'});
+  assert.equal(await inner.locator('#test-vue').textContent(),'42');
+  await inner.getByRole('button',{name:'关闭'}).click();
+  assert.equal(await inner.getByRole('dialog').count(),0);
+  assert.equal(await r.page.locator('#completion_prompt_manager').count(),0);
+});
+
+test('the helper bridge loads static HTTPS portraits by default without granting static HTML script access', async t => {
+  const first_mes = '<img src="https://assets.example/avatar.png">';
+  const story = await rpc['story.configure']({...await rpc.create({json:JSON.stringify({name:'画',first_mes})}),
+    richDisplayEnabled:true,richBridgeEnabled:true});
+  const {page} = await reader(t,story,false,route=>route.fulfill({contentType:'image/png',
+    body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')}));
+  const inner = page.frameLocator('.ts-sandbox iframe').frameLocator('iframe');
+  const policy = await inner.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content');
+  assert.match(policy,/img-src data: https:;/);
+  assert.match(policy,/script-src 'nonce-[^']+';/);
+  await inner.locator('img').evaluate(img=>img.decode());
 });

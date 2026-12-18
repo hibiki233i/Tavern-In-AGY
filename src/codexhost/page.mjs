@@ -8,7 +8,7 @@ export { frameFields, resourceWrite };
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
-export const READER_VERSION = '0.11.2';
+export const READER_VERSION = '0.11.3';
 export function versionWarning(versions) {
   if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
   if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
@@ -1122,10 +1122,10 @@ export function scriptReview(items) {
   return out.length ? out.join('\n\n') : '（清空脚本）';
 }
 
-export function sandboxPolicy(scripts, hosts = [], imageHosts = []) {
-  // Opt-in per story: https hosts the story listed may serve scripts, styles, fonts, pictures and fetches.
-  const net = hosts.map((host) => ` https://${host}`).join('');
-  const images = list(imageHosts).slice(0, 32).filter((host) => typeof host === 'string' && host.length <= 253 &&
+export function sandboxPolicy(scripts, hosts = [], imageHosts = [], openHttps = false, httpsImages = false) {
+  // Only bridged widgets and the resident assistant can load remote scripts.
+  const net = openHttps ? " https:" : hosts.map((host) => ` https://${host}`).join('');
+  const images = httpsImages && !openHttps ? " https:" : list(imageHosts).slice(0, 32).filter((host) => typeof host === 'string' && host.length <= 253 &&
     /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(host))
     .map((host) => ` https://${host}`).join('');
   return `default-src 'none'; style-src 'unsafe-inline'${net}; `
@@ -1428,13 +1428,17 @@ function helperRuntimeTag(bridge) {
 // Widgets and the resident assistant receive a bridge. Their script-src is
 // 'unsafe-inline' and must stay so (CSP ignores 'unsafe-inline' once any nonce is listed), so the
 // shim and helper scripts share the probe's nonce slot — a nonce on a static plate, none on a widget.
-function buildSandboxDoc(rawHtml, { token, allowCardScripts, ink, bridge = null, imageHosts = [] }) {
+function buildSandboxDoc(rawHtml, { token, allowCardScripts, ink, bridge = null, imageHosts = [], httpsImages = false }) {
   const tone = ink === 'light' ? 'light' : 'dark';
   const markup = String(rawHtml ?? '').replace(/<base\b[^>]*>/gi, '');
   const nonce = allowCardScripts ? '' : randomToken();
   // Script hosts require the bridge. Image grants are independent and apply only to img-src.
-  const hosts = allowCardScripts && bridge ? networkHosts(bridge.snapshot) : [];
-  const policy = sandboxPolicy(allowCardScripts ? "'unsafe-inline'" : `'nonce-${nonce}'`, hosts, imageHosts);
+  const openHttps = Boolean(allowCardScripts && bridge && bridge.snapshot?.helperAccess?.openHttps !== false);
+  const hosts = allowCardScripts && bridge && !openHttps ? networkHosts(bridge.snapshot) : [];
+  const compatibility = allowCardScripts && bridge?.snapshot?.helperAccess?.compatibility === true;
+  const imports = bridge?.resident && (compatibility || bridge.snapshot?.helperAccess?.hostDom) ? ' data:' : '';
+  const compiler = compatibility ? " 'unsafe-eval' blob:" : '';
+  const policy = sandboxPolicy(allowCardScripts ? "'unsafe-inline'" + imports + compiler : `'nonce-${nonce}'`, hosts, imageHosts, openHttps, httpsImages);
   const nonceAttr = nonce ? ` nonce="${nonce}"` : '';
   const helpers = bridge
     ? `<script${nonceAttr}>${sandboxBridgeShim(bridge.snapshot)}</script>`
@@ -2697,7 +2701,7 @@ export function mount(container, api, context) {
     }
     if (resident?.key !== assistantKey(story)) {
       helperPanel.open = false;
-      startAssistant(false);
+      startAssistant(accessOf(story).compatibility === true);
     } else if (!resident.frame && resident.revision !== story.revision) startAssistant(resident.expanded);
   }
 
@@ -2708,7 +2712,7 @@ export function mount(container, api, context) {
     helperPanel.hidden = false;
     helperTitle.textContent = '酒馆助手 · 正在加载…';
     helperActions.append(
-      h('button', { type: 'button', class: 'ts-mini', text: expanded ? '撤销资源授权并重载' : '允许读取当前资源并重载',
+      h('button', { type: 'button', class: 'ts-mini', text: expanded ? (accessOf(story).compatibility ? '本次停用资源并重载' : '撤销资源授权并重载') : '允许读取当前资源并重载',
         onclick: () => startAssistant(!expanded) }),
       h('button', { type: 'button', class: 'ts-mini', text: '重新加载', onclick: () => startAssistant(expanded) }),
       h('button', { type: 'button', class: 'ts-mini', text: '用助手预览当前输入', onclick: () => {
@@ -3432,7 +3436,8 @@ export function mount(container, api, context) {
       }
       case 'ejs':
         if (slot !== resident || !slot.expanded) throw Error('请先在「酒馆助手权限」里允许读取当前资源。');
-        return invoke('helper.ejs', { id: story.id, template: p.template, context: p.context });
+        return invoke('helper.ejs', { id: story.id, template: p.template, context: p.context ?? {},
+          ...(p.checkSyntax === true && { checkSyntax: true }) });
       case 'reload':
         if (!slot.resident || resident !== slot) throw Error('只有常驻助手可以重新加载。');
         win.setTimeout(() => { if (resident === slot && currentHelper(slot)) startAssistant(slot.expanded); }, 0);
@@ -6656,7 +6661,8 @@ export function mount(container, api, context) {
         token = randomToken();
         // A plate redrawn alone after a quiet revision bakes in the story as it is now.
         const now = state.story?.id === story.id ? state.story : story;
-        body = sandboxFrame(token, seg.html, widget, `${title}（${seal}）`, sizeKey, bridged ? { story: now, place } : null, now.imageHosts);
+        body = sandboxFrame(token, seg.html, widget, `${title}（${seal}）`, sizeKey, bridged ? { story: now, place } : null, now.imageHosts,
+          bridgeOn(now) && accessOf(now).openHttps !== false);
       }
       plate.replaceChildren(
         h('figcaption', { class: 'ts-sandbox-head' },
@@ -6678,13 +6684,13 @@ export function mount(container, api, context) {
   // or top navigation. The shell inside holds no card markup, so this frame never navigates.
   // `bridge` bakes in the current snapshot and a fallback for older backends. The
   // opening is floor 0, like SillyTavern's first message.
-  function sandboxFrame(token, html, widget, label, sizeKey, bridge = null, imageHosts = []) {
+  function sandboxFrame(token, html, widget, label, sizeKey, bridge = null, imageHosts = [], httpsImages = false) {
     const floorIndex = bridge ? (bridge.place === 'open' ? 0 : Math.max(0, intOf(bridge.place, 0))) : 0;
     const frame = h('iframe', {
       class: 'ts-sandbox-frame', sandbox: 'allow-scripts', referrerpolicy: 'no-referrer', loading: 'lazy',
       title: label, 'data-sandbox': sizeKey,
       srcdoc: buildSandboxDoc(html, {
-        token, allowCardScripts: widget, ink: root.dataset.ink, imageHosts,
+        token, allowCardScripts: widget, ink: root.dataset.ink, imageHosts, httpsImages,
         bridge: bridge ? {
           snapshot: { ...bridgeBase(bridge.story).base, floorIndex },
           scripts: bridge.story.helperKey ? [] : activeHelpers(bridge.story),
@@ -9248,9 +9254,9 @@ export function mount(container, api, context) {
     const rich = Boolean(story.richDisplayEnabled);
     return part('模板与沙箱', h('div', { class: 'ts-entries' },
       ejsKnown ? toggleRow({
-        focus: 'story-ejs', checked: story.ejsEnabled !== false, title: 'EJS 动态模板',
+        focus: 'story-ejs', checked: story.ejsEnabled !== false, title: 'EJS 动态模板（提示词模板语法）',
         tags: story.cardMeta?.hasEjs ? ['检测到模板'] : [],
-        meta: '在隔离的 QuickJS 沙箱中渲染卡片、预设与世界书里的动态模板；不接触本机文件与网络。',
+        meta: '支持卡片、预设、世界书中的 EJS 变量、异步查询、GENERATE、RENDER 和 @INJECT。',
         onchange: (on) => {
           if (state.busy) return;
           story.ejsEnabled = on;
@@ -9260,14 +9266,14 @@ export function mount(container, api, context) {
       richKnown ? toggleRow({
         focus: 'story-rich', checked: rich, title: '美化卡片沙箱视图',
         tags: [rich ? null : '默认关闭', story.hasRichDisplay ? '检测到美化内容' : null],
-        meta: '在独立空源沙箱内渲染美化排版与面板。默认断网，可单独指定图片域名。',
+        meta: '在独立空源沙箱内渲染美化排版与面板。未开启交互桥接时，可单独指定图片域名。',
         onchange: (on) => {
           if (state.busy) return;
           story.richDisplayEnabled = on;
           configure({ richDisplayEnabled: on }, on ? '已开启美化卡片沙箱视图。' : '已关闭美化卡片沙箱视图，恢复纯文本显示。');
         },
       }) : null),
-      rich && Array.isArray(story.imageHosts) ? imageHostsPart(story) : null,
+      rich && (!bridgeOn(story) || accessOf(story).openHttps === false) && Array.isArray(story.imageHosts) ? imageHostsPart(story) : null,
       rich && typeof story.richBridgeEnabled === 'boolean' ? bridgePart(story) : null);
   }
 
@@ -9299,7 +9305,7 @@ export function mount(container, api, context) {
         toggleRow({
           focus: 'story-rich-bridge', checked: on, title: '启用受限卡片交互桥接（默认关闭）',
           tags: [on ? '已开启' : null],
-          meta: '让美化面板通过白名单与书房对话。面板仍在空源沙箱里运行，联网权限另行设置。',
+          meta: '开启后，助手和交互面板默认可从任意 HTTPS 地址加载脚本和资源，并可将已读到的内容发送到外部。',
           onchange: (next) => {
             if (state.busy) return;
             story.richBridgeEnabled = next;
@@ -9313,7 +9319,7 @@ export function mount(container, api, context) {
         h('dt', { text: '可以' }),
         h('dd', { text: '读取当前已载入的对话、状态与变量。助手脚本在独立面板运行，可申请修改最新正文。点击面板可填写输入框、更新状态与变量或切换开场白。' }),
         h('dt', { text: '不能' }),
-        h('dd', { text: '读取其他周目、自动发送或续写。联网和读取当前预设、人设、角色资料、正则与世界书需要另行授权。' })),
+        h('dd', { text: '读取其他周目、自动发送或续写。读取当前预设、人设、角色资料、正则与世界书需要资源授权或兼容模式。' })),
       scripts.length ? [
         h('p', { class: 'ts-sub', text: '角色卡内置助手脚本' }),
         h('div', { class: 'ts-entries' }, scripts.map((script) => toggleRow({
@@ -9328,8 +9334,10 @@ export function mount(container, api, context) {
       on && isPlainObject(story.helperAccess) ? accessPart(story) : null);
   }
 
-  // Per-story switches that bring the helper closer to the original Tavern Helper. Each is off until chosen.
+  // Network access and expanded story resources are independent.
   const ACCESS_ROWS = [
+    ['openHttps', '允许任意 HTTPS 脚本和资源', '开启助手后默认启用。脚本可加载外部模块、图片、样式和字体并发起请求。关闭后恢复本周目原有的联网与图片域名设置。'],
+    ['compatibility', '酒馆插件兼容模式', '自动读取当前绑定的资源，提供酒馆页面挂载点和 Vue 动态模板编译。联网、写入和生成开关独立生效。'],
     ['generate', '允许脚本发起生成', '脚本的 generate() / generateRaw() 会作为后台任务交给本故事的后台执行方（导演或外部 API），结果交还脚本，不写入楼层。'],
     ['requestHook', '允许脚本改写发送前的请求', '每次续写或重抽前，常驻助手的钩子会拿到真实请求并可增删改；5 秒内没有回应就按原样发送。'],
     ['directWrite', '允许脚本直接写入', '聊天变量、消息变量、消息增删改、世界书和预设的写入不再逐条弹出确认。全局、角色和脚本变量总是直接保存。'],
@@ -9341,7 +9349,7 @@ export function mount(container, api, context) {
 
   function accessPart(story) {
     const access = { generate: false, directWrite: false, requestHook: false, toolCalls: false, network: false,
-      networkHosts: [], hostDom: false, keepAlive: false, ...story.helperAccess };
+      openHttps: true, networkHosts: [], hostDom: false, compatibility: false, keepAlive: false, ...story.helperAccess };
     const save = (patch, message, focus) => {
       if (state.busy) return;
       story.helperAccess = { ...access, ...patch };
@@ -9352,13 +9360,14 @@ export function mount(container, api, context) {
       'aria-label': '允许的网址', placeholder: 'cdn.jsdelivr.net, esm.sh, *.example.com',
       value: list(access.networkHosts).join(', ') });
     return h('div', { class: 'ts-subdesk', role: 'group', 'aria-label': '酒馆助手权限' },
-      h('p', { class: 'ts-sub', text: '酒馆助手权限（每项默认关闭，只对本故事生效）' }),
-      h('div', { class: 'ts-entries' }, ACCESS_ROWS.map(([key, title, meta]) => toggleRow({
+      h('p', { class: 'ts-sub', text: '酒馆助手权限（仅本周目，默认允许 HTTPS）' }),
+      h('div', { class: 'ts-entries' }, ACCESS_ROWS.filter(([key]) =>
+        !(access.openHttps && key === 'network') && !(access.compatibility && key === 'hostDom')).map(([key, title, meta]) => toggleRow({
         focus: `helper-access-${key}`, checked: access[key] === true, title, meta,
         tags: [access[key] === true ? '已开启' : null],
         onchange: (next) => save({ [key]: next }, `已${next ? '开启' : '关闭'}「${title}」，常驻助手会重新载入。`, `helper-access-${key}`),
       }))),
-      access.network ? h('div', { class: 'ts-row' }, hosts,
+      !access.openHttps && access.network ? h('div', { class: 'ts-row' }, hosts,
         h('button', { type: 'button', class: 'ts-mini', text: '保存网址', onclick: () => {
           const list = hosts.value.split(/[\s,，]+/).map((x) => x.trim()).filter(Boolean);
           save({ networkHosts: list }, list.length ? `已允许 ${list.length} 个网址。` : '已清空允许的网址。', 'helper-hosts');
@@ -10692,7 +10701,7 @@ export function mount(container, api, context) {
     const kids = [
       h('p', {
         class: 'ts-hint',
-        text: '所有故事共用的 TavernHelper 风格脚本。只在开启「美化卡片沙箱视图」与「受限卡片交互桥接」的故事里，于空源沙箱内运行。联网需另行授权，脚本不能替你发送。',
+        text: '所有故事共用的 TavernHelper 风格脚本。只在开启「美化卡片沙箱视图」与「受限卡片交互桥接」的故事里，于空源沙箱内运行。默认允许任意 HTTPS 脚本和资源，可在各周目的酒馆助手权限中关闭。',
       }),
       h('div', { class: 'ts-archive' },
         h('button', {

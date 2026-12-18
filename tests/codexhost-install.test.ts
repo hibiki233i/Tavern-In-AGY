@@ -8,7 +8,7 @@ import { installHost, needsBuild } from '../scripts/install-host.mjs';
 let root: string;
 let out: string;
 const id = 'tavern-studio';
-const manifest = { id, version: '0.11.2', manifestVersion: 2, page: { entry: 'page.mjs' }, backend: { entry: 'backend.mjs' } };
+const manifest = { id, version: '0.11.3', manifestVersion: 2, page: { entry: 'page.mjs' }, backend: { entry: 'backend.mjs' } };
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'host-install-'));
   out = join(root, 'dist', 'host-extension');

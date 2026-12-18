@@ -4170,10 +4170,10 @@ it('keeps library writes behind the review unless the story allows direct writes
   expect(studio.get(ref).card.description).toBe('x');
 });
 
-it('keeps every helper switch off until a story turns it on, and validates the switches', async () => {
+it('defaults only HTTPS on for the helper bridge and validates permission switches', async () => {
   const { studio, ref } = await helperStory();
   expect(studio.view(studio.get(ref))).toMatchObject({ helperAccess: { generate: false, directWrite: false,
-    requestHook: false, toolCalls: false, network: false, networkHosts: [], hostDom: false, keepAlive: false } });
+    requestHook: false, toolCalls: false, openHttps: true, network: false, networkHosts: [], hostDom: false, compatibility: false, keepAlive: false } });
   expect(() => studio.configure({ ...ref, helperAccess: { generate: 'yes' } as never })).toThrow(/权限/);
   expect(() => studio.configure({ ...ref, helperAccess: { networkHosts: ['http://evil/'] } as never })).toThrow(/联网地址/);
   const on = studio.configure({ ...ref, helperAccess: { network: true, networkHosts: ['https://cdn.jsdelivr.net/', '*.esm.sh'] } as never });
@@ -4631,4 +4631,92 @@ it('keeps image permissions independent of the helper bridge, validates, persist
   expect((await call('story.branch',ref)).story.imageHosts).toEqual([]);
   await call('story.configure',{...ref,imageHosts:[]});
   expect((await api(dir).call('get',ref)).imageHosts).toEqual([]);
+});
+
+it('renders Prompt Template variable operations, scoped lookups and ordered injections once',async()=>{
+  const {dir}=fixture(), {call}=api(dir);
+  const start=await call('create',{json:JSON.stringify({name:'云',first_mes:'初见',
+    description:'<% incvar("hero.score",2) %>score=<%- variables.hero.score %> / <%- await getwi("测试书","颜色") %>'})});
+  const {lorebook}=await call('lorebook.import',{name:'测试书',json:JSON.stringify({entries:[
+    {comment:'颜色',keys:['never'],content:'blue'},
+    {constant:true,comment:'[GENERATE:BEFORE]',content:'start<% setvar("hero.score",3) %>'},
+    {constant:true,comment:'[GENERATE:AFTER]',content:'end=<%- getvar("hero.score") %>'},
+    {constant:true,comment:'[RENDER:AFTER]',content:'only-visible'},
+    {constant:true,comment:'@INJECT target=user,index=-1,at=before,role=assistant',content:'interpose'},
+    {constant:true,comment:'@INJECT pos=1,role=system',content:'first'},
+  ]})});
+  const story=await call('story.configure',{...start,lorebookIds:[lorebook.id]});
+  const preview=await call('previewDetail',{...story,input:'沿河走'});
+  ordered(preview.prompt,['first','start','score=5 / blue','interpose','沿河走','end=5']);
+  expect(preview.prompt).not.toContain('only-visible');
+  expect(preview.prompt.match(/interpose/g)).toHaveLength(1);
+  expect((await call('get',story)).chatVariables).not.toHaveProperty('hero');
+});
+
+it('renders decorations only in the reader, with the correct floor context and no storage changes', async () => {
+  const { studio, cc, dir } = await twoFloors();
+  const book = studio.importLorebook({ json: JSON.stringify({ entries: [
+    { constant: true, comment: '[InitialVariables]', content: 'hero:\n  score: 4' },
+    { constant: true, comment: '[RENDER:BEFORE]', content: 'label-<%= message_id %>:<%= incvar("hero.score") %>' },
+    { keys: ['旧航线'], comment: '[RENDER:AFTER]', content: 'status-<%= getvar("stat_data.票") %>' },
+    { keys: ['label-'], comment: 'must not trigger', content: 'render-leak' },
+    { constant: true, comment: '[GENERATE:AFTER]', content: 'count-<%= getvar("hero.score") %>' },
+  ] }) });
+  const story = studio.configure({ ...cc, lorebookIds: [book.id] });
+  await studio.ensureEjsForStory(story);
+  const read = () => studio.view(story).floors.map(f => f.displayText);
+  expect(read()).toEqual(['label-2:5\n初见。', 'label-4:5\n旧航线。\nstatus-1']);
+  expect(studio.floorsPage({ ...story, before: 2 }).floors[0].displayText).toBe(read()[0]);
+  expect((await api(dir).call('get', { id: story.id })).floors[1]).toMatchObject({
+    text: '旧航线。', displayText: read()[1],
+  });
+  const preview = studio.previewDetail({ ...cc, revision: story.revision });
+  expect(preview.prompt).toContain('count-4');
+  expect(preview.prompt).not.toMatch(/label-|status-|render-leak|hero:/);
+  expect(studio.get(cc).chatVariables).not.toHaveProperty('hero');
+});
+
+it('keeps async template failures local and recovers on the next call', async () => {
+  const { initHostEjsSandbox, renderHostEjsTemplate: render } = await import('../src/codexhost/ejs-sandbox.js');
+  await initHostEjsSandbox();
+  const ctx = { vars: {}, statData: {}, extra: { nested: { score: 9 } } };
+  for (const source of ['<% await new Promise(()=>{}) %>', '<% await Promise.reject(1) %>',
+    '<% function next(){Promise.resolve().then(next)} next() %>']) {
+    expect(render(source, ctx)).toBe(source);
+    expect(render('<%= await Promise.resolve(nested.score) %>', ctx)).toBe('9');
+  }
+});
+
+it('checks EJS syntax without executing templates and passes context to nested lookups', async () => {
+  const { studio, ref } = await helperStory();
+  const book = studio.importLorebook({ name: '物品', json: JSON.stringify({ entries: [
+    { comment: '颜色', keys: ['none'], content: '<%= shade %>石' },
+  ] }) });
+  studio.configure({ ...ref, lorebookIds: [book.id] });
+  const check = (template: string) => studio.helperEjs({ ...ref, template, checkSyntax: true });
+  expect((await check('<% if ( %>')).text).toBeTruthy();
+  expect((await check('<% throw Error("do not run") %>')).text).toBe('');
+  const template = '<%- await getwi("物品", "颜色", {shade: item.color}) %> <%= getChatMessages(1,"user")[0] %>';
+  expect((await studio.helperEjs({ ...ref, template, context: { item: { color: '青' } } })).text).toBe('青石 登船');
+});
+
+it('preserves message roles and stable order for indexed, regex and relative template injections', async () => {
+  const { templateInjections } = await import('../src/codexhost/prompt-template.js');
+  const entries = parseLorebookJson({ entries: [
+    { comment: '[GENERATE:0:BEFORE]', order: 20, content: 'B' },
+    { comment: '[GENERATE:0:BEFORE]', order: 10, content: 'A' },
+    { comment: '@INJECT regex="^hello",at=after,role=assistant', content: 'C' },
+    { comment: '@INJECT target=user,index=-1,role=system', content: 'D' },
+    { comment: '@INJECT pos=-1,role=user', content: 'E' },
+  ] }).entries;
+  const expand = vi.fn((text: string) => text);
+  const inject = templateInjections(entries, expand);
+  inject.finish();
+  const parts = [{ role: 'user' as const, content: 'HELLO' }, { role: 'user' as const, content: 'bye' }];
+  expect(inject.apply(parts)).toEqual([
+    { role: 'user', content: 'A\nB\nHELLO' }, { role: 'assistant', content: 'C' },
+    { role: 'system', content: 'D' }, parts[1], { role: 'user', content: 'E' },
+  ]);
+  expect(inject.apply(parts.slice(1)).map(p => p.content)).toEqual(['D', 'A\nB\nbye', 'E']);
+  expect(expand).toHaveBeenCalledTimes(entries.length);
 });

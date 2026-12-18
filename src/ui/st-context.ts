@@ -128,6 +128,7 @@ export function createContextEventSource() {
     }));
   }
   return {
+    get events() { return Object.fromEntries([...events].map(([name, group]) => [name, [...group.keys()]])); },
     on: (event: string, listener: Listener) => add(event, listener, false, 'append'),
     once: (event: string, listener: Listener) => add(event, listener, true, 'append'),
     makeFirst: (event: string, listener: Listener) => add(event, listener, false, 'first'),
