@@ -10,7 +10,7 @@ export { sandboxRelay };
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
-export const READER_VERSION = '0.11.6';
+export const READER_VERSION = '0.11.7';
 export function versionWarning(versions) {
   if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
   if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
@@ -104,11 +104,11 @@ const MAX_JSON_BYTES = 512 * 1024;
 const UPLOAD_CHUNK = 512 * 1024;
 const UPLOADS = {
   card_png: { legacy: 1.4 * MIB, direct: 1.2 * MIB, max: 12 * MIB },
-  card_json: { legacy: 1.4 * MIB, direct: 900 * 1024, max: 2 * MIB },
+  card_json: { legacy: 1.4 * MIB, direct: 900 * 1024, max: 8 * MIB },
   chat_jsonl: { legacy: 1.4 * MIB, direct: 900 * 1024, max: 6 * MIB },
   story_archive: { legacy: 1.4 * MIB, direct: 900 * 1024, max: 6 * MIB },
   avatar: { legacy: 1.2 * MIB, direct: 1.2 * MIB, max: 8 * MIB },
-  lorebook: { legacy: MAX_JSON_BYTES, direct: MAX_JSON_BYTES, max: 2 * MIB },
+  lorebook: { legacy: MAX_JSON_BYTES, direct: MAX_JSON_BYTES, max: 8 * MIB },
   preset: { legacy: MAX_JSON_BYTES, direct: MAX_JSON_BYTES, max: 2 * MIB },
   regex: { legacy: MAX_JSON_BYTES, direct: MAX_JSON_BYTES, max: 2 * MIB },
   tabledb_template: { legacy: 768 * 1024, direct: 768 * 1024, max: 2 * MIB },
@@ -5149,9 +5149,32 @@ export function mount(container, api, context) {
     }, { scope: 'desk' });
   }
 
+  async function readChunkedJson(value, current) {
+    if (!value?.chunked) return value;
+    const id = typeof value.downloadId === 'string' ? value.downloadId : '';
+    const count = Number(value.chunkCount);
+    if (!id || !Number.isInteger(count) || count < 1) throw new Error('没有收到完整数据，请重试。');
+    const parts = [];
+    try {
+      for (let index = 0; index < count; index++) {
+        if (current && !current()) throw new Error('cancelled');
+        const piece = await invoke('export.chunk', { downloadId: id, index });
+        if (typeof piece?.data !== 'string') throw new Error('数据读取中断，请重试。');
+        parts.push(fromBase64(piece.data));
+      }
+      const bytes = new Uint8Array(parts.reduce((n, part) => n + part.length, 0));
+      let at = 0;
+      for (const part of parts) { bytes.set(part, at); at += part.length; }
+      return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    } catch (error) {
+      void invoke('export.abort', { downloadId: id }).catch(() => {});
+      throw error;
+    }
+  }
+
   function loadDetail(kind, id) {
     void act(async () => {
-      const detail = await invoke(KINDS[kind].get, { id });
+      const detail = await readChunkedJson(await invoke(KINDS[kind].get, { id }));
       if (detail && typeof detail === 'object') state.desk.details.set(detailKey(kind, id), detail);
     }, { scope: 'desk' });
   }
@@ -5188,7 +5211,7 @@ export function mount(container, api, context) {
     entry.enabled = enabled;
     void act(async () => {
       try {
-        const detail = await invoke('lorebook.toggleEntry', { id: bookId, uid: entry.uid, enabled });
+        const detail = await readChunkedJson(await invoke('lorebook.toggleEntry', { id: bookId, uid: entry.uid, enabled }));
         if (Array.isArray(detail?.entries)) state.desk.details.set(detailKey('lorebook', bookId), detail);
       } catch (error) {
         entry.enabled = !enabled;
@@ -6412,7 +6435,9 @@ export function mount(container, api, context) {
     slot.loading = true;
     slot.error = '';
     const mine = ++cardBookSeq;
-    invoke('card.lorebook.get', { id: story.id }).then((result) => {
+    invoke('card.lorebook.get', { id: story.id })
+      .then((raw) => readChunkedJson(raw, () => !disposed && mine === cardBookSeq && state.desk.cardBook === slot))
+      .then((result) => {
       if (disposed || mine !== cardBookSeq || state.desk.cardBook !== slot) return;
       slot.loading = false;
       const data = bookData(result);
@@ -6581,7 +6606,8 @@ export function mount(container, api, context) {
   // A write that answers without the detail reads it again, so the open shelf never goes stale.
   async function keepDetail(kind, id, detail) {
     const key = kind === 'preset' ? 'prompts' : 'entries';
-    const fresh = Array.isArray(detail?.[key]) ? detail : await invoke(KINDS[kind].get, { id });
+    const parsed = await readChunkedJson(detail);
+    const fresh = Array.isArray(parsed?.[key]) ? parsed : await readChunkedJson(await invoke(KINDS[kind].get, { id }));
     if (Array.isArray(fresh?.[key])) state.desk.details.set(detailKey(kind, id), fresh);
   }
 

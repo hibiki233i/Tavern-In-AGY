@@ -901,9 +901,11 @@ it('loads legacy archives, counts omitted floors, and trims by UTF-8 bytes in th
 it('checks the normalized size of all card fields, presets and world books before writing', () => {
   const { studio, dir, run } = fixture();
   const large = '舟'.repeat(180000);
+  const huge = 'x'.repeat(8 * 1024 * 1024 + 1);
   expect(() => studio.create({ json: JSON.stringify({ ...card.data, mes_example: large }) })).toThrow(/512 KiB/);
   expect(() => studio.importPreset({ json: JSON.stringify({ main_prompt: large }) })).toThrow(/512 KiB/);
-  expect(() => studio.importLorebook({ json: JSON.stringify({ entries: [{ content: large }] }) })).toThrow(/512 KiB/);
+  expect(() => studio.importLorebook({ json: JSON.stringify({ entries: [{ content: huge }] }) })).toThrow(/8 MiB/);
+  expect(() => studio.create({ json: JSON.stringify({ ...card.data, character_book: { entries: [{ content: huge }] } }) })).toThrow(/8 MiB/);
   expect(new Studio(dir, run).library()).toMatchObject({ presets: [], lorebooks: [] });
 });
 
@@ -2869,12 +2871,69 @@ it('rejects oversized normalized presets before changing the library', () => {
   expect(studio.presetList().presets).toHaveLength(0);
 });
 
+it('imports >2 MiB cards and lorebooks and streams oversized lorebook details in chunks', async () => {
+  const { dir } = fixture(), { call } = api(dir);
+  async function uploadText(kind: string, text: string) {
+    const { uploadId, chunkBytes } = await call('upload.begin', { kind, totalBytes: Buffer.byteLength(text) });
+    for (let i = 0; i * chunkBytes < text.length; i++)
+      await call('upload.chunk', { uploadId, index: i, data: text.slice(i * chunkBytes, (i + 1) * chunkBytes) });
+    return call('upload.commit', { uploadId });
+  }
+  async function readBook(raw: any) {
+    if (!raw?.chunked) return raw;
+    const chunks: Buffer[] = [];
+    for (let index = 0; index < raw.chunkCount; index++) {
+      const piece = await call('export.chunk', { downloadId: raw.downloadId, index });
+      chunks.push(Buffer.from(piece.data, 'base64'));
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  }
+  // 24 entries x 100 KiB (~2.4 MiB) + 400 KiB display regex: exceeds 2 MiB IPC, under 8 MiB limit.
+  const entries = Array.from({ length: 24 }, (_, i) => ({
+    uid: `e-${i}`, comment: `条${i}`, keys: [`k${i}`], content: 'a'.repeat(100 * 1024), enabled: true,
+  }));
+  const bigCard = JSON.stringify({
+    ...card.data,
+    character_book: { name: '厚世界书', entries },
+    extensions: { regex_scripts: [{ scriptName: 'ui', findRegex: 'x', replaceString: 'r'.repeat(400 * 1024), markdownOnly: true }] },
+  });
+  const created = await uploadText('card_json', bigCard);
+  expect(created.view.embeddedLorebook).toMatchObject({ name: '厚世界书', entryCount: 24 });
+
+  const embeddedRaw = await call('card.lorebook.get', { id: created.view.id });
+  expect(embeddedRaw.chunked).toBe(true);
+  const embedded = await readBook(embeddedRaw);
+  expect(embedded.entries).toHaveLength(24);
+
+  const edited = await call('card.lorebook.saveEntry', {
+    id: created.view.id, revision: created.view.revision,
+    entry: { uid: 'e-0', comment: '已改', keys: ['k0'], content: 'updated', constant: false, enabled: true, order: 100, position: 'after_char' },
+  });
+  expect(edited.lorebook).toBeUndefined();
+  const embeddedAfter = await readBook(await call('card.lorebook.get', { id: created.view.id }));
+  expect(embeddedAfter.entries.find((e: any) => e.uid === 'e-0').content).toBe('updated');
+
+  const bigBook = JSON.stringify({ name: '外部厚书', entries });
+  const { lorebook } = await uploadText('lorebook', bigBook);
+  const bookRaw = await call('lorebook.get', { id: lorebook.id });
+  expect(bookRaw.chunked).toBe(true);
+  expect((await readBook(bookRaw)).entries).toHaveLength(24);
+  const toggledRaw = await call('lorebook.toggleEntry', { id: lorebook.id, uid: 'e-0', enabled: false });
+  expect(toggledRaw.chunked).toBe(true);
+  expect((await readBook(toggledRaw)).entries.find((e: any) => e.uid === 'e-0').enabled).toBe(false);
+
+  // Reloading from disk preserves both records without corruption.
+  const reloaded = new Studio(dir);
+  expect(reloaded.get({ id: created.view.id }).card.embeddedLorebook?.entries).toHaveLength(24);
+  expect(reloaded.getLorebook({ id: lorebook.id }).entries.find(e => e.uid === 'e-0')?.enabled).toBe(false);
+});
+
 it('enforces upload limits, order, byte accounting, expiry and cleanup on abort or failed commit', async () => {
   vi.useFakeTimers();
   const { dir } = fixture(), { call } = api(dir);
   const MiB = 1024 * 1024;
-  for (const [kind, totalBytes] of [['bad', 1], ['card_png', 12 * MiB + 1], ['chat_jsonl', 6 * MiB + 1],
-    ['lorebook', 2 * MiB + 1], ['preset', 0], ['regex', 1.5]])
+  for (const [kind, totalBytes] of [['bad', 1], ['card_png', 12 * MiB + 1], ['card_json', 8 * MiB + 1],
+    ['chat_jsonl', 6 * MiB + 1], ['lorebook', 8 * MiB + 1], ['preset', 0], ['regex', 1.5]])
     await expect(call('upload.begin', { kind, totalBytes })).rejects.toThrow();
   const begin = () => call('upload.begin', { kind: 'card_json', totalBytes: 3 });
   const [a, b, c, d] = await Promise.all([begin(), begin(), begin(), begin()]);

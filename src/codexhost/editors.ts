@@ -176,7 +176,7 @@ export function editRegex(rules: Library['regexScripts'], raw: unknown) {
 const MiB = 1024 * 1024;
 export const CHAT_LIMIT = 6 * MiB;
 const uploadLimits = {
-  card_png: 12 * MiB, avatar: 8 * MiB, chat_jsonl: CHAT_LIMIT, story_archive: CHAT_LIMIT, card_json: 2 * MiB, lorebook: 2 * MiB,
+  card_png: 12 * MiB, avatar: 8 * MiB, chat_jsonl: CHAT_LIMIT, story_archive: CHAT_LIMIT, card_json: 8 * MiB, lorebook: 8 * MiB,
   preset: 2 * MiB, regex: 2 * MiB, tabledb_template: 2 * MiB, ruby_config: 2 * MiB,
 };
 type Begin = { kind: keyof typeof uploadLimits; totalBytes: number; name?: string };

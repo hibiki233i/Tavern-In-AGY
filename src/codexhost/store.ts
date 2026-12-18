@@ -431,17 +431,35 @@ export function readStories(file: string, warnings: string[] = []): Story[] {
   }));
 }
 
+const SMALL_RECORD_LIMIT = 512 * 1024;
+const LARGE_RECORD_LIMIT = 8 * 1024 * 1024;
+
 export function checkSize(item: Card | Preset | Lorebook, label: string) {
   // The preset editor receives prompts only. Bound the stored record (including
   // regex, helper scripts and extension metadata) separately from that payload.
   if ('prompts' in item) {
     if (Buffer.byteLength(JSON.stringify(item)) > 2 * 1024 * 1024) throw Error('预设解析后超过 2 MiB。');
     const { id, name, prompts } = item;
-    if (Buffer.byteLength(JSON.stringify({ id, name, prompts })) > 512 * 1024)
+    if (Buffer.byteLength(JSON.stringify({ id, name, prompts })) > SMALL_RECORD_LIMIT)
       throw Error('预设提示词超过 512 KiB。');
     return;
   }
-  if (Buffer.byteLength(JSON.stringify(item)) > 512 * 1024) throw Error(label + '超过 512 KiB。');
+  // The card editor receives text fields only; embedded lorebooks and regexes can be much larger.
+  if ('firstMessage' in item) {
+    if (Buffer.byteLength(JSON.stringify(item)) > LARGE_RECORD_LIMIT) throw Error('卡片解析后超过 8 MiB。');
+    const { name, description, personality, scenario, firstMessage, alternateGreetings = [],
+      systemPrompt, postHistoryInstructions, messageExample } = item;
+    if (Buffer.byteLength(JSON.stringify({ name, description, personality, scenario, firstMessage,
+      alternateGreetings, systemPrompt, postHistoryInstructions, messageExample })) > SMALL_RECORD_LIMIT)
+      throw Error('卡片核心文本超过 512 KiB。');
+    return;
+  }
+  // Lorebook reads stream in chunks when the response approaches the Host IPC limit.
+  if ('entries' in item) {
+    if (Buffer.byteLength(JSON.stringify(item)) > LARGE_RECORD_LIMIT) throw Error(label + '超过 8 MiB。');
+    return;
+  }
+  if (Buffer.byteLength(JSON.stringify(item)) > SMALL_RECORD_LIMIT) throw Error(label + '超过 512 KiB。');
 }
 
 export function storeCard(parsed: CharacterCard): Card {

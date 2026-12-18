@@ -43,7 +43,7 @@ import { applyMessageOp, chatParts, chatVariablesFrom, generationTask, helperAcc
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
   readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
-export const HOST_VERSION = '0.11.6';
+export const HOST_VERSION = '0.11.7';
 function hostVersions() {
   try {
     const { version } = JSON.parse(readFileSync(new URL('./manifest.json', import.meta.url), 'utf8'));
@@ -3457,12 +3457,19 @@ export function activate(ctx: Context) {
   register('preset.get', studio.getPreset, presetDetail);
   register('preset.togglePrompt', studio.togglePrompt, presetDetail);
   register('preset.delete', studio.deletePreset, () => studio.presetList());
+  // Lorebooks up to 8 MiB can exceed a single 2 MiB Host IPC message; stream them via Downloads.
+  const lorebookPayload = (detail: ReturnType<typeof lorebookDetail>) => {
+    const json = JSON.stringify(detail);
+    if (Buffer.byteLength(json) < IPC_LIMIT) return JSON.parse(json);
+    return { chunked: true as const, ...studio.downloads.begin(json, 'lorebook.json') };
+  };
+  const sendLorebook = (book: Lorebook) => lorebookPayload(lorebookDetail(book));
   register('lorebook.import', studio.importLorebook, lorebookResult);
   register('lorebook.create', studio.createLorebook, lorebookResult);
   for (const op of ['save', 'delete'] as const)
-    register('lorebook.' + op + 'Entry', (p: Ref & editors.EntryChange) => studio.editEntry(p, op), lorebookDetail);
-  register('lorebook.get', studio.getLorebook, lorebookDetail);
-  register('lorebook.toggleEntry', studio.toggleEntry, lorebookDetail);
+    register('lorebook.' + op + 'Entry', (p: Ref & editors.EntryChange) => studio.editEntry(p, op), sendLorebook);
+  register('lorebook.get', studio.getLorebook, sendLorebook);
+  register('lorebook.toggleEntry', studio.toggleEntry, sendLorebook);
   register('lorebook.delete', studio.deleteLorebook, () => studio.lorebookList());
   register('lorebook.setGlobal', studio.setGlobalLorebook);
   register('persona.save', studio.savePersona, persona => ({ persona, ...studio.personaList() }));
@@ -3477,7 +3484,7 @@ export function activate(ctx: Context) {
     registerStory('vars.' + op, (p: Parameters<Studio['editVars']>[0]) => studio.editVars(p, op));
   register('card.get', studio.getCard);
   register('card.update', studio.editCard, async result => detailResponse(await result));
-  register('card.lorebook.get', studio.getEmbedded);
+  register('card.lorebook.get', studio.getEmbedded, lorebookPayload);
   for (const op of ['save', 'toggle', 'delete'] as const)
     register('card.lorebook.' + op + 'Entry', (p: Revision & editors.EntryChange) => studio.editEmbedded(p, op),
       async result => detailResponse(await result));
