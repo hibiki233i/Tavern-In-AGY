@@ -211,7 +211,7 @@ async function runReaderProbe(script: string) {
   // Exercise the packaged reader closure with its real RPCs, skipping only the visual DOM.
   const page = readFileSync(join(outDir, 'page.mjs'), 'utf8');
   writeFileSync(join(outDir, 'probe.mjs'), page.replace('  render();\n  void load();\n  return dispose;',
-    '  return { state, applyView, async refresh(){const r=await call("get",{id:state.story.id});applyView(r.view,r.seq)}, readBackground, helperGens, renderBody, prime(){bodyKey=bodySignature()}, syncAssistant, startAssistant, sandboxFrame, floorVariables, helperDo, bridgeFrames, helperTitle, helperReview, reviewRequest, plateStage, plateSizesNow, setHelperMode, setHelperFloat, floatBox, helperGrip, helperCorner, get helperMode(){return helperMode}, get proposal(){return proposal}, get resident(){return resident} };')
+    '  return { state, applyView, async refresh(){const r=await call("get",{id:state.story.id});applyView(r.view,r.seq)}, readBackground, helperGens, renderBody, prime(){bodyKey=bodySignature()}, syncAssistant, startAssistant, sandboxFrame, floorVariables, helperDo, bridgeFrames, helperTitle, helperReview, reviewRequest, plateStage, plateSizesNow, setHelperMode, setHelperFloat, floatBox, helperGrip, helperCorner, helperHome, helperPanel, header, root, get helperMode(){return helperMode}, set resident(v){resident=v}, get proposal(){return proposal}, get resident(){return resident} };')
     .replace('  function render() {', '  function render() { syncAssistant(); return;'));
   expect(runBackend(outDir, `
     import assert from 'node:assert/strict';
@@ -691,5 +691,22 @@ it('keeps hand-set plate and assistant sizes, tells the shell, and resets to aut
     assert.deepEqual(third.floatBox(), { x: 0, y: 764, w: 304, h: 800 });
     o.helperCorner.dblclick();
     assert.equal(store.has('tavern-studio:helper-float'), false);
+    // Out of the panel the window stays under the header, where 收回助手 waits, and Escape brings it home.
+    o.header.offsetHeight = 60;
+    assert.deepEqual(o.floatBox(), { x: 628, y: 68, w: 560, h: 560 });
+    o.setHelperFloat({ x: 0, y: -100, w: 300, h: 900 });
+    assert.deepEqual(JSON.parse(store.get('tavern-studio:helper-float')), { x: 0, y: 60, w: 300, h: 740 });
+    o.resident = { frame: el() };
+    o.helperPanel.hidden = false;
+    assert.equal(o.helperHome.hidden, true);
+    o.setHelperMode('full');
+    assert.equal(o.helperMode, 'full');
+    assert.equal(o.helperHome.hidden, false);
+    o.root.keydown({ key: 'Escape', stopPropagation(){} });
+    assert.equal(o.helperMode, 'dock');
+    assert.equal(o.helperHome.hidden, true);
+    o.setHelperMode('float');
+    o.helperHome.click();
+    assert.equal(o.helperMode, 'dock');
   `);
 });

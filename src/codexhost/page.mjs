@@ -10,7 +10,7 @@ export { sandboxRelay };
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
-export const READER_VERSION = '0.11.6';
+export const READER_VERSION = '0.11.7';
 export function versionWarning(versions) {
   if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
   if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
@@ -63,6 +63,7 @@ const DOCK_MIN = 96; // px: the grip, one line of the input and a row of buttons
 const DOCK_MAX_SHARE = 0.75;
 // v0.11.5: the resident assistant's stage and hand-sized plates, kept per browser like the dock.
 // v0.11.6: the assistant can float in a window over the reader, and its default height follows its page.
+// v0.11.7: a way back that no script page can hide: 收回助手 in the header, Escape, and the stage under the header.
 const HELPER_KEY = 'tavern-studio:helper';
 const HELPER_MIN = 160; // px: room for a script's button row and a small popup
 const HELPER_MAX_SHARE = 0.8;
@@ -1718,6 +1719,12 @@ export function mount(container, api, context) {
     },
     ondblclick: () => setHelperFloat(null),
   });
+  // Always in the reader's header while the assistant is out of its panel, so a script page can never
+  // hide the way back. Escape does the same from anywhere in the reader outside the assistant's page.
+  const helperHome = h('button', {
+    class: 'ts-btn ts-helper-home', type: 'button', hidden: true, 'data-focus': 'helper-home',
+    title: '把酒馆助手收回面板（Esc）', text: '收回助手', onclick: () => setHelperMode('dock'),
+  });
   const helperGrip = h('div', {
     class: 'ts-helper-grip ts-frame-grip', role: 'separator', 'aria-orientation': 'horizontal', tabindex: '0',
     'aria-label': '酒馆助手高度', title: '拖动调整助手高度，双击恢复默认',
@@ -1936,14 +1943,26 @@ export function mount(container, api, context) {
     if (helperMode !== 'dock') helperPanel.open = true;
     helperPanel.classList.toggle('is-full', helperMode === 'full');
     helperPanel.classList.toggle('is-float', helperMode === 'float');
-    if (helperMode === 'float') applyHelperFloat();
-    else for (const name of ['left', 'top', 'width', 'height']) helperStage.style.removeProperty(name);
+    helperHome.hidden = helperMode === 'dock';
+    placeHelper();
     helperBarLabel.textContent = helperMode === 'full' ? '酒馆助手 · 铺满阅读器' : '酒馆助手 · 浮动窗口';
-    helperBar.setAttribute('title', helperMode === 'float' ? '拖动这一栏移动窗口' : '');
-    const button = (text, next) => h('button', { type: 'button', class: 'ts-mini', text, onclick: () => setHelperMode(next) });
-    helperBarButtons.replaceChildren(
-      helperMode === 'full' ? button('改成浮动窗口', 'float') : button('铺满', 'full'),
-      button('收回面板', 'dock'));
+    helperBar.setAttribute('title', helperMode === 'float' ? '拖动这一栏移动窗口，Esc 收回面板' : 'Esc 收回面板');
+    const button = (text, onclick, title) => h('button', { type: 'button', class: 'ts-mini', text, title, onclick });
+    helperBarButtons.replaceChildren(...(helperMode === 'full'
+      ? [button('改成浮动窗口', () => setHelperMode('float'))]
+      : [button('复位', () => setHelperFloat(null), '窗口回到默认位置和大小'), button('铺满', () => setHelperMode('full'))]),
+    button('收回面板', () => setHelperMode('dock')));
+  }
+  // The stage's box out of the panel. Both modes start under the reader's header, so the header's
+  // 收回助手 and the stage's own bar stay in view; the stage sits over the manuscript and the dock.
+  function placeHelper() {
+    if (helperMode === 'float') { applyHelperFloat(); return; }
+    for (const name of ['left', 'top', 'width', 'height']) helperStage.style.removeProperty(name);
+    if (helperMode === 'full') helperStage.style.setProperty('top', `${headerBottom()}px`);
+  }
+  function headerBottom() {
+    const height = header.offsetHeight;
+    return Number.isFinite(height) && height > 0 ? Math.round(height) : 0;
   }
   try {
     const saved = JSON.parse(win.localStorage?.getItem(HELPER_FLOAT_KEY) ?? 'null');
@@ -1952,15 +1971,16 @@ export function mount(container, api, context) {
   // The window always keeps its bar inside the reader, so it can be dragged back however small the reader got.
   function floatBox(box = helperFloat) {
     const width = root.clientWidth > 0 ? root.clientWidth : 1200, height = root.clientHeight > 0 ? root.clientHeight : 800;
-    const top = header.offsetHeight || 0;
+    const top = Math.min(headerBottom(), Math.max(0, height - 36));
     const base = box ?? (() => {
       const w = Math.min(560, width - 24), h = Math.min(Math.max(HELPER_MIN, Math.round(height * 0.7)), height - top - 24);
       return { x: width - w - 12, y: top + 8, w, h };
     })();
     const w = Math.round(Math.min(Math.max(base.w, Math.min(HELPER_FLOAT_MIN_W, width)), width));
-    const h = Math.round(Math.min(Math.max(base.h, Math.min(HELPER_MIN, height)), height));
+    const h = Math.round(Math.min(Math.max(base.h, Math.min(HELPER_MIN, height - top)), height - top));
     const x = Math.round(Math.min(Math.max(base.x, 0), Math.max(0, width - w)));
-    const y = Math.round(Math.min(Math.max(base.y, 0), Math.max(0, height - 36)));
+    // The bar never goes under the header or off the bottom, so the window can always be moved back.
+    const y = Math.round(Math.min(Math.max(base.y, top), Math.max(top, height - 36)));
     return { x, y, w, h };
   }
   function applyHelperFloat() {
@@ -1982,7 +2002,7 @@ export function mount(container, api, context) {
     } catch { /* storage may be blocked */ }
   }
   // A reader made smaller pulls the window back inside it.
-  win.addEventListener('resize', () => applyHelperFloat());
+  win.addEventListener('resize', () => placeHelper());
   applyHelperHeight();
 
   // A plate sized by hand keeps that size for every plate of the same card with the same title and kind,
@@ -6829,6 +6849,12 @@ export function mount(container, api, context) {
     } else if (state.stateEdit && state.stateEdit.text === state.stateEdit.base) {
       event.stopPropagation();
       cancelStateEdit();
+    } else if (helperMode !== 'dock') {
+      // Nothing else wanted Escape: a floating or covering assistant goes back to its panel. Keys typed
+      // inside the assistant's own page stay with its scripts and never reach here.
+      event.stopPropagation();
+      setHelperMode('dock');
+      helperTitle.focus?.();
     }
   });
 
@@ -7266,6 +7292,7 @@ export function mount(container, api, context) {
       'aria-haspopup': 'dialog', 'aria-expanded': String(state.desk.open),
       onclick: openDesk, text: '设定',
     }));
+    tools.append(helperHome);
     const full = isFullscreen();
     tools.append(h('button', {
       class: 'ts-btn ts-full', type: 'button', 'data-focus': 'fullscreen', 'aria-pressed': String(full),
@@ -12110,6 +12137,7 @@ export function mount(container, api, context) {
     renderDock();
     renderSheet();
     renderDesk();
+    if (helperMode !== 'dock') placeHelper();
     const overlay = Boolean(state.preview) || state.desk.open;
     for (const region of [header, scroller, helperPanel, dock]) region.inert = overlay;
     placeScroll(rebuilt, wasAtBottom, previousTop);

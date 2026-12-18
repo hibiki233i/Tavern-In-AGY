@@ -4568,10 +4568,12 @@ textarea.ts-helper-code {
   .ts-helper-grip { height: 20px; margin-top: -16px; }
 }
 
-/* Out of the panel: the stage lifts over the manuscript and the dock, under the sheet and the desk,
-   with a bar to move it and come back. Only its box changes, so the page inside never reloads.
+/* Out of the panel: the stage lifts over the manuscript and the dock, below the header (the page sets
+   its top), under the sheet and the desk, with a bar to move it and come back. Only its box changes, so the page inside never reloads.
    The panel itself stays where it was, its grip hidden. */
-.ts-root .ts-helper-panel:is(.is-full, .is-float) { position: static; }
+/* The open panel's z-index would make it a stacking context and keep the stage under the sticky
+   header and dock; out of the panel it has none, so the stage stacks with the reader's own layers. */
+.ts-root .ts-helper-panel:is(.is-full, .is-float) { position: static; z-index: auto; }
 
 .ts-helper-panel:is(.is-full, .is-float) .ts-helper-stage {
   position: absolute;
@@ -4617,6 +4619,7 @@ textarea.ts-helper-code {
 .ts-helper-bar:focus-visible { outline: 1px solid var(--hand); outline-offset: -1px; }
 .ts-helper-bar-label { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .ts-helper-bar-buttons { display: flex; flex: none; gap: 6px; }
+.ts-head-tools .ts-helper-home { color: var(--ts-gamboge); }
 .ts-helper-panel:is(.is-full, .is-float) .ts-helper-bar .ts-mini { margin: 0; cursor: pointer; }
 
 .ts-helper-panel:is(.is-full, .is-float) .ts-helper-stage > .ts-sandbox-frame {
