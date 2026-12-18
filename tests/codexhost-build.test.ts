@@ -211,7 +211,7 @@ async function runReaderProbe(script: string) {
   // Exercise the packaged reader closure with its real RPCs, skipping only the visual DOM.
   const page = readFileSync(join(outDir, 'page.mjs'), 'utf8');
   writeFileSync(join(outDir, 'probe.mjs'), page.replace('  render();\n  void load();\n  return dispose;',
-    '  return { state, applyView, async refresh(){const r=await call("get",{id:state.story.id});applyView(r.view,r.seq)}, readBackground, helperGens, renderBody, prime(){bodyKey=bodySignature()}, syncAssistant, startAssistant, sandboxFrame, floorVariables, helperDo, bridgeFrames, helperTitle, helperReview, reviewRequest, plateStage, plateSizesNow, setHelperFull, helperGrip, get helperFull(){return helperFull}, get proposal(){return proposal}, get resident(){return resident} };')
+    '  return { state, applyView, async refresh(){const r=await call("get",{id:state.story.id});applyView(r.view,r.seq)}, readBackground, helperGens, renderBody, prime(){bodyKey=bodySignature()}, syncAssistant, startAssistant, sandboxFrame, floorVariables, helperDo, bridgeFrames, helperTitle, helperReview, reviewRequest, plateStage, plateSizesNow, setHelperMode, setHelperFloat, floatBox, helperGrip, helperCorner, get helperMode(){return helperMode}, get proposal(){return proposal}, get resident(){return resident} };')
     .replace('  function render() {', '  function render() { syncAssistant(); return;'));
   expect(runBackend(outDir, `
     import assert from 'node:assert/strict';
@@ -676,8 +676,20 @@ it('keeps hand-set plate and assistant sizes, tells the shell, and resets to aut
     assert.deepEqual(JSON.parse(store.get('tavern-studio:helper')), { height: 264 });
     o.helperGrip.keydown(key('Escape'));
     assert.equal(store.has('tavern-studio:helper'), false);
-    // Covering the reader needs a loaded assistant.
-    o.setHelperFull(true);
-    assert.equal(o.helperFull, false);
+    // Floating or covering the reader needs a loaded assistant.
+    o.setHelperMode('float');
+    assert.equal(o.helperMode, 'dock');
+    o.setHelperMode('full');
+    assert.equal(o.helperMode, 'dock');
+    // The floating window opens at the right edge under the header, and stays inside the reader.
+    assert.deepEqual(o.floatBox(), { x: 628, y: 8, w: 560, h: 560 });
+    o.setHelperFloat({ x: -50, y: 900, w: 100, h: 5000 });
+    assert.deepEqual(JSON.parse(store.get('tavern-studio:helper-float')), { x: 0, y: 764, w: 240, h: 800 });
+    o.helperCorner.keydown(key('ArrowRight', true));
+    assert.deepEqual(JSON.parse(store.get('tavern-studio:helper-float')), { x: 0, y: 764, w: 304, h: 800 });
+    const third = mount({...el(),ownerDocument:doc},{backend:{invoke:(k,p)=>rpc[k](p)}});
+    assert.deepEqual(third.floatBox(), { x: 0, y: 764, w: 304, h: 800 });
+    o.helperCorner.dblclick();
+    assert.equal(store.has('tavern-studio:helper-float'), false);
   `);
 });

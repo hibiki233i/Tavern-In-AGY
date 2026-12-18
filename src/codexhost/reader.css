@@ -4525,7 +4525,8 @@ textarea.ts-helper-code {
 .ts-helper-panel pre { max-height: 10rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Open, the panel is as tall as its stage (capped by the grid row below). The stage is the assistant's
-   page: a height the reader drags, or a default that leaves the manuscript in view. */
+   page: the height the reader dragged, or by default the page's own height up to a third of the
+   screen. Anything taller scrolls inside it, or gets room in the floating window or across the reader. */
 .ts-root:has(.ts-helper-panel[open]:not([hidden])) {
   grid-template-rows: auto minmax(0, 1fr) fit-content(85%) var(--ts-dock-row, fit-content(40%));
 }
@@ -4533,7 +4534,7 @@ textarea.ts-helper-code {
 
 .ts-helper-stage {
   position: relative;
-  height: var(--ts-helper-h, clamp(180px, 45vh, 560px));
+  height: var(--ts-helper-h, clamp(120px, var(--ts-helper-auto, 160px), 32vh));
   margin: 6px 0 12px;
   border: 1px solid var(--ts-rule);
   border-radius: 6px;
@@ -4542,7 +4543,8 @@ textarea.ts-helper-code {
 
 .ts-helper-stage:empty,
 .ts-helper-stage:empty + .ts-helper-grip,
-.ts-helper-bar {
+.ts-helper-bar,
+.ts-helper-corner {
   display: none;
 }
 
@@ -4566,42 +4568,93 @@ textarea.ts-helper-code {
   .ts-helper-grip { height: 20px; margin-top: -16px; }
 }
 
-/* Covering the reader: the stage lifts out of the panel over the manuscript and the dock, under the
-   sheet and the desk, with a bar to come back. The panel itself stays where it was. */
-.ts-root .ts-helper-panel.is-full { position: static; }
+/* Out of the panel: the stage lifts over the manuscript and the dock, under the sheet and the desk,
+   with a bar to move it and come back. Only its box changes, so the page inside never reloads.
+   The panel itself stays where it was, its grip hidden. */
+.ts-root .ts-helper-panel:is(.is-full, .is-float) { position: static; }
 
-.ts-helper-panel.is-full .ts-helper-stage {
+.ts-helper-panel:is(.is-full, .is-float) .ts-helper-stage {
   position: absolute;
-  inset: 0;
   z-index: 4;
   display: flex;
   flex-direction: column;
-  height: auto;
   margin: 0;
-  border: 0;
-  border-radius: 0;
   background: var(--ts-paper);
 }
 
-.ts-helper-panel.is-full .ts-helper-bar {
+.ts-helper-panel.is-full .ts-helper-stage {
+  inset: 0;
+  height: auto;
+  border: 0;
+  border-radius: 0;
+}
+
+/* Floating: left, top, width and height come from the page; the bar moves it, the corner sizes it. */
+.ts-helper-panel.is-float .ts-helper-stage {
+  border-color: var(--ts-rule-strong);
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.45);
+}
+
+.ts-helper-panel:is(.is-full, .is-float) .ts-helper-bar {
   display: flex;
   flex: none;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 4px 10px 4px 16px;
+  padding: 4px 6px 4px 12px;
   border-bottom: 1px solid var(--ts-rule);
   background: var(--ts-sheet);
   color: var(--ts-gamboge);
   font-size: 12.5px;
 }
 
-.ts-helper-panel.is-full .ts-helper-bar .ts-mini { margin: 0; }
+.ts-helper-panel.is-float .ts-helper-bar {
+  cursor: move;
+  touch-action: none;
+  user-select: none;
+}
 
-.ts-helper-panel.is-full .ts-helper-stage > .ts-sandbox-frame {
+.ts-helper-bar:focus-visible { outline: 1px solid var(--hand); outline-offset: -1px; }
+.ts-helper-bar-label { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ts-helper-bar-buttons { display: flex; flex: none; gap: 6px; }
+.ts-helper-panel:is(.is-full, .is-float) .ts-helper-bar .ts-mini { margin: 0; cursor: pointer; }
+
+.ts-helper-panel:is(.is-full, .is-float) .ts-helper-stage > .ts-sandbox-frame {
   flex: 1 1 auto;
   height: auto;
   min-height: 0;
 }
 
-.ts-helper-panel.is-full .ts-helper-grip { display: none; }
+.ts-helper-panel:is(.is-full, .is-float) .ts-helper-grip { display: none; }
+
+.ts-helper-panel.is-float .ts-helper-corner {
+  display: block;
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  z-index: 1;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+  touch-action: none;
+}
+
+.ts-helper-corner::after {
+  content: "";
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 8px;
+  height: 8px;
+  border-right: 2px solid var(--ts-rule-strong);
+  border-bottom: 2px solid var(--ts-rule-strong);
+  border-bottom-right-radius: 2px;
+  opacity: 0.7;
+}
+
+.ts-helper-corner:hover::after,
+.ts-helper-corner:focus-visible::after { opacity: 1; border-color: var(--hand); }
+
+@media (hover: none) {
+  .ts-helper-panel.is-float .ts-helper-corner { width: 28px; height: 28px; }
+}

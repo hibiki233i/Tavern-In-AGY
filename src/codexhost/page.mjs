@@ -10,7 +10,7 @@ export { sandboxRelay };
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
-export const READER_VERSION = '0.11.5';
+export const READER_VERSION = '0.11.6';
 export function versionWarning(versions) {
   if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
   if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
@@ -62,9 +62,12 @@ const DOCK_KEY = 'tavern-studio:dock';
 const DOCK_MIN = 96; // px: the grip, one line of the input and a row of buttons
 const DOCK_MAX_SHARE = 0.75;
 // v0.11.5: the resident assistant's stage and hand-sized plates, kept per browser like the dock.
+// v0.11.6: the assistant can float in a window over the reader, and its default height follows its page.
 const HELPER_KEY = 'tavern-studio:helper';
 const HELPER_MIN = 160; // px: room for a script's button row and a small popup
 const HELPER_MAX_SHARE = 0.8;
+const HELPER_FLOAT_KEY = 'tavern-studio:helper-float';
+const HELPER_FLOAT_MIN_W = 240;
 const PLATE_KEY = 'tavern-studio:plates';
 const PLATE_MIN_H = 80;
 const PLATE_MIN_W = 200;
@@ -1674,12 +1677,47 @@ export function mount(container, api, context) {
   const helperTitle = h('summary', {});
   const helperActions = h('div', {});
   const helperReview = h('div', {});
-  // The assistant's frame has a stage of its own: a height the reader drags, or the whole reader at once,
-  // so a script's page, floating buttons and popups are not squeezed into a strip.
+  // The assistant's frame has a stage of its own: a height the reader drags in the panel, a window that
+  // floats over the reader, or the whole reader at once, so a script's page, floating buttons and popups
+  // are not squeezed into a strip. Only CSS moves the stage: the frame never leaves the DOM, because a
+  // moved iframe reloads and would lose the scripts' state, grants and channel.
   const helperStage = h('div', { class: 'ts-helper-stage' });
-  const helperBar = h('div', { class: 'ts-helper-bar' },
-    h('span', { text: '酒馆助手 · 铺满阅读器' }),
-    h('button', { type: 'button', class: 'ts-mini', text: '退出铺满', onclick: () => setHelperFull(false) }));
+  const helperBarLabel = h('span', { class: 'ts-helper-bar-label' });
+  const helperBarButtons = h('span', { class: 'ts-helper-bar-buttons' });
+  const helperBar = h('div', {
+    class: 'ts-helper-bar', tabindex: '0', 'aria-label': '酒馆助手窗口',
+    'aria-description': '浮动时可拖动这一栏移动窗口，或用方向键移动，按住 Shift 移得更快',
+    onpointerdown: (event) => {
+      if (helperMode !== 'float' || event.target?.closest?.('button')) return;
+      gripDrag(helperBar, event, (dx, dy) => setHelperFloat({ ...helperDragFrom, x: helperDragFrom.x + dx, y: helperDragFrom.y + dy }, false),
+        () => setHelperFloat(helperFloat), () => { helperDragFrom = { ...floatBox() }; });
+    },
+    onkeydown: (event) => {
+      if (helperMode !== 'float' || event.target !== helperBar) return;
+      const step = event.shiftKey ? 64 : 16, box = floatBox();
+      const move = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[event.key];
+      if (!move) return;
+      event.preventDefault();
+      setHelperFloat({ ...box, x: box.x + move[0], y: box.y + move[1] });
+    },
+  }, helperBarLabel, helperBarButtons);
+  const helperCorner = h('div', {
+    class: 'ts-helper-corner ts-frame-grip', role: 'separator', tabindex: '0',
+    'aria-label': '酒馆助手窗口大小', title: '拖动调整窗口大小，双击恢复默认大小',
+    'aria-description': '方向键调整宽度和高度，按住 Shift 调得更快',
+    onpointerdown: (event) => gripDrag(helperCorner, event,
+      (dx, dy) => setHelperFloat({ ...helperDragFrom, w: helperDragFrom.w + dx, h: helperDragFrom.h + dy }, false),
+      () => setHelperFloat(helperFloat), () => { helperDragFrom = { ...floatBox() }; }),
+    onkeydown: (event) => {
+      const step = event.shiftKey ? 64 : 16, box = floatBox();
+      const grow = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[event.key];
+      if (!grow) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setHelperFloat({ ...box, w: box.w + grow[0], h: box.h + grow[1] });
+    },
+    ondblclick: () => setHelperFloat(null),
+  });
   const helperGrip = h('div', {
     class: 'ts-helper-grip ts-frame-grip', role: 'separator', 'aria-orientation': 'horizontal', tabindex: '0',
     'aria-label': '酒馆助手高度', title: '拖动调整助手高度，双击恢复默认',
@@ -1695,8 +1733,9 @@ export function mount(container, api, context) {
     ondblclick: () => setHelperHeight(null),
   });
   helperPanel.append(helperTitle, helperActions, helperReview, helperStage, helperGrip);
-  helperPanel.addEventListener('toggle', () => { if (!helperPanel.open && helperFull) setHelperFull(false); });
-  let helperHeight = null, helperFull = false, helperDragStart = 0;
+  // A closed panel hides everything inside it, the stage too, so closing it brings the assistant home.
+  helperPanel.addEventListener('toggle', () => { if (!helperPanel.open && helperMode !== 'dock') setHelperMode('dock'); });
+  let helperHeight = null, helperMode = 'dock', helperDragStart = 0, helperFloat = null, helperDragFrom = null;
   let resident = null, proposal = null;
   // Helper calls into the reader: the resident's answers to the reader's own calls, globals it shared,
   // generation requests waiting for their job, and the persisted variable scopes plates start from.
@@ -1888,13 +1927,62 @@ export function mount(container, api, context) {
       else win.localStorage?.setItem(HELPER_KEY, JSON.stringify({ height: helperHeight }));
     } catch { /* storage may be blocked */ }
   }
-  // Covering the reader is for this sitting only; a proposal waiting for confirmation always ends it,
-  // because its buttons sit in the panel the stage would cover.
-  function setHelperFull(on) {
-    helperFull = Boolean(on) && !helperPanel.hidden && Boolean(resident?.frame);
-    if (helperFull) helperPanel.open = true;
-    helperPanel.classList.toggle('is-full', helperFull);
+  // dock: in the panel. float: a window over the reader, moved by its bar and sized by its corner, kept
+  // per browser. full: the whole reader. Floating and covering last for this sitting only; a proposal
+  // waiting for confirmation ends covering, because its buttons sit in the panel the stage would cover.
+  function setHelperMode(mode) {
+    const want = mode === 'float' || mode === 'full' ? mode : 'dock';
+    helperMode = want !== 'dock' && !helperPanel.hidden && resident?.frame ? want : 'dock';
+    if (helperMode !== 'dock') helperPanel.open = true;
+    helperPanel.classList.toggle('is-full', helperMode === 'full');
+    helperPanel.classList.toggle('is-float', helperMode === 'float');
+    if (helperMode === 'float') applyHelperFloat();
+    else for (const name of ['left', 'top', 'width', 'height']) helperStage.style.removeProperty(name);
+    helperBarLabel.textContent = helperMode === 'full' ? '酒馆助手 · 铺满阅读器' : '酒馆助手 · 浮动窗口';
+    helperBar.setAttribute('title', helperMode === 'float' ? '拖动这一栏移动窗口' : '');
+    const button = (text, next) => h('button', { type: 'button', class: 'ts-mini', text, onclick: () => setHelperMode(next) });
+    helperBarButtons.replaceChildren(
+      helperMode === 'full' ? button('改成浮动窗口', 'float') : button('铺满', 'full'),
+      button('收回面板', 'dock'));
   }
+  try {
+    const saved = JSON.parse(win.localStorage?.getItem(HELPER_FLOAT_KEY) ?? 'null');
+    if (saved && [saved.x, saved.y, saved.w, saved.h].every(Number.isFinite)) helperFloat = { x: saved.x, y: saved.y, w: saved.w, h: saved.h };
+  } catch { /* storage may be blocked */ }
+  // The window always keeps its bar inside the reader, so it can be dragged back however small the reader got.
+  function floatBox(box = helperFloat) {
+    const width = root.clientWidth > 0 ? root.clientWidth : 1200, height = root.clientHeight > 0 ? root.clientHeight : 800;
+    const top = header.offsetHeight || 0;
+    const base = box ?? (() => {
+      const w = Math.min(560, width - 24), h = Math.min(Math.max(HELPER_MIN, Math.round(height * 0.7)), height - top - 24);
+      return { x: width - w - 12, y: top + 8, w, h };
+    })();
+    const w = Math.round(Math.min(Math.max(base.w, Math.min(HELPER_FLOAT_MIN_W, width)), width));
+    const h = Math.round(Math.min(Math.max(base.h, Math.min(HELPER_MIN, height)), height));
+    const x = Math.round(Math.min(Math.max(base.x, 0), Math.max(0, width - w)));
+    const y = Math.round(Math.min(Math.max(base.y, 0), Math.max(0, height - 36)));
+    return { x, y, w, h };
+  }
+  function applyHelperFloat() {
+    if (helperMode !== 'float') return;
+    const box = floatBox();
+    helperStage.style.setProperty('left', `${box.x}px`);
+    helperStage.style.setProperty('top', `${box.y}px`);
+    helperStage.style.setProperty('width', `${box.w}px`);
+    helperStage.style.setProperty('height', `${box.h}px`);
+    helperCorner.setAttribute('aria-valuetext', `${box.w} × ${box.h} 像素`);
+  }
+  function setHelperFloat(box, persist = true) {
+    helperFloat = box === null ? null : floatBox(box);
+    applyHelperFloat();
+    if (!persist) return;
+    try {
+      if (helperFloat === null) win.localStorage?.removeItem(HELPER_FLOAT_KEY);
+      else win.localStorage?.setItem(HELPER_FLOAT_KEY, JSON.stringify(helperFloat));
+    } catch { /* storage may be blocked */ }
+  }
+  // A reader made smaller pulls the window back inside it.
+  win.addEventListener('resize', () => applyHelperFloat());
   applyHelperHeight();
 
   // A plate sized by hand keeps that size for every plate of the same card with the same title and kind,
@@ -2759,6 +2847,8 @@ export function mount(container, api, context) {
     if (frame.getAttribute('data-fit') === 'fixed') {
       const key = frame.getAttribute('data-sandbox');
       if (key) sandboxHeights.set(key, px);
+      // Not sized by hand, the assistant's stage follows its content up to a modest cap (the stylesheet's).
+      if (frame === resident?.frame) helperStage.style.setProperty('--ts-helper-auto', `${px}px`);
       return;
     }
     if (frame.style.height === `${px}px`) return;
@@ -2790,8 +2880,9 @@ export function mount(container, api, context) {
       forgetFrame(resident.token);
     }
     resident = null;
-    setHelperFull(false);
+    setHelperMode('dock');
     helperStage.replaceChildren();
+    helperStage.style.removeProperty('--ts-helper-auto');
     helperActions.replaceChildren();
     helperPanel.hidden = true;
   }
@@ -2872,8 +2963,10 @@ export function mount(container, api, context) {
       h('button', { type: 'button', class: 'ts-mini', text: expanded ? (accessOf(story).compatibility ? '本次停用资源并重载' : '撤销资源授权并重载') : '允许读取当前资源并重载',
         onclick: () => startAssistant(!expanded) }),
       h('button', { type: 'button', class: 'ts-mini', text: '重新加载', onclick: () => startAssistant(expanded) }),
+      h('button', { type: 'button', class: 'ts-mini', text: '弹出窗口', title: '把助手变成浮在阅读器上的窗口，可拖动、调大小，随时收回',
+        onclick: () => { if (resident === slot) setHelperMode('float'); } }),
       h('button', { type: 'button', class: 'ts-mini', text: '铺满阅读器', title: '让助手占满整个阅读器，脚本的弹窗和悬浮按钮有足够空间',
-        onclick: () => { if (resident === slot) setHelperFull(true); } }),
+        onclick: () => { if (resident === slot) setHelperMode('full'); } }),
       h('button', { type: 'button', class: 'ts-mini', text: '用助手预览当前输入', onclick: () => {
         if (!slot.frame || proposal || resident !== slot || held(state.story) || state.busy) return;
         if (!draftBox.isConnected) return bridgeRefused('请先在书房启用输入框，再预览草稿。');
@@ -2938,7 +3031,7 @@ export function mount(container, api, context) {
     sandboxFrames.set(token, frame);
     Object.assign(slot, { floorIndex, resident: true });
     bridgeFrames.set(token, slot);
-    helperStage.replaceChildren(helperBar, frame);
+    helperStage.replaceChildren(helperBar, frame, helperCorner);
     helperTitle.textContent = '酒馆助手 · 已载入 ' + scripts.length + ' 条脚本' + (slot.expanded ? ' · 已授权' : '');
   }
 
@@ -2999,7 +3092,7 @@ export function mount(container, api, context) {
     }, previous: helperTitle.textContent };
     item.timer = win.setTimeout(() => item.finish('修改已过期。'), deadline - Date.now());
     helperTitle.textContent = '酒馆助手 · 待确认 · ' + title;
-    setHelperFull(false);
+    if (helperMode === 'full') setHelperMode('dock');
     helperReview.replaceChildren(h('strong', { text: title }), h('pre', { text: preview }),
       h('button', { type: 'button', class: 'ts-mini', text: '拒绝修改', onclick: () => {
         if (!item.saving) item.finish('已拒绝修改。');
@@ -3386,7 +3479,7 @@ export function mount(container, api, context) {
         } };
       item.timer = win.setTimeout(() => item.finish('修改已过期。'), deadline - Date.now());
       helperTitle.textContent = '酒馆助手 · 待确认 · ' + title;
-      setHelperFull(false);
+      if (helperMode === 'full') setHelperMode('dock');
       helperPanel.open = true;
       helperReview.replaceChildren(h('strong', { text: title }), h('pre', { text: [...detail].slice(0, REVIEW_CHARS).join('') }),
         h('button', { type: 'button', class: 'ts-mini', text: '拒绝修改', onclick: () => item.finish('已拒绝修改。') }),

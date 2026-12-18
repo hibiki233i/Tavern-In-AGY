@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "tavern-studio",
   "name": {"en":"Tavern Studio","zh-CN":"酒馆书房"},
-  "version": "0.11.5",
+  "version": "0.11.6",
   "description": {"en":"Local character cards and interactive fiction in dedicated Host threads.","zh-CN":"导入角色卡，在 Claude Code、Antigravity 和 Codex 专用会话间接力写作。"},
   "categories": ["tools","integrations"],
   "page": {"apiVersion":1,"entry":"page.mjs","style":"reader.css","title":{"en":"Tavern Studio","zh-CN":"酒馆书房"}},
