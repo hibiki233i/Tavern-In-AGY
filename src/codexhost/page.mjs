@@ -8,7 +8,7 @@ export { frameFields, resourceWrite };
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
-export const READER_VERSION = '0.11.3';
+export const READER_VERSION = '0.11.4';
 export function versionWarning(versions) {
   if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
   if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
@@ -3434,6 +3434,9 @@ export function mount(container, api, context) {
         return { stored: true, ...(op === 'chatBook' && { created: result?.created === true }),
           ...(typeof objOf(result).name === 'string' && { name: result.name }) };
       }
+      case 'chatHistory':
+        if (slot !== resident || !slot.expanded) throw Error('请先在「酒馆助手权限」里允许读取当前资源。');
+        return invoke('helper.chatHistory', { id: story.id, op: p.op, name: p.name, files: p.files });
       case 'ejs':
         if (slot !== resident || !slot.expanded) throw Error('请先在「酒馆助手权限」里允许读取当前资源。');
         return invoke('helper.ejs', { id: story.id, template: p.template, context: p.context ?? {},

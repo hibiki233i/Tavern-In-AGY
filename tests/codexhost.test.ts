@@ -619,10 +619,10 @@ function ordered(text: string, parts: string[]) {
   }
 }
 
-it('exposes all 120 Host RPCs and initializes private JSON files', async () => {
+it('exposes all 121 Host RPCs and initializes private JSON files', async () => {
   const { dir } = fixture();
   const { names, call } = api(dir);
-  expect(names).toHaveLength(120);
+  expect(names).toHaveLength(121);
   expect(names.sort()).toEqual([
     'card.page', 'card.cover', 'card.favorite', 'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
     'catalog', 'previewDetail', 'story.configure', 'preset.import', 'preset.get', 'preset.togglePrompt',
@@ -639,7 +639,7 @@ it('exposes all 120 Host RPCs and initializes private JSON files', async () => {
     'analyzer.toggleEntry', 'analyzer.deleteEntry', 'analyzer.rollback', 'analyzer.runStart',
     'bg.sync', 'bg.stop', 'bg.discard',
     'externalApi.get', 'externalApi.save', 'externalApi.testModels', 'gemini.status', 'gemini.setup', 'gemini.probe',
-    'helper.chunk', 'helper.vars', 'helper.store', 'helper.messages', 'helper.worldbook', 'helper.preset', 'helper.library', 'helper.ejs',
+    'helper.chunk', 'helper.vars', 'helper.store', 'helper.messages', 'helper.worldbook', 'helper.preset', 'helper.library', 'helper.ejs', 'helper.chatHistory',
     'helper.request', 'helper.generate', 'helper.generateResult', 'helper.list', 'helper.save', 'helper.toggle', 'helper.delete', 'story.toggleCardHelper',
     'filter.preview', 'vars.set', 'vars.delete', 'vars.clear',
     'lorebook.create', 'lorebook.saveEntry', 'lorebook.deleteEntry', 'card.get', 'card.update',
@@ -4038,6 +4038,27 @@ async function helperStory(access?: Record<string, unknown>) {
     ...(access && { helperAccess: access }) });
   return { ...f, ref: { id: s.id, revision: s.revision } };
 }
+
+it('lists and reads the current card\'s playthroughs as SillyTavern chats, and nothing of other cards', async () => {
+  const { studio, ref } = await helperStory();
+  const branch = studio.branch({ ...studio.get(ref), fromFloor: 1 }).story;
+  const brief = studio.helperChatHistory({ id: ref.id, op: 'brief', name: 'current' }) as any[];
+  expect(brief).toHaveLength(2);
+  expect(brief.map(b => b.file_id).sort()).toEqual([ref.id, branch.id].sort());
+  expect(brief.find(b => b.file_id === ref.id)).toMatchObject({ current: true, char_name: '青禾' });
+  expect(new Set(brief.map(b => b.file_name)).size).toBe(2);
+  expect(studio.helperChatHistory({ id: ref.id, op: 'brief', name: '别的角色' })).toBeNull();
+  const detail = studio.helperChatHistory({ id: ref.id, op: 'detail', files: [brief.find(b => b.file_id === ref.id).file_name, branch.id] }) as Record<string, any[]>;
+  expect(Object.keys(detail)).toHaveLength(2);
+  const mine = detail[brief.find(b => b.file_id === ref.id).file_name];
+  expect(mine.map(m => m.is_user)).toEqual([false, true, false, true, false]);
+  expect(mine[3]).toMatchObject({ is_user: true, mes: '登船' });
+  expect(brief.find(b => b.file_id === ref.id).chat_items).toBe(mine.length);
+  expect(() => studio.helperChatHistory({ id: ref.id, op: 'detail', files: ['不存在'] })).toThrow(/不存在/);
+  expect(() => studio.helperChatHistory({ id: ref.id, op: 'detail', files: [] })).toThrow(/1 到 20/);
+  studio.configure({ ...ref, richBridgeEnabled: false });
+  expect(() => studio.helperChatHistory({ id: ref.id, op: 'brief' })).toThrow(/酒馆助手/);
+});
 
 function helperVersions(studio: Studio, ref: { id: string }) {
   const s = studio.get(ref);

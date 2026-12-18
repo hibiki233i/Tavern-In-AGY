@@ -96,8 +96,11 @@
 | 宏、变量结构、显示 | registerMacroLike 在内置宏之后替换。registerVariableSchema 用 zod 结构检查写入对应作用域的变量，不符时报错。formatAsDisplayedMessage 应用显示正则和简单的粗体、斜体、换行，不是完整的 Markdown 渲染。retrieveDisplayedMessage 在打开页面结构时取对应楼层节点，否则返回一个只含文本的游离节点。refreshOneMessage 重绘阅读器，reloadIframe 只对常驻助手有效。 |
 | 音频与 EJS | 背景音乐和音效在脚本页面里播放，链接要是 data:、blob: 或已允许的联网主机。浏览器可能拦截没有点击过的自动播放。EjsTemplate.evaltemplate 在后端的 EJS 沙箱里按当前状态渲染，额外上下文会作为变量交给 getvar()。它读取当前状态，所以要先「允许读取当前资源」。 |
 | generateRaw | ordered_prompts 支持 chat_history、user_input、角色描述、性格、场景、示例对话、人设和自定义条目；world_info 类内置项跳过。没有 user_input 的 generate 以「（继续）」作为输入。 |
+| 斜杠命令 | triggerSlash 支持用 \| 串起的命令和 {{pipe}}：pass、echo、setinput、abort；聊天与全局变量的 getvar / setvar / addvar / incvar / decvar / flushvar / listvar（支持 index=）；add、sub、mul、div、mod、len、trim；messages、send、sendas、cut；inject（只支持 position=chat）、flushinject；gen、genraw。/abort 后返回 undefined，出错时抛出。不支持 /trigger、/continue、/swipe（主线续写只能由你在书房里发起）、/if、/while、/times、/run 和 {: … :} 代码块，遇到会报错。gen 需要打开「允许脚本发起生成」。 |
+| 跨周目聊天记录 | getChatHistoryBrief 列出当前角色卡的全部周目，文件名是周目名，同名周目后面加编号前 8 位；传别的角色名返回 null。getChatHistoryDetail 按文件名或编号一次读 1 到 20 个周目，格式与导出的 SillyTavern 聊天记录相同，不含第一行元数据。只读；两者都要先「允许读取当前资源」；群聊返回 null。 |
+| getScriptWorldbookName | 这里的脚本不来自世界书条目，固定返回 null。 |
 | 已知限制 | 打开「允许脚本发起生成」后，脚本给出的提示会交给本故事的后台执行方（导演代理或外部 API），导演代理按它平时的权限执行，所以只对信任的脚本打开。 |
-| 仍不支持 | 主线续写的工具调用、流式输出、操作扩展（安装、更新、卸载）、读写酒馆文件、跨周目读取聊天记录（getChatHistoryBrief / Detail）、getScriptWorldbookName、原版酒馆的真实 DOM 与设置面板。getModelList 从脚本页面直接请求，只有允许了该主机才能用；getProxyPresetNames 返回空列表。 |
+| 仍不支持 | 主线续写的工具调用、流式输出、操作扩展（安装、更新、卸载）、读写酒馆文件、原版酒馆的真实 DOM 与设置面板。getModelList 从脚本页面直接请求，只有允许了该主机才能用；getProxyPresetNames 返回空列表。 |
 
 ## 传输与排查
 
@@ -115,7 +118,7 @@ node scripts/audit-host-helpers.mjs /path/to/JS-Slash-Runner/@types preset.json 
 
 扫描只输出汇总。references 按包含对应标识符的脚本数统计，possible 包含字符串等低置信度命中。重名局部函数可能被计入，动态拼接的调用可能遗漏。missing 是引用中未列在[接口清单](codexhost-helper-api.json)的名字。工具不运行导入的脚本。
 
-以类型版本 123caa0 的 function 和 iframe 目录为基准，去重后有 165 个 declare function 名称。兼容层清单现有 155 个名称（0.10.0 前为 101 个），对照 JS-Slash-Runner 95e7051 还缺 14 个，都在上表「仍不支持」里。另提供 EjsTemplate、default_preset、builtin_prompt_default_order 等全局对象。计数不代表行为完全一致。清单由 tests/codexhost-helper-runtime.test.ts 与实际运行时核对。生成相关接口在开关关闭时会报错，但仍计入清单。同步时还应检查 tests/codexhost.test.ts 的分片、授权开关、版本冲突和变量写回测试。
+以类型版本 123caa0 的 function 和 iframe 目录为基准，去重后有 165 个 declare function 名称。兼容层清单现有 158 个名称（0.10.0 前为 101 个），对照 JS-Slash-Runner 95e7051 还缺 11 个（3 个酒馆文件接口和 8 个扩展管理接口），都在上表「仍不支持」里。另提供 EjsTemplate、default_preset、builtin_prompt_default_order 等全局对象。计数不代表行为完全一致。清单由 tests/codexhost-helper-runtime.test.ts 与实际运行时核对。生成相关接口在开关关闭时会报错，但仍计入清单。同步时还应检查 tests/codexhost.test.ts 的分片、授权开关、版本冲突和变量写回测试。
 
 ### 传输中断和待确认修改
 
@@ -147,4 +150,4 @@ npx vitest run tests/codexhost-helper-{protocol,page,runtime}.test.ts tests/code
 | generateRaw、stopGenerationById | 无权限时不派发，授权后按请求编号停止模拟任务，原脚本收到停止错误 | 未连接真实模型、CLI、原生宿主或 AGY |
 | 图床和脚本模块 | 静态图片默认拦截、单独授权和撤销，区分图片请求失败与策略拦截。同域模块须另行授权，支持单行多条导入 | 外部响应由测试拦截并模拟，未执行第三方脚本 |
 
-[协议测试](../tests/codexhost-helper-protocol.test.ts)可单独验证帧字段过滤、版本基线和写入回执。新增接口时请分别记录运行时、阅读器和后端的验证范围。155 个名称的静态清单不能证明每个参数、返回值和事件时序都兼容。
+[协议测试](../tests/codexhost-helper-protocol.test.ts)可单独验证帧字段过滤、版本基线和写入回执。新增接口时请分别记录运行时、阅读器和后端的验证范围。158 个名称的静态清单不能证明每个参数、返回值和事件时序都兼容。

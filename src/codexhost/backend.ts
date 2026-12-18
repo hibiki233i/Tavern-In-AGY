@@ -43,7 +43,7 @@ import { applyMessageOp, chatParts, chatVariablesFrom, generationTask, helperAcc
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
   readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
-export const HOST_VERSION = '0.11.3';
+export const HOST_VERSION = '0.11.4';
 function hostVersions() {
   try {
     const { version } = JSON.parse(readFileSync(new URL('./manifest.json', import.meta.url), 'utf8'));
@@ -1870,6 +1870,40 @@ export class Studio {
         throw Error('助手操作无效。');
     }
   }
+  /**
+   * getChatHistoryBrief() / getChatHistoryDetail(): the current card's other playthroughs, which are its
+   * chat files here. Read-only, and only for the card the story plays: other cards' chats stay out.
+   */
+  helperChatHistory(p: Ref & { op?: unknown; name?: unknown; files?: unknown }) {
+    const s = this.get(p);
+    if (!bridged(s)) throw Error('本故事没有启用酒馆助手。');
+    if (p.name !== undefined && p.name !== 'current' && p.name !== s.card.name) return null;
+    const stories = this.stories.filter(x => x.cardId === s.cardId);
+    const counts = new Map<string, number>();
+    for (const x of stories) counts.set(x.playthroughName, (counts.get(x.playthroughName) ?? 0) + 1);
+    // A file name per playthrough; two playthroughs with one name are told apart by their id.
+    const fileName = (x: Story) => counts.get(x.playthroughName)! > 1 ? `${x.playthroughName} · ${x.id.slice(0, 8)}` : x.playthroughName;
+    if (p.op === 'brief') {
+      return stories.map(x => {
+        const last = x.floors.at(-1);
+        const text = last?.text ?? '';
+        return { file_name: fileName(x), file_id: x.id, char_name: x.card.name, chat_items: this.chatLines(x),
+          file_size: jsonBytes(x.floors), mes: [...text].slice(0, 200).join(''),
+          last_mes: last?.startedAt !== undefined ? new Date(last.startedAt).toISOString() : null, current: x.id === s.id };
+      });
+    }
+    if (p.op !== 'detail') throw Error('聊天记录操作无效。');
+    if (!Array.isArray(p.files) || !p.files.length || p.files.length > 20) throw Error('请选择 1 到 20 个聊天记录。');
+    const out: Record<string, unknown[]> = {};
+    for (const file of p.files) {
+      const story = stories.find(x => fileName(x) === file || x.id === file);
+      if (!story) throw Error('聊天记录不存在：' + String(file).slice(0, 80));
+      // SillyTavern's chat lines without the metadata header, as getChatsFromFiles returns them.
+      out[fileName(story)] = this.exportFile(story, 'jsonl').text.trim().split('\n').slice(1).map(line => JSON.parse(line));
+    }
+    if (jsonBytes(out) > IPC_LIMIT - 64 * 1024) throw Error('所选聊天记录太大，请少选几个。');
+    return out;
+  }
   /** EjsTemplate.evaltemplate(): renders in the story's own sandbox with its latest state. Read-only. */
   async helperEjs(p: Ref & { template: unknown; context?: unknown; checkSyntax?: boolean }) {
     const s = this.get(p);
@@ -2082,6 +2116,11 @@ export class Studio {
     // An archive of another card still restores; the reader says whose it was.
     return this.addPlaythrough(story, { importedFloors: story.floors.length,
       ...(restored.cardName && restored.cardName !== s.card.name && { archiveCardName: restored.cardName }) });
+  }
+  // As many messages as the SillyTavern export holds: the opening, then each input and reply.
+  private chatLines(s: Story) {
+    const { persona, books } = resources(s, this.data);
+    return (renderOpening(s, persona, books).trim() ? 1 : 0) + s.floors.reduce((n, f) => n + (f.input ? 2 : 1), 0);
   }
   private exportFile(s: Story, format: 'archive' | 'jsonl') {
     const { persona, books } = resources(s, this.data);
@@ -3352,6 +3391,7 @@ export function activate(ctx: Context) {
   registerStory('helper.preset', studio.helperPreset, storyOr);
   registerStory('helper.library', studio.helperLibrary, storyOrAsync);
   register('helper.ejs', studio.helperEjs);
+  register('helper.chatHistory', studio.helperChatHistory);
   registerStory('helper.request', studio.helperRequest);
   registerStory('helper.generate', studio.helperGenerate, storyOrAsync);
   register('helper.generateResult', studio.helperGenerateResult);

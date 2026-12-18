@@ -43,6 +43,7 @@ git log --left-right --oneline main...origin/main
 
 ## 同步记录
 
+- Host v0.11.4（codexhost-slash-history 分支，基于 2295062）triggerSlash 改为斜杠命令解释器 src/codexhost/slash.mjs，支持管道、变量、计算、消息、注入和生成命令；不支持主线续写、条件循环与代码块。新增只读的 getChatHistoryBrief / Detail（只限当前角色卡、需读取授权，后端 RPC 为 helper.chatHistory）和固定返回 null 的 getScriptWorldbookName。验证入口为 tests/codexhost-slash.test.ts、tests/codexhost-helper-runtime.test.ts 和 tests/codexhost.test.ts。AGY 保持 v0.10.0。
 - Host v0.11.3（基于 3aa0fee）为所有已开启助手的新旧周目默认放行 HTTPS 脚本和资源，保留原域名列表供切回。新增按周目启用的酒馆插件兼容模式，补充预设脚本挂载点、酒馆模块、Vue 模板编译、HTTPS 加载及提示词模板语法。使用范围见 docs/codexhost-helper.md。验证入口为 tests/codexhost.test.ts、tests/codexhost-helper-runtime.test.ts 和 tests/host-browser.mjs。AGY 保持 v0.10.0，本次未合并 upstream/main。
 
 - Host v0.11.2（基于 e49f27b）修复 Gemini 窗口被关掉后唤醒必然失败：Gemini 关掉最后一个窗口时会把自己标成隐藏，助手用重新打开事件找回窗口，但 Gemini 收到后总会激活自己，助手随即以 gemini-foreground 放弃，而且没能把它重新隐藏，下一轮一开始也在前台。助手 v3 在重新打开后把焦点交还原来的应用再继续，收尾时按实际隐藏状态（hide/unhide 的返回值在新系统上总是 false）重新隐藏。已在本机用编译后的助手 probe 验证关窗和隐藏两种情况。AGY 保持 v0.10.0，本次未合并 upstream/main。

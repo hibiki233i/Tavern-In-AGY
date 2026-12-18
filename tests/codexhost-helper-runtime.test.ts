@@ -671,3 +671,31 @@ it('rejects a waiting saveChat when the message snapshot becomes stale', async (
   await vi.advanceTimersByTimeAsync(300);
   expect(rpcs()).toHaveLength(1);
 });
+
+it('runs slash commands through the helper APIs and reads other playthroughs only after the read grant', async () => {
+  const { api, child } = opened({ directWrite: true });
+  expect(await api.triggerSlash('/getvar weather | /pass 天气：{{pipe}}')).toBe('天气：rain');
+  expect(await api.triggerSlash('/getvar key=bag index=0')).toBe('key');
+  expect(await api.triggerSlash('/messages names=off 3-4')).toBe('question\n\nanswer');
+  await api.triggerSlash('/setinput 草稿');
+  expect(child.TavernBridge.setInput).toHaveBeenCalledWith('草稿');
+  await api.triggerSlash('/setvar key=hp 3');
+  expect(api.getVariables({ type: 'chat' })).toMatchObject({ weather: 'rain', hp: 3 });
+  await expect(api.triggerSlash('/trigger')).rejects.toThrow(/书房/);
+  expect(api.getScriptWorldbookName()).toBeNull();
+  const denied = opened({}, { character: undefined });
+  await expect(denied.api.getChatHistoryBrief()).rejects.toThrow(/允许读取/);
+  expect(denied.rpcs()).toEqual([]);
+  const granted = opened({});
+  const brief = granted.api.getChatHistoryBrief();
+  await vi.waitFor(() => expect(granted.rpcs()).toHaveLength(1));
+  expect(granted.rpcs()[0]).toMatchObject({ method: 'chatHistory', params: { op: 'brief', name: 'current' } });
+  granted.answer(1, [{ file_name: '周目 1', file_id: 'p1' }]);
+  expect(await brief).toEqual([{ file_name: '周目 1', file_id: 'p1' }]);
+  const detail = granted.api.getChatHistoryDetail([{ file_name: '周目 1', file_id: 'p1' }, '周目 2']);
+  await vi.waitFor(() => expect(granted.rpcs()).toHaveLength(2));
+  expect(granted.rpcs()[1].params).toEqual({ op: 'detail', files: ['p1', '周目 2'] });
+  granted.answer(2, { '周目 1': [] });
+  expect(await detail).toEqual({ '周目 1': [] });
+  expect(await granted.api.getChatHistoryDetail([], true)).toBeNull();
+});

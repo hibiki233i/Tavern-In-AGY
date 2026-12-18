@@ -1,6 +1,7 @@
 // Bundled as text, executed only in an opaque child frame. No Host API lives here.
 import jquery from 'jquery';
 import { installTavernDom } from './tavern-dom.mjs';
+import { runSlash } from './slash.mjs';
 import lodash from 'lodash';
 import { z } from 'zod4';
 // MVU's ES module expects these globals at evaluation time, before DOMContentLoaded.
@@ -1014,6 +1015,20 @@ export function startHelper(initial, resources, scripts, resident = true) {
     },
     deleteCharacter: async () => { throw Error('CodexHost 里删除角色会删掉它的全部周目，请在书房里手动删除。'); },
     getCharAvatarPath: () => null,
+    // The current card's other playthroughs stand for its chat files; group chats do not exist here.
+    async getChatHistoryBrief(name = 'current') {
+      requireRead();
+      return rpc('chatHistory', { op: 'brief', name: name || 'current' });
+    },
+    async getChatHistoryDetail(data, isGroupChat = false) {
+      requireRead();
+      if (isGroupChat) return null;
+      const files = (Array.isArray(data) ? data : Object.values(table(data)))
+        .map(item => typeof item === 'string' ? item : item?.file_id ?? item?.file_name).filter(x => typeof x === 'string');
+      return rpc('chatHistory', { op: 'detail', files });
+    },
+    // Scripts here come from the global library, presets and cards, never from a worldbook entry.
+    getScriptWorldbookName: () => null,
     ...personas, getScriptTrees, replaceScriptTrees, updateScriptTreesWith, ...imports, ...audios,
     getPresetNames: () => Array.isArray(resources.presetNames) ? [...resources.presetNames] : resource.getPresetNames(),
     async renamePreset(name, newName) {
@@ -1318,22 +1333,27 @@ export function startHelper(initial, resources, scripts, resident = true) {
     generateQuietPrompt: (prompt) => generate({ ordered_prompts: ['chat_history', { role: 'system', content: String(prompt) }] }, true),
   };
   context.getContext = () => context;
+  // triggerSlash(): the common STscript commands, each through the TavernHelper function it stands for.
+  const slashVars = variables(scripts[0]?.id ?? 'widget');
+  const slashHost = {
+    substitute,
+    vars: type => ({ get: () => slashVars.getVariables({ type }), set: value => slashVars.replaceVariables(value, { type }) }),
+    toast: text => report(text),
+    setInput: text => bridge.setInput(text),
+    messages: range => getChatMessages(range),
+    createMessage: row => createChatMessages([row]),
+    deleteMessages: range => deleteChatMessages(getChatMessages(range).map(m => m.message_id)),
+    inject: prompt => injectPrompts([prompt]),
+    uninject: id => uninjectPrompts(id === undefined ? [...injections.keys()] : [id]),
+    generate: (prompt, raw) => generate({ ordered_prompts: raw ? [{ role: 'user', content: prompt }]
+      : ['chat_history', { role: 'system', content: prompt }] }, true),
+  };
   const api = {
     ...bridge, ...resource, ...worldbooks, ...extras, ...scriptMethods(scripts[0] ?? { id: 'widget', name: '面板' }),
     getChatMessages, setChatMessages, setChatMessage, createChatMessages, deleteChatMessages, injectPrompts, uninjectPrompts,
     generate: config => generate(config), generateRaw: config => generate(config, true),
     stopGenerationById: id => stopGeneration(String(id)), stopAllGeneration: () => stopGeneration(),
-    async triggerSlash(command) {
-      const match = /^\/(pass|echo|getvar|setinput)\s+([\s\S]+)$/i.exec(String(command).trim());
-      if (!match || /\|\s*\//.test(match[2])) return bridge.triggerSlash(command);
-      const text = substitute(match[2]);
-      switch (match[1].toLowerCase()) {
-        case 'pass': return text;
-        case 'echo': report(text); return text;
-        case 'getvar': return lodash.get(readScope('chat'), text);
-        case 'setinput': return bridge.setInput(text);
-      }
-    },
+    triggerSlash: command => runSlash(command, slashHost),
     getCurrentMessageId: current, getLastMessageId: last,
     getMessageId: name => Number(/(\d+)$/.exec(name)?.[1] ?? -1),
     eventOn(name, fn) {
