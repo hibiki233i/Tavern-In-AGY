@@ -10,7 +10,7 @@ export { sandboxRelay };
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
-export const READER_VERSION = '0.11.7';
+export const READER_VERSION = '0.11.8';
 export function versionWarning(versions) {
   if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
   if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
@@ -103,13 +103,13 @@ const MAX_JSON_BYTES = 512 * 1024;
 // whole; max: the ceiling of a chunked upload. A PNG travels as base64, a third larger than the file.
 const UPLOAD_CHUNK = 512 * 1024;
 const UPLOADS = {
-  card_png: { legacy: 1.4 * MIB, direct: 1.2 * MIB, max: 12 * MIB },
+  card_png: { legacy: 1.4 * MIB, direct: 1.2 * MIB, max: 32 * MIB },
   card_json: { legacy: 1.4 * MIB, direct: 900 * 1024, max: 8 * MIB },
-  chat_jsonl: { legacy: 1.4 * MIB, direct: 900 * 1024, max: 6 * MIB },
-  story_archive: { legacy: 1.4 * MIB, direct: 900 * 1024, max: 6 * MIB },
-  avatar: { legacy: 1.2 * MIB, direct: 1.2 * MIB, max: 8 * MIB },
+  chat_jsonl: { legacy: 1.4 * MIB, direct: 900 * 1024, max: 16 * MIB },
+  story_archive: { legacy: 1.4 * MIB, direct: 900 * 1024, max: 16 * MIB },
+  avatar: { legacy: 1.2 * MIB, direct: 1.2 * MIB, max: 16 * MIB },
   lorebook: { legacy: MAX_JSON_BYTES, direct: MAX_JSON_BYTES, max: 8 * MIB },
-  preset: { legacy: MAX_JSON_BYTES, direct: MAX_JSON_BYTES, max: 2 * MIB },
+  preset: { legacy: MAX_JSON_BYTES, direct: MAX_JSON_BYTES, max: 8 * MIB },
   regex: { legacy: MAX_JSON_BYTES, direct: MAX_JSON_BYTES, max: 2 * MIB },
   tabledb_template: { legacy: 768 * 1024, direct: 768 * 1024, max: 2 * MIB },
   ruby_config: { legacy: MAX_JSON_BYTES, direct: MAX_JSON_BYTES, max: 2 * MIB },
@@ -249,7 +249,7 @@ const hostOf = (url) => {
   try { return new URL(url).host; } catch { return url; }
 };
 const HELPER_NAME_CHARS = 120;
-const HELPER_CODE_BYTES = 128 * 1024;
+const HELPER_CODE_BYTES = 512 * 1024;
 const HELPER_INFO_BYTES = 2 * 1024;
 
 const handName = (id) => HANDS.find((x) => x.id === id)?.name ?? id ?? '未知后端';
@@ -6051,7 +6051,7 @@ export function mount(container, api, context) {
     if (chars(name) > HELPER_NAME_CHARS) return { text: `脚本名称最多 ${HELPER_NAME_CHARS} 个字。`, focus: 'helper-f-name' };
     if (byteLength(v.info.trim()) > HELPER_INFO_BYTES) return { text: '备注超过 2 KiB。', focus: 'helper-f-info' };
     if (!v.content.trim()) return { text: '脚本代码还是空的。', focus: 'helper-f-code' };
-    if (byteLength(v.content) > HELPER_CODE_BYTES) return { text: '脚本代码超过 128 KiB。', focus: 'helper-f-code' };
+    if (byteLength(v.content) > HELPER_CODE_BYTES) return { text: '脚本代码超过 512 KiB。', focus: 'helper-f-code' };
     return null;
   }
 
@@ -6684,7 +6684,7 @@ export function mount(container, api, context) {
     if (chars(name) > 120) return { text: '规则名称最多 120 个字。', focus: 'rf-name' };
     const find = regexProblem(v.findRegex);
     if (find) return { text: find, focus: 'rf-find' };
-    if (byteLength(v.replaceString) > 32 * 1024) return { text: '替换文本超过 32 KiB。', focus: 'rf-replace' };
+    if (byteLength(v.replaceString) > 512 * 1024) return { text: '替换文本超过 512 KiB。', focus: 'rf-replace' };
     if (!v.user && !v.ai && !form.keep.extra.length) return { text: '至少勾选一个作用位置。', focus: 'rf-user' };
     if (depthBad(v.minDepth)) return { text: '最小深度要填整数，或者留空。', focus: 'rf-min' };
     if (depthBad(v.maxDepth)) return { text: '最大深度要填整数，或者留空。', focus: 'rf-max' };
@@ -11113,7 +11113,7 @@ export function mount(container, api, context) {
     const size = h('span', { class: 'ts-size' });
     const sync = () => {
       const bytes = byteLength(v.content);
-      size.textContent = `${kib(bytes)} / 128 KiB`;
+      size.textContent = `${kib(bytes)} / 512 KiB`;
       size.classList.toggle('is-over', bytes > HELPER_CODE_BYTES);
     };
     const saveKey = (event) => {

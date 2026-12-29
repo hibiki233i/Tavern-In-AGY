@@ -6,7 +6,7 @@ import { join } from 'node:path';
 // Avatars and illustrations: private files named by a random id, kept apart from stories-v1.json.
 // A story refers to an image by id only; this module is the only place that turns an id into a path.
 
-export const IMAGE_LIMIT = 8 * 1024 * 1024;
+export const IMAGE_LIMIT = 16 * 1024 * 1024;
 export const IMAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(?:png|jpg|webp)$/;
 const KINDS = [
   { ext: 'png', mime: 'image/png', test: (b: Buffer) => b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) },

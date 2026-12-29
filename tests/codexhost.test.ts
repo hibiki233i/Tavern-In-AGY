@@ -163,9 +163,9 @@ it('rejects oversized expanded or JSON-escaped opening snapshots before saving',
   const {studio, dir, run} = fixture();
   const before = studio.list();
   const expanded = {name:'青禾', first_mes:'{{user}}'.repeat(12000)};
-  const escaped = {name:'"'.repeat(256), first_mes:'{{char}}'.repeat(2200)};
+  const escaped = {name:'"'.repeat(256), first_mes:'{{char}}'.repeat(3400)};
   for (const data of [expanded, escaped]) {
-    expect(() => studio.create({json:JSON.stringify({data}), player:'客'.repeat(64)})).toThrow(/1 MiB/);
+    expect(() => studio.create({json:JSON.stringify({data}), player:'客'.repeat(64)})).toThrow(/1\.5 MiB/);
   }
   expect(studio.list()).toEqual(before);
   expect(new Studio(dir, run).list()).toEqual(before);
@@ -742,7 +742,7 @@ it('merges disabled initvar defaults, greeting overrides and patches, then carri
     { comment: '[initvar]', disable: true, content: '{"money":11}' },
   ] }) });
   const sel = { ...cc, id: story.id };
-  expect(() => studio.configure({ ...sel, greetingIndex: 2, player: '人'.repeat(64) })).toThrow(/1 MiB/);
+  expect(() => studio.configure({ ...sel, greetingIndex: 2, player: '人'.repeat(64) })).toThrow(/1\.5 MiB/);
   expect(() => studio.configure({ ...sel, greetingIndex: 3 })).toThrow(/开场白/);
   const changed = studio.configure({ ...sel, greetingIndex: 1, lorebookIds: [book.id], player: '舟' });
   expect(studio.view(changed)).toMatchObject({ greetingIndex: 1, opening: '夜深舟', revision: 1,
@@ -1036,10 +1036,10 @@ it('rejects oversized single and cumulative UTF-8 regex imports without changing
   const rule = (size: number) => ({ json: JSON.stringify({
     scriptName: '超限', findRegex: 'x', replaceString: '字'.repeat(size), placement: [2],
   }) });
-  await expect(call('regex.import', rule(180000))).rejects.toThrow(/512 KiB/);
+  await expect(call('regex.import', rule(360000))).rejects.toThrow(/1 MiB/);
   expect((await call('library')).regexScripts).toEqual([]);
-  const first = await call('regex.import', rule(90000));
-  await expect(call('regex.import', rule(90000))).rejects.toThrow(/512 KiB/);
+  const first = await call('regex.import', rule(180000));
+  await expect(call('regex.import', rule(180000))).rejects.toThrow(/1 MiB/);
   expect((await call('library')).regexScripts).toStrictEqual(first.regexScripts);
   expect((await api(dir).call('library')).regexScripts).toStrictEqual(first.regexScripts);
 });
@@ -1426,8 +1426,8 @@ it('rejects oversized EJS greetings before persisting a new story', async () => 
   const { dir } = fixture();
   const { call } = api(dir);
   const before = readFileSync(join(dir, 'stories-v1.json'), 'utf8');
-  await expect(call('create', { json: JSON.stringify({ name: '大', first_mes: '<%- "x".repeat(1048577) %>' }) }))
-    .rejects.toThrow(/1 MiB/);
+  await expect(call('create', { json: JSON.stringify({ name: '大', first_mes: '<%- "x".repeat(1572865) %>' }) }))
+    .rejects.toThrow(/1\.5 MiB/);
   expect(readFileSync(join(dir, 'stories-v1.json'), 'utf8')).toBe(before);
 });
 
@@ -1476,7 +1476,9 @@ it('limits rich segments by count and UTF-8 size and sanitizes static fragments'
   const display = (text: string) => renderDisplayText(text, [], { char: '青禾', user: '旅人', vars: {} },
     { richDisplay: true }).displaySegments;
   expect(display('纯文字')).toBeUndefined();
-  const huge = '<html>' + '雪'.repeat(44000) + '</html>';
+  const largeWidget = '<html>' + 'x'.repeat(400 * 1024) + '</html>';
+  expect(display(largeWidget)).toEqual([{ kind: 'widget', html: largeWidget }]);
+  const huge = '<html>' + 'x'.repeat(1024 * 1024) + '</html>';
   expect(display(huge)).toEqual([{ kind: 'text', content: huge }]);
   const pieces = display(Array.from({ length: 19 }, (_, i) => '<details>' + i + '</details>').join(''))!;
   expect(pieces).toHaveLength(16);
@@ -2800,8 +2802,8 @@ it('rejects count, aggregate size and expanded opening overflow without committi
   let s = await call('vars.clear', cc);
   for (const key of ['a', 'b', 'c']) s = await call('vars.set', { ...s, key, value: 'a'.repeat(16384) });
   await expect(call('vars.set', { ...s, key: 'd', value: 'a'.repeat(16384) })).rejects.toThrow(/64 KiB/);
-  const { view } = await call('card.update', { ...s, patch: { firstMessage: '{{getvar::x}}'.repeat(100) } });
-  await expect(call('vars.set', { ...view, key: 'x', value: 'a'.repeat(10000) })).rejects.toThrow(/1 MiB/);
+  const { view } = await call('card.update', { ...s, patch: { firstMessage: '{{getvar::x}}'.repeat(160) } });
+  await expect(call('vars.set', { ...view, key: 'x', value: 'a'.repeat(10000) })).rejects.toThrow(/1\.5 MiB/);
   expect((await call('get', cc)).revision).toBe(view.revision);
 });
 
@@ -2866,8 +2868,8 @@ it('imports a large preset with extensions in chunks and keeps them across promp
 
 it('rejects oversized normalized presets before changing the library', () => {
   const { studio } = fixture();
-  const json = JSON.stringify({ main_prompt: 'ok', extensions: { extra: 'x'.repeat(2 * 1024 * 1024) } });
-  expect(() => studio.importPreset({ json })).toThrow(/2 MiB/);
+  const json = JSON.stringify({ main_prompt: 'ok', extensions: { extra: 'x'.repeat(8 * 1024 * 1024) } });
+  expect(() => studio.importPreset({ json })).toThrow(/8 MiB/);
   expect(studio.presetList().presets).toHaveLength(0);
 });
 
@@ -2932,8 +2934,8 @@ it('enforces upload limits, order, byte accounting, expiry and cleanup on abort 
   vi.useFakeTimers();
   const { dir } = fixture(), { call } = api(dir);
   const MiB = 1024 * 1024;
-  for (const [kind, totalBytes] of [['bad', 1], ['card_png', 12 * MiB + 1], ['card_json', 8 * MiB + 1],
-    ['chat_jsonl', 6 * MiB + 1], ['lorebook', 8 * MiB + 1], ['preset', 0], ['regex', 1.5]])
+  for (const [kind, totalBytes] of [['bad', 1], ['card_png', 32 * MiB + 1], ['card_json', 8 * MiB + 1],
+    ['avatar', 16 * MiB + 1], ['chat_jsonl', 16 * MiB + 1], ['lorebook', 8 * MiB + 1], ['preset', 8 * MiB + 1], ['regex', 1.5]])
     await expect(call('upload.begin', { kind, totalBytes })).rejects.toThrow();
   const begin = () => call('upload.begin', { kind: 'card_json', totalBytes: 3 });
   const [a, b, c, d] = await Promise.all([begin(), begin(), begin(), begin()]);
@@ -3325,20 +3327,21 @@ it('gates helper bodies on both flags, preserves imported scripts and edits only
 });
 
 it('enforces UTF-8 helper limits and skips whole scripts when the IPC allowance is exhausted', async () => {
-  const { dir, cc } = fixture(), { call } = api(dir);
-  for (const patch of [{ name: ' ' }, { name: 'a'.repeat(121) }, { content: '雨'.repeat(44000) },
+  const { dir, cc, studio } = fixture(), { call } = api(dir);
+  for (const patch of [{ name: ' ' }, { name: 'a'.repeat(121) }, { content: '雨'.repeat(175000) },
     { info: '雨'.repeat(683) }, { enabled: 1 }]) {
     await expect(call('helper.save', { name: 'a', content: 'x', ...patch })).rejects.toThrow();
   }
-  const extensions = { tavern_helper: { scripts: [{ name: 'too big', content: '雨'.repeat(88000) }] } };
-  await expect(call('create', { json: JSON.stringify({ data: { ...card.data, extensions } }) })).rejects.toThrow(/256 KiB/);
+  const extensions = { tavern_helper: { scripts: [{ name: 'too big', content: 'x'.repeat(2 * 1024 * 1024 + 1) }] } };
+  expect(() => studio.create({ json: JSON.stringify({ data: { ...card.data, extensions } }) })).toThrow(/2 MiB/);
   const large = { name: 'a', content: 'x'.repeat(128 * 1024), enabled: true };
   for (let i = 0; i < 3; i++) await call('helper.save', large);
-  await expect(call('helper.save', large)).rejects.toThrow(/512 KiB/);
   const view = await call('story.configure', { ...cc, richDisplayEnabled: true, richBridgeEnabled: true });
   expect(view.helperScriptSummary.enabledCount).toBe(3);
   expect(view.activeHelperScripts[0].content).toBe(large.content);
   expect(Buffer.byteLength(JSON.stringify(view.activeHelperScripts))).toBeLessThanOrEqual(256 * 1024);
+  await call('helper.save', { name: 'big', content: 'x'.repeat(500 * 1024), enabled: false });
+  await expect(call('helper.save', { name: 'over', content: 'x'.repeat(200 * 1024), enabled: false })).rejects.toThrow(/1 MiB/);
 });
 
 it('retries a failed external story commit without a second request or duplicated table rows', async () => {

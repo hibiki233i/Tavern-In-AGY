@@ -165,7 +165,7 @@ function acquire(owner: HostEjsContext['vars']) {
   const runtime = engine.newRuntime();
   let context: QuickJSContext | undefined;
   try {
-    runtime.setMemoryLimit(16 * 1024 * 1024);
+    runtime.setMemoryLimit(32 * 1024 * 1024);
     runtime.setMaxStackSize(128 * 1024);
     context = runtime.newContext();
     const result = context.evalCode(bootstrap, 'ejs-bootstrap.js');

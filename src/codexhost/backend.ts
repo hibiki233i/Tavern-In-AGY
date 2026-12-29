@@ -43,7 +43,7 @@ import { applyMessageOp, chatParts, chatVariablesFrom, generationTask, helperAcc
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
   readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
-export const HOST_VERSION = '0.11.7';
+export const HOST_VERSION = '0.11.8';
 function hostVersions() {
   try {
     const { version } = JSON.parse(readFileSync(new URL('./manifest.json', import.meta.url), 'utf8'));
@@ -446,7 +446,7 @@ function regexDetail(r: Library['regexScripts'][number]) {
 const helperInput = z.object({
   id: z.string().min(1).optional(),
   name: z.string().trim().min(1).refine(name => [...name].length <= 120),
-  content: z.string().refine(text => Buffer.byteLength(text) <= 128 * 1024),
+  content: z.string().refine(text => Buffer.byteLength(text) <= 512 * 1024),
   info: z.string().refine(text => Buffer.byteLength(text) <= 2048).optional(),
   enabled: z.boolean().optional(),
 }).strict();
@@ -974,13 +974,13 @@ export class Studio {
   helperList() { return { helperScripts: this.data.helperScripts }; }
   saveHelper(raw: unknown) {
     const parsed = helperInput.safeParse(raw);
-    if (!parsed.success) throw Error('助手脚本无效，名称须为 1–120 字，正文最多 128 KiB，说明最多 2 KiB。');
+    if (!parsed.success) throw Error('助手脚本无效，名称须为 1–120 字，正文最多 512 KiB，说明最多 2 KiB。');
     const p = parsed.data, scripts = this.data.helperScripts;
     const old = p.id ? byId(scripts, p.id, '助手脚本') : null;
     const script = { id: old?.id ?? randomUUID(), name: p.name, content: p.content,
       enabled: p.enabled ?? old?.enabled ?? false, info: p.info ?? old?.info ?? '' };
     const helperScripts = old ? scripts.map(item => item === old ? script : item) : [...scripts, script];
-    if (jsonBytes(helperScripts) > 512 * 1024) throw Error('全局助手脚本库超过 512 KiB。');
+    if (jsonBytes(helperScripts) > 1024 * 1024) throw Error('全局助手脚本库超过 1 MiB。');
     this.updateLibrary({ helperScripts });
     return { script, helperScripts };
   }
@@ -1128,8 +1128,8 @@ export class Studio {
     return { id };
   }
   importRegex({ json }: Import) {
-    const limit = 512 * 1024;
-    if (Buffer.byteLength(json) > limit) throw Error('单次导入的正则超过 512 KiB。');
+    const limit = 1024 * 1024;
+    if (Buffer.byteLength(json) > limit) throw Error('单次导入的正则超过 1 MiB。');
     const ids = new Set(this.data.regexScripts.map(r => r.id));
     const imported = parseRegexImportJson(JSON.parse(json)).map(r => {
       const id = r.id?.trim() && !ids.has(r.id) ? r.id : randomUUID();
@@ -1148,7 +1148,7 @@ export class Studio {
     return regexDetail(next);
   }
   private saveRegexLibrary(regexScripts: Library['regexScripts']) {
-    if (jsonBytes(regexScripts) > 512 * 1024) throw Error('正则库累计超过 512 KiB。');
+    if (jsonBytes(regexScripts) > 1024 * 1024) throw Error('正则库累计超过 1 MiB。');
     this.updateLibrary({ regexScripts });
   }
   toggleRegex({ id, disabled }: Ref & { disabled: boolean }) {
@@ -1497,7 +1497,7 @@ export class Studio {
     const vars = retainedMessageVars(s, s.floors, refs);
     if (Object.keys(rest).length) vars[ref.key] = rest;
     else delete vars[ref.key];
-    if (Buffer.byteLength(JSON.stringify(vars)) > 1024 * 1024) throw Error('消息变量合计超过 1 MiB。');
+    if (Buffer.byteLength(JSON.stringify(vars)) > 4 * 1024 * 1024) throw Error('消息变量合计超过 4 MiB。');
     let next: Story = { ...s, revision: s.revision + 1, helperMessageVars: vars };
     if (stat_data !== undefined && ref.part !== 'u') {
       const state = checkedState(stat_data as Story['initState']);
@@ -1913,7 +1913,7 @@ export class Studio {
   async helperEjs(p: Ref & { template: unknown; context?: unknown; checkSyntax?: boolean }) {
     const s = this.get(p);
     if (!bridged(s)) throw Error('本故事没有启用酒馆助手。');
-    if (typeof p.template !== 'string' || Buffer.byteLength(p.template) > 256 * 1024) throw Error('模板超过 256 KiB。');
+    if (typeof p.template !== 'string' || Buffer.byteLength(p.template) > 1024 * 1024) throw Error('模板超过 1 MiB。');
     if (p.checkSyntax === true) return { text: await renderHostEjs(p.template, { checkSyntax: true, vars: {}, statData: {} }) };
     const extra = p.context && typeof p.context === 'object' && !Array.isArray(p.context)
       ? plainVariables(p.context, '模板变量') : {};

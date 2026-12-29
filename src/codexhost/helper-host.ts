@@ -87,7 +87,7 @@ export function helperAccessOf(raw: unknown, strict = false): HelperAccess {
 // ---------- variables
 
 export const VARIABLE_SCOPE_LIMIT = 64 * 1024;
-export const VARIABLE_TOTAL_LIMIT = 1024 * 1024;
+export const VARIABLE_TOTAL_LIMIT = 4 * 1024 * 1024;
 
 /** A copy that is plain JSON, with keys that cannot reach a prototype. */
 export function plainVariables(raw: unknown, label = '变量'): Record<string, unknown> {
@@ -132,7 +132,7 @@ export function storeLibraryVariables(store: HelperVariableStore | undefined, sc
     if (Object.keys(table).length > 500) throw Error('助手变量分组过多。');
     next[scope] = table;
   } else throw Error('变量作用域无效。');
-  if (Buffer.byteLength(JSON.stringify(next)) > VARIABLE_TOTAL_LIMIT) throw Error('助手变量合计超过 1 MiB。');
+  if (Buffer.byteLength(JSON.stringify(next)) > VARIABLE_TOTAL_LIMIT) throw Error('助手变量合计超过 4 MiB。');
   return next;
 }
 

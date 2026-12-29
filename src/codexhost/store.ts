@@ -438,7 +438,7 @@ export function checkSize(item: Card | Preset | Lorebook, label: string) {
   // The preset editor receives prompts only. Bound the stored record (including
   // regex, helper scripts and extension metadata) separately from that payload.
   if ('prompts' in item) {
-    if (Buffer.byteLength(JSON.stringify(item)) > 2 * 1024 * 1024) throw Error('预设解析后超过 2 MiB。');
+    if (Buffer.byteLength(JSON.stringify(item)) > LARGE_RECORD_LIMIT) throw Error('预设解析后超过 8 MiB。');
     const { id, name, prompts } = item;
     if (Buffer.byteLength(JSON.stringify({ id, name, prompts })) > SMALL_RECORD_LIMIT)
       throw Error('预设提示词超过 512 KiB。');
@@ -470,8 +470,8 @@ export function storeCard(parsed: CharacterCard): Card {
     throw Error('角色卡缺少人物或开场信息。');
   const analyzerConfig = extractCardAnalyzerConfig(parsed);
   const scripts = withHelperScriptIds(parsed.tavernHelperScripts ?? []);
-  if (scripts.reduce((sum, script) => sum + Buffer.byteLength(script.content), 0) > 256 * 1024)
-    throw Error('卡片助手脚本超过 256 KiB。');
+  if (scripts.reduce((sum, script) => sum + Buffer.byteLength(script.content), 0) > 2 * 1024 * 1024)
+    throw Error('卡片助手脚本超过 2 MiB。');
   const card = { ...(scripts.length && { tavernHelperScripts: scripts }), ...(analyzerConfig && { analyzerConfig }),
     tags: parsed.tags, importedAt: parsed.importedAt,
     ...(depthPrompt && { depthPrompt }), name, description, personality, scenario, firstMessage, alternateGreetings,

@@ -16,8 +16,8 @@ import { buildTableDatabaseLorebook } from '../core/table-db-worldbook.js';
 import { resources, type Card, type Floor, type Library, type Story } from './store.js';
 
 const PROMPT_LIMIT = 256 * 1024;
-export const VIEW_LIMIT = 1024 * 1024;
-export const viewError = () => Error('角色卡展开后的快照超过 1 MiB，请精简开场内容。');
+export const VIEW_LIMIT = 1536 * 1024;
+export const viewError = () => Error('角色卡展开后的快照超过 1.5 MiB，请精简开场内容。');
 
 let renderTemplate: typeof import('./ejs-sandbox.js').renderHostEjsTemplate | undefined;
 
@@ -374,7 +374,7 @@ function boundedSegments(segments: FloorSegment[]): FloorSegment[] {
   }
   return segments.map(seg => {
     if (seg.kind === 'text') return seg;
-    if (Buffer.byteLength(seg.html) > 128 * 1024) return { kind: 'text', content: seg.html };
+    if (Buffer.byteLength(seg.html) > 1024 * 1024) return { kind: 'text', content: seg.html };
     if (seg.kind === 'html') return { kind: 'html', html: sanitizeStaticHtml(seg.html) };
     // Omit undefined title: CodexHost 0.47.1 rejects own keys with undefined values over IPC.
     return seg.title ? { kind: 'widget', html: seg.html, title: seg.title } : { kind: 'widget', html: seg.html };

@@ -152,7 +152,7 @@ export function editPrompt(preset: Preset, raw: unknown, remove: boolean): Prese
 }
 
 const regexFields = z.object({
-  id: z.string().min(1).optional(), scriptName: name, findRegex: text(8), replaceString: text(32),
+  id: z.string().min(1).optional(), scriptName: name, findRegex: text(8), replaceString: text(512),
   disabled: z.boolean().optional(), placement: z.array(z.number().int()).optional(),
   minDepth: z.number().int().nullable().optional(), maxDepth: z.number().int().nullable().optional(),
   markdownOnly: z.boolean().optional(), promptOnly: z.boolean().optional(),
@@ -174,10 +174,10 @@ export function editRegex(rules: Library['regexScripts'], raw: unknown) {
 }
 
 const MiB = 1024 * 1024;
-export const CHAT_LIMIT = 6 * MiB;
+export const CHAT_LIMIT = 16 * MiB;
 const uploadLimits = {
-  card_png: 12 * MiB, avatar: 8 * MiB, chat_jsonl: CHAT_LIMIT, story_archive: CHAT_LIMIT, card_json: 8 * MiB, lorebook: 8 * MiB,
-  preset: 2 * MiB, regex: 2 * MiB, tabledb_template: 2 * MiB, ruby_config: 2 * MiB,
+  card_png: 32 * MiB, avatar: 16 * MiB, chat_jsonl: CHAT_LIMIT, story_archive: CHAT_LIMIT, card_json: 8 * MiB, lorebook: 8 * MiB,
+  preset: 8 * MiB, regex: 2 * MiB, tabledb_template: 2 * MiB, ruby_config: 2 * MiB,
 };
 type Begin = { kind: keyof typeof uploadLimits; totalBytes: number; name?: string };
 // Pictures arrive as base64 and are kept as bytes; everything else is UTF-8 text.
