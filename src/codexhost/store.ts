@@ -11,7 +11,7 @@ import { withHelperScriptIds } from '../core/helper-scripts.js';
 import { DEFAULT_EXTERNAL_API, normalizeExternalApi, type BackgroundExecutor, type ExternalApiSettings } from './external-api.js';
 import { ROLE_SLUG, SUBAGENT_TIERS, type SubagentTier } from './roles.js';
 import { IMAGE_ID } from './images.js';
-import { helperAccessOf, imageHostsOf, type HelperAccess, type HelperVariableStore } from './helper-host.js';
+import { helperAccessOf, imageHostsOf, plainVariables, type HelperAccess, type HelperVariableStore } from './helper-host.js';
 
 /** Engines that run as CodexHost threads: they can be bound, direct a story or take delegated work. */
 export const THREAD_HARNESSES = ['claude-code', 'antigravity', 'codex'] as const;
@@ -95,7 +95,7 @@ export type Role = 'system' | 'user' | 'assistant';
 export type DepthPrompt = { prompt: string; depth: number; role: Role };
 export type Card = Pick<CharacterCard, 'name' | 'description' | 'personality' | 'scenario' |
   'firstMessage' | 'alternateGreetings' | 'systemPrompt' | 'postHistoryInstructions' |
-  'messageExample' | 'embeddedLorebook' | 'regexScripts'> & {
+  'messageExample' | 'embeddedLorebook' | 'regexScripts' | 'tavernHelperVariables'> & {
     analyzerConfig?: NormalizedCardAnalyzerConfig;
     tavernHelperScripts?: TavernHelperScript[];
     /** The character's note (SillyTavern card extension depth_prompt). */
@@ -473,6 +473,7 @@ export function storeCard(parsed: CharacterCard): Card {
   if (scripts.reduce((sum, script) => sum + Buffer.byteLength(script.content), 0) > 2 * 1024 * 1024)
     throw Error('卡片助手脚本超过 2 MiB。');
   const card = { ...(scripts.length && { tavernHelperScripts: scripts }), ...(analyzerConfig && { analyzerConfig }),
+    ...(parsed.tavernHelperVariables && { tavernHelperVariables: plainVariables(parsed.tavernHelperVariables, '卡片默认变量') }),
     tags: parsed.tags, importedAt: parsed.importedAt,
     ...(depthPrompt && { depthPrompt }), name, description, personality, scenario, firstMessage, alternateGreetings,
     systemPrompt, postHistoryInstructions, messageExample, embeddedLorebook, regexScripts };
@@ -484,6 +485,11 @@ export function byId<T extends { id: string }>(items: T[], id: string, label: st
   const item = items.find(x => x.id === id);
   if (!item) throw Error(label + '不存在。');
   return item;
+}
+
+// Character writes replace this scope (including an explicit clear). Only a missing scope inherits the card.
+export function characterVariables(s: Story, library: Library) {
+  return library.helperVariables?.character?.[s.cardId] ?? s.card.tavernHelperVariables ?? {};
 }
 
 export function resources(s: Story, library: Library) {

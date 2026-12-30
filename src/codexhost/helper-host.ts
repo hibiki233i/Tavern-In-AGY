@@ -118,7 +118,7 @@ export type HelperVariableStore = {
 
 /** Library-wide scopes: these never touch a story, so they need no idle story or review. */
 export function storeLibraryVariables(store: HelperVariableStore | undefined, scope: string, id: unknown,
-  value: unknown): HelperVariableStore {
+  value: unknown, keepEmpty = false): HelperVariableStore {
   const next: HelperVariableStore = { ...store };
   const data = plainVariables(value, '助手变量');
   if (scope === 'global') next.global = data;
@@ -127,7 +127,7 @@ export function storeLibraryVariables(store: HelperVariableStore | undefined, sc
     // These keys name a table's own object machinery, not a group of variables.
     if (key === '__proto__' || key === 'constructor' || key === 'prototype') throw Error('变量分组名无效。');
     const table = { ...next[scope] };
-    if (Object.keys(data).length) table[key] = data;
+    if (keepEmpty || Object.keys(data).length) table[key] = data;
     else delete table[key];
     if (Object.keys(table).length > 500) throw Error('助手变量分组过多。');
     next[scope] = table;

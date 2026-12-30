@@ -90,6 +90,7 @@ export interface CharacterCard {
   embeddedLorebook?: Lorebook;
   regexScripts?: RegexScript[];
   tavernHelperScripts?: TavernHelperScript[];
+  tavernHelperVariables?: Record<string, unknown>;
   customExtensions?: Record<string, unknown>;
   resourceOrigins?: string[];
   importedAt: string;

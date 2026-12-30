@@ -612,3 +612,36 @@ test('the helper bridge loads static HTTPS portraits by default without granting
   assert.match(policy,/script-src 'nonce-[^']+';/);
   await inner.locator('img').evaluate(img=>img.decode());
 });
+
+test('a player beautifier uses a static panel inside the action and keeps its original input', async t=>{
+  const data = {name:'乘客',first_mes:'开场',extensions:{regex_scripts:[{scriptName:'票',placement:[1],
+    markdownOnly:true,findRegex:'递出(.+)',replaceString:'<div style="color:red">出示 $1</div>'}]}};
+  const base = await rpc.create({json:JSON.stringify({data})});
+  const jsonl = [{user_name:'旅人',character_name:'乘客'},{name:'旅人',is_user:true,mes:'递出船票'},
+    {name:'乘客',is_user:false,mes:'收到'}].map(line=>JSON.stringify(line)).join('\n');
+  const {story} = await rpc['story.importChat']({...base,jsonl});
+  const on = await rpc['story.configure']({id:story.id,revision:story.revision,richDisplayEnabled:true,richBridgeEnabled:true});
+  const {page}=await reader(t,on,true);
+  await page.frameLocator('.ts-action .ts-sandbox iframe').frameLocator('iframe').getByText('出示 船票').waitFor();
+  assert.equal(on.floors[0].input,'递出船票');
+});
+
+test('a card with no resident scripts can read and change its own defaults on initial widget load', async t=>{
+  const first_mes = `所在位置 <%= getvar("city") %>\n\n<div id="city"></div><script>
+  const scope={type:'character'};
+  document.getElementById('city').textContent=getVariables(scope).city;
+  if(getVariables(scope).city==='渡口') replaceVariables({city:'旧街'},scope);
+  </script>`;
+  const data={name:'路牌',first_mes,extensions:{tavern_helper:{variables:{city:'渡口'}}}};
+  const story=await rpc['story.configure']({...await rpc.create({json:JSON.stringify({data})}),
+    richDisplayEnabled:true,richBridgeEnabled:true});
+  const {page}=await reader(t,story);
+  const inner=page.frameLocator('.ts-sandbox iframe').frameLocator('iframe');
+  await inner.getByText('渡口',{exact:true}).waitFor();
+  for(let i=0;i<100 && (await rpc.get({id:story.id})).helperCharacter.value.city!=='旧街';i++)
+    await new Promise(resolve=>setTimeout(resolve,30));
+  assert.equal((await rpc.get({id:story.id})).helperCharacter.value.city,'旧街');
+  await page.getByText('所在位置 旧街',{exact:true}).waitFor();
+  await page.reload();
+  await inner.getByText('旧街',{exact:true}).waitFor();
+});

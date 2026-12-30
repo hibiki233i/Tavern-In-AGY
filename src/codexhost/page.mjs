@@ -10,7 +10,7 @@ export { sandboxRelay };
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
-export const READER_VERSION = '0.11.8';
+export const READER_VERSION = '0.11.9';
 export function versionWarning(versions) {
   if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
   if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
@@ -2894,12 +2894,16 @@ export function mount(container, api, context) {
 
   function floorVariables(story) {
     const owner = resident ?? passive;
-    return bridgeOn(story) && story === state.story && owner?.variables && owner.key === assistantKey(story)
-      ? { ...owner.variables, jsonKeys: list(story.helperJsonKeys) } : null;
+    if (!bridgeOn(story) || story !== state.story) return null;
+    if (owner?.variables && owner.key === assistantKey(story))
+      return { ...owner.variables, jsonKeys: list(story.helperJsonKeys) };
+    return story.helperCharacter ? { character: story.helperCharacter.value, jsonKeys: list(story.helperJsonKeys) } : null;
   }
 
   function floorVersions() {
-    const versions = (resident ?? passive)?.versions;
+    const owner = resident ?? passive;
+    const versions = owner?.key === assistantKey(state.story) && owner.versions;
+    if (!versions && state.story?.helperCharacter) return new Map([['character', state.story.helperCharacter.version]]);
     // A later broadcast may cross an already queued write. Only pair versions
     // with the initial snapshot, never silently rebase another frame's draft.
     return versions && new Map([...versions].filter(([key]) => /^(global$|character$|script:|extension:)/.test(key)));
@@ -2910,15 +2914,21 @@ export function mount(container, api, context) {
     if (!story || slot.resident || !slot.loaded || slot.variableKey !== variableKey(story)) return;
     const vars = floorVariables(story);
     if (!vars) return;
-    slot.versions ??= floorVersions();
+    const versions = floorVersions();
+    if (!slot.versions) slot.versions = versions;
+    else if (versions) for (const [key, value] of versions)
+      if (!slot.versions.has(key)) slot.versions.set(key, value);
     const send = (key, value) => postFrame(sandboxFrames.get(token), token, 'ts:vars', { key, value });
-    for (const name of ['global', 'character']) if (vars[name]) send(name, vars[name]);
+    if (vars.global) send('global', vars.global);
+    // Replaying the initial value cancels a widget's debounced startup write.
+    if (vars.character && (!slot.initialCharacter || slot.initialCharacter !== versions?.get('character')))
+      send('character', vars.character);
     for (const name of ['message', 'script', 'extension'])
       for (const [id, value] of Object.entries(objOf(vars[name]))) send(name + ':' + id, value);
   }
 
   function assistantKey(story) {
-    return JSON.stringify([variableKey(story), story.helperMessageKey,
+    return JSON.stringify([variableKey(story), story.helperMessageKey, story.helperCharacter?.version,
       story.player, story.name, story.lorebookIds, story.embeddedLorebook?.enabled]);
   }
 
@@ -2936,7 +2946,7 @@ export function mount(container, api, context) {
       if (resident) stopAssistant();
       if (passive?.key !== assistantKey(story) || (!passive.variables && passive.revision !== story.revision)) {
         const slot = passive = { key: assistantKey(story), revision: story.revision, expanded: false };
-        if (story.helperMessageKey === null) slot.variables = {};
+        if (story.helperMessageKey === null) slot.variables = story.helperCharacter ? { character: story.helperCharacter.value } : {};
         else void loadAssistant(slot, story).catch(() => { if (passive === slot) passive = null; });
       }
       return;
@@ -3012,8 +3022,9 @@ export function mount(container, api, context) {
     if (versions) slot.versions = new Map(Object.entries(versions));
     slot.presetName = resources.preset?.name;
     const variables = objOf(resources.variables);
-    // With scripts off, only restore this playthrough's message data to its plates.
-    slot.variables = slot === passive ? { message: variables.message } : variables;
+    // No resident scripts. Keep global, script and extension scopes out of the plates.
+    slot.variables = slot === passive ? { message: variables.message,
+      ...(story.helperCharacter && { character: variables.character }) } : variables;
     for (const update of slot.pendingVariables ?? []) update(slot.variables);
     delete slot.pendingVariables;
     for (const [token, plate] of bridgeFrames) sendFloorVariables(token, plate);
@@ -3516,6 +3527,21 @@ export function mount(container, api, context) {
       error = errorText(failure);
     }
     if (Number.isSafeInteger(id) && id > 0 && currentHelper(slot)) postFrame(frame, token, 'ts:rpc-result', { id, result, error });
+    // Library writes do not advance a story revision. Fetch rendered EJS after the receipt.
+    if (!error && method === 'store' && params?.scope === 'character' && currentHelper(slot)) {
+      const story = state.story;
+      try {
+        const { view, seq } = await call('get', { id: story.id });
+        if (!currentHelper(slot) || state.story !== story || view?.id !== story.id) return;
+        const owner = resident ?? passive;
+        if (!applyView(view, seq)) return;
+        if (owner?.key === assistantKey(story) &&
+            assistantKey({ ...story, helperCharacter: view.helperCharacter }) === assistantKey(view))
+          owner.key = assistantKey(view);
+        if (displayKey(view) !== displayKey(story)) bodyKey = '';
+        render();
+      } catch { /* The write succeeded. The next story read retries the display refresh. */ }
+    }
   }
 
   async function helperDo(method, p, token, slot, sourceRevision) {
@@ -7067,6 +7093,7 @@ export function mount(container, api, context) {
     sandboxFrames.set(token, frame);
     if (bridge) {
       const slot = { token, storyId: bridge.story.id, variableKey: variableKey(bridge.story), floorIndex,
+        initialCharacter: bridge.story.helperCharacter?.version,
         versions: floorVariables(bridge.story) ? floorVersions() : undefined };
       bridgeFrames.set(token, slot);
       // Both the resource fetch and the nested sandbox load can finish first.
@@ -7400,6 +7427,7 @@ export function mount(container, api, context) {
 
   function floorBlock(story, floor) {
     const body = floor.displayText ?? floor.text;
+    const action = richOn(story) ? richSegments(floor.inputSegments) : null;
     const segments = richOn(story) ? richSegments(floor.displaySegments) : null;
     const thinking = typeof floor.thinking === 'string' ? floor.thinking.trim() : '';
     const summary = typeof floor.memorySummary === 'string' ? floor.memorySummary.trim() : '';
@@ -7414,9 +7442,10 @@ export function mount(container, api, context) {
       'aria-label': `第 ${floor.index} 楼，${writerName(floor)}${floor.imported === true ? '' : ' 执笔'}`,
     },
     editing ? floorEditor(story, floor) : [
-      floor.input ? h('p', { class: 'ts-action' },
+      floor.input ? h(action ? 'div' : 'p', { class: 'ts-action' },
         floorPlayer(story, floor) === story.player ? face(story.personaAvatar, story.player, 'is-mini') : null,
-        h('span', { class: 'ts-who', text: `${floorPlayer(story, floor)}：` }), floor.input) : null,
+        h('span', { class: 'ts-who', text: `${floorPlayer(story, floor)}：` }),
+        action ? segmentsView(story, 'input-' + floor.index, action) : floor.inputDisplayText ?? floor.input) : null,
       thinking ? foldable(state.thoughts, key, 'ts-thought', '思考过程', thinking) : null,
       segments ? segmentsView(story, floor.index, segments) : prose(body),
       floor.image ? plate(story, floor) : null,

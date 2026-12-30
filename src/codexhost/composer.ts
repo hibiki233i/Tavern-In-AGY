@@ -13,7 +13,7 @@ import type { Lorebook, LorebookEntry, RegexScript } from '../core/types.js';
 import { getEffectiveDbBoundaryOrdinal, hasAnyDbDataRows } from '../core/table-db-engine.js';
 import type { PendingPlotPlan, StoryTableDatabaseState } from '../core/table-db-types.js';
 import { buildTableDatabaseLorebook } from '../core/table-db-worldbook.js';
-import { resources, type Card, type Floor, type Library, type Story } from './store.js';
+import { characterVariables, resources, type Card, type Floor, type Library, type Story } from './store.js';
 
 const PROMPT_LIMIT = 256 * 1024;
 export const VIEW_LIMIT = 1536 * 1024;
@@ -112,7 +112,7 @@ export function macroContext(s: Story, persona: string, input?: string, turn = s
   };
 }
 
-function openingResult(s: Story, persona: string, books: Lorebook[]) {
+function openingResult(s: Story, persona: string, books: Lorebook[], character?: Record<string, unknown>) {
   const raw = greeting(s.card, s.greetingIndex);
   let narrative = removeSpans(raw, findMvuBlocks(raw)).replace(/<initvar>[\s\S]*?<\/initvar>/gi, '');
   const ejsEvaluated = s.ejsEnabled && hasEjsTemplate(narrative) && isHostEjsLoaded();
@@ -120,7 +120,7 @@ function openingResult(s: Story, persona: string, books: Lorebook[]) {
   const vars = { ...s.chatVariables };
   if (ejsEvaluated) {
     const lorebooks = selectedBooks(s.card, books, s.embeddedLorebookEnabled);
-    narrative = renderTemplate!(narrative, { statData, vars, card: s.card, userName: s.player,
+    narrative = renderTemplate!(narrative, { statData, vars, card: s.card, character, userName: s.player,
       lorebooks, initial: initialVariables(templateBooks(lorebooks)), jsonKeys: s.helperJsonKeys });
     if (Buffer.byteLength(narrative) > VIEW_LIMIT) throw viewError();
   }
@@ -134,8 +134,8 @@ function openingResult(s: Story, persona: string, books: Lorebook[]) {
   return { opening, ejsEvaluated };
 }
 
-export function renderOpening(s: Story, persona: string, books: Lorebook[] = []) {
-  return openingResult(s, persona, books).opening;
+export function renderOpening(s: Story, persona: string, books: Lorebook[] = [], character?: Record<string, unknown>) {
+  return openingResult(s, persona, books, character).opening;
 }
 
 const outputRules = [
@@ -170,7 +170,8 @@ export function composePrompt(s: Story, input: string, library: Library,
   const ejsVars = { ...s.chatVariables };
   ctx.vars = ejsVars;
   ctx.statData = ejsStatData;
-  const initial = openingResult(s, persona, books);
+  const character = characterVariables(s, library);
+  const initial = openingResult(s, persona, books, character);
   const opening = initial.opening;
   let ejsEvaluated = initial.ejsEvaluated;
   // Only authored settings go through this path. History and action are data.
@@ -183,7 +184,7 @@ export function composePrompt(s: Story, input: string, library: Library,
   const renderEjs = (raw: string) => {
     if (!s.ejsEnabled || !hasEjsTemplate(raw) || !renderTemplate) return raw;
     ejsEvaluated = true;
-    return renderTemplate(raw, { statData: ejsStatData, vars: ejsVars, card, lorebooks: active, userName: player,
+    return renderTemplate(raw, { statData: ejsStatData, vars: ejsVars, card, character, lorebooks: active, userName: player,
       messages, initial: defaults, jsonKeys: s.helperJsonKeys, presets: preset?.prompts });
   };
   const expand = (raw: string) => evaluateMacros(renderEjs(raw), ctx);
@@ -392,7 +393,7 @@ export function summaryInstruction(s: Pick<Story, 'summaryLength' | 'summaryProm
 }
 
 // Display decorations are isolated from saved replies and the next request.
-export function displayTemplates(s: Story, books: Lorebook[], persona: string) {
+export function displayTemplates(s: Story, books: Lorebook[], persona: string, character: Record<string, unknown>) {
   if (!s.ejsEnabled) return;
   const active = selectedBooks(s.card, books, s.embeddedLorebookEnabled);
   const templates = templateBooks(active);
@@ -417,7 +418,7 @@ export function displayTemplates(s: Story, books: Lorebook[], persona: string) {
     const statData = structuredClone(floor.state);
     const render = (e: LorebookEntry) => {
       const text = renderTemplate && hasEjsTemplate(e.content) ? renderTemplate(e.content, {
-        card: s.card, vars, statData, initial, userName: s.player, lorebooks: active, jsonKeys: s.helperJsonKeys,
+        card: s.card, character, vars, statData, initial, userName: s.player, lorebooks: active, jsonKeys: s.helperJsonKeys,
         messages: [{ role: 'user', content: floor.input }, { role: 'assistant', content: floor.text }],
         extra: { message_id: ids[index], message: floor.text },
       }) : e.content;
@@ -426,6 +427,19 @@ export function displayTemplates(s: Story, books: Lorebook[], persona: string) {
     return [...entries.filter(e => /^\[RENDER:BEFORE\]/i.test(e.comment.trim())).map(render), floor.text,
       ...entries.filter(e => /^\[RENDER:AFTER\]/i.test(e.comment.trim())).map(render)].filter(Boolean).join('\n');
   };
+}
+
+// A replacement may contain captures from an imported chat. Never give these panels
+// scripts or the helper bridge, even if the story grants those to assistant widgets.
+export function renderPlayerInput(input: string, scripts: RegexScript[], macroCtx: MacroContext,
+  depth: number, richDisplay: boolean): { inputDisplayText?: string; inputSegments?: FloorSegment[]; rich?: boolean } {
+  const result = applyRegexScripts(input, scripts, { placement: 1, target: 'display', depth, macroCtx });
+  if (result === input || !result.trim()) return {};
+  const segments = splitFloorSegments(result);
+  if (segments.every(seg => seg.kind === 'text')) return { inputDisplayText: result };
+  if (!richDisplay) return { rich: true };
+  return { rich: true, inputSegments: boundedSegments(segments.map(seg =>
+    seg.kind === 'widget' ? { kind: 'html', html: seg.html } : seg)) };
 }
 
 export function renderDisplayText(text: string, scripts: RegexScript[], macroCtx: MacroContext,

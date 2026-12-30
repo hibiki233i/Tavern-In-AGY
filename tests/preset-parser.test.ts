@@ -324,3 +324,15 @@ describe('preset-parser', () => {
     }
   });
 });
+
+it('reads helper aliases without duplicating mirrored scripts or losing authored IDs', () => {
+  const one = { id: 'script-7', name: 'first', content: 'first()' };
+  const two = { id: 'script-7', name: 'second', content: 'second()' };
+  const preset = parsePresetJson({ main_prompt: 'x', extensions: {
+    TavernHelper: [['variables', { mode: 'day' }], ['scripts', [one, two]]],
+    TavernHelper_scripts: [one, { ...one, content: 'stale()' }], tavern_helper_scripts: [{ name: 'third', content: 'third()' }],
+  } });
+  expect(preset.tavernHelperScripts?.map(s => s.name)).toEqual(['first', 'second', 'third']);
+  expect(preset.tavernHelperScripts?.[0].id).toBe('script-7');
+  expect(preset.extensions).toEqual({ tavern_helper: { variables: { mode: 'day' } } });
+});

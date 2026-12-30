@@ -4806,3 +4806,71 @@ it('preserves message roles and stable order for indexed, regex and relative tem
   expect(inject.apply(parts.slice(1)).map(p => p.content)).toEqual(['D', 'A\nB\nbye', 'E']);
   expect(expand).toHaveBeenCalledTimes(entries.length);
 });
+
+it('loads card variable defaults into EJS and helper snapshots, respecting shared clears after restart', async () => {
+  const { studio, dir, run } = fixture();
+  const template = '<%= getvar("city") %>/<%= getvar("city", {scope:"character",defaults:"空"}) %>';
+  const script = { id: 'script-7', name: '读卡', content: '// helper' };
+  const extensions = { TavernHelper: [['variables', { city: '港口', nested: { n: 2, constructor: 'filtered' } }],
+    ['scripts', [script]]], TavernHelper_scripts: [script, { type: 'folder', enabled: false,
+      children: [{ value: { name: '停用', content: '// disabled', buttons: [{ name: '按钮' }] } }] }] };
+  const created = await studio.createForHost({ json: JSON.stringify({ name: '港', first_mes: template, extensions }) });
+  expect(created.opening).toBe('港口/港口');
+  const s = studio.configure({ ...created, richDisplayEnabled: true, richBridgeEnabled: true });
+  expect(s.card.tavernHelperScripts).toMatchObject([{ id: 'script-7' },
+    { enabled: false, button: { buttons: [{ name: '按钮' }] } }]);
+  const bundle = studio.helperChunk({ ...s, key: studio.view(s).helperKey!, offset: 0 });
+  expect(JSON.parse(Buffer.from(bundle.data, 'base64').toString()).variables.character)
+    .toEqual({ city: '港口', nested: { n: 2 } });
+  const b = studio.branch({ ...s, fromFloor: 0 }).story;
+  const write = { ...s, scope: 'character', scopeId: s.cardId, baseline: helperVersions(studio, s).character };
+  const receipt = studio.helperStore({ ...write, value: { city: '旧街' } }) as any;
+  expect(studio.view(studio.get(b)).opening).toBe('旧街/旧街');
+  expect((await studio.helperEjs({ id: s.id, template, context: { city: '本地' } })).text).toBe('本地/旧街');
+  expect(() => studio.helperStore({ ...write, value: {} })).toThrow(/重读/);
+  studio.helperStore({ ...write, baseline: receipt.version, value: {} });
+  const fresh = new Studio(dir, run);
+  expect(fresh.view(fresh.get(b)).opening).toBe('/空');
+  fresh.deleteStory(fresh.get(s));
+  expect(fresh.data.helperVariables?.character?.[s.cardId]).toEqual({});
+  fresh.deleteStory(fresh.get(b));
+  expect(new Studio(dir, run).data.helperVariables?.character?.[s.cardId]).toBeUndefined();
+});
+
+it('decorates only matching player messages, without executing captured markup or modifying history', () => {
+  const { studio } = fixture();
+  const rule = { scriptName: '行动', findRegex: '递出(.+)', placement: [1], maxDepth: 1, markdownOnly: true,
+    replaceString: '<div style="color:red">$1</div><script>throw 1</script>' };
+  const s = studio.create({ json: JSON.stringify({ name: '渡', first_mes: '开场', extensions: { regex_scripts: [rule] } }) });
+  const jsonl = [{ user_name: 'A', character_name: '渡' }, ...[1, 2].flatMap(n => [
+    { name: 'A', is_user: true, mes: '递出船票' + n }, { name: '渡', is_user: false, mes: '收到' },
+  ])].map(line => JSON.stringify(line)).join('\n');
+  const { story } = studio.importChat({ ...s, jsonl });
+  expect(story.floors[1].inputSegments).toBeUndefined();
+  expect(story.hasRichDisplay).toBe(true);
+  const on = studio.configure({ id: story.id, revision: story.revision, richDisplayEnabled: true, richBridgeEnabled: true });
+  const [older, latest] = studio.view(on).floors;
+  expect(older.inputSegments).toBeUndefined();
+  expect(latest.inputSegments).toMatchObject([{ kind: 'html' }]);
+  expect(JSON.stringify(latest.inputSegments)).not.toContain('<script');
+  expect(JSON.stringify(latest.inputSegments)).toContain('船票2');
+  expect(latest.input).toBe('递出船票2');
+  expect(studio.preview({ ...on, input: '继续' })).toContain('A：递出船票2');
+});
+
+it('drops optional player markup when the opening and the newest floor together exceed IPC', () => {
+  const { studio } = fixture();
+  const rules = [
+    { scriptName: '开场', findRegex: '<div>', replaceString: '<div>' + 'a'.repeat(470 * 1024), placement: [2], markdownOnly: true },
+    { scriptName: '行动', findRegex: '/aaaa/g', replaceString: '<div>' + 'b'.repeat(298 * 1024) + '</div>', placement: [1], markdownOnly: true },
+  ];
+  const s = studio.create({ json: JSON.stringify({ name: '大图', first_mes: '<div>' + 'x'.repeat(505 * 1024) + '</div>',
+    extensions: { regex_scripts: rules } }) });
+  const on = studio.configure({ id: s.id, revision: s.revision, richDisplayEnabled: true });
+  const jsonl = [{ user_name: 'A', character_name: '大图' }, { name: 'A', is_user: true, mes: 'aaaaaaaa' },
+    { name: '大图', is_user: false, mes: 'hey' }].map(line => JSON.stringify(line)).join('\n');
+  const response = studio.importChat({ ...on, jsonl });
+  expect(response.story.floors[0]).toMatchObject({ input: 'aaaaaaaa', text: 'hey' });
+  expect(response.story.floors[0].inputSegments).toBeUndefined();
+  expect(Buffer.byteLength(JSON.stringify(response))).toBeLessThan(2 * 1024 * 1024);
+});

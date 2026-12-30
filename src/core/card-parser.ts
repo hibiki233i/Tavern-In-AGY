@@ -47,7 +47,9 @@ export function addCardMediaOrigins(
 export function extractTavernHelperScripts(
   rawHelper: unknown,
   origins?: Set<string>,
-): TavernHelperScript[] {
+  startIndex = 0,
+  authoredIds?: Set<number>,
+): Array<TavernHelperScript & { id: string }> {
   let rawList: unknown[] = [];
   if (Array.isArray(rawHelper)) {
     // Support tuple-map format: [["scripts", [...]], ["variables", {...}]]
@@ -56,6 +58,12 @@ export function extractTavernHelperScripts(
     ) as [string, unknown[]] | undefined;
     if (scriptsTuple) {
       rawList = scriptsTuple[1];
+    } else if (
+      rawHelper.length > 0 &&
+      !rawHelper.every((entry) => Array.isArray(entry) && typeof entry[0] === 'string')
+    ) {
+      // Support direct script-array format used by extensions.TavernHelper_scripts
+      rawList = rawHelper;
     }
   } else if (rawHelper && typeof rawHelper === 'object') {
     const obj = rawHelper as Record<string, unknown>;
@@ -64,8 +72,8 @@ export function extractTavernHelperScripts(
     }
   }
 
-  const out: TavernHelperScript[] = [];
-  let nextIdx = 0;
+  const out: Array<TavernHelperScript & { id: string }> = [];
+  let nextIdx = startIndex;
   const collectScripts = (list: unknown[], parentEnabled: boolean, depth: number): void => {
     if (depth > 10 || !Array.isArray(list)) return;
     for (const item of list) {
@@ -76,7 +84,7 @@ export function extractTavernHelperScripts(
         rec.value && typeof rec.value === 'object' && !Array.isArray(rec.value)
           ? (rec.value as Record<string, unknown>)
           : rec;
-      const itemEnabled = parentEnabled && payload.enabled !== false;
+      const itemEnabled = parentEnabled && rec.enabled !== false && payload.enabled !== false;
 
       const isFolder =
         rec.type === 'folder' ||
@@ -98,11 +106,19 @@ export function extractTavernHelperScripts(
       if (origins) extractOriginsFromText(content, origins);
       const id = [payload.id, rec.id].find((v): v is string => typeof v === 'string' && !!v.trim());
       const rawButton = payload.button as Record<string, unknown> | undefined;
+      const rawButtons = Array.isArray(payload.buttons) ? payload.buttons : Array.isArray(rec.buttons) ? rec.buttons : undefined;
       const info = typeof payload.info === 'string' ? payload.info : undefined;
       const dataObj =
         payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
           ? (payload.data as Record<string, unknown>)
           : undefined;
+      const normalizedButton =
+        rawButton && typeof rawButton === 'object' && !Array.isArray(rawButton)
+          ? { enabled: rawButton.enabled !== false, buttons: normalizeScriptButtons(rawButton.buttons) }
+          : rawButtons
+            ? { enabled: true, buttons: normalizeScriptButtons(rawButtons) }
+            : undefined;
+      if (id) authoredIds?.add(out.length);
       out.push({
         id: id ?? `script-${idx}`,
         name: String(payload.name ?? 'Unnamed Script'),
@@ -110,14 +126,58 @@ export function extractTavernHelperScripts(
         enabled: itemEnabled,
         ...(info !== undefined ? { info } : {}),
         ...(dataObj ? { data: dataObj } : {}),
-        ...(rawButton && typeof rawButton === 'object' && !Array.isArray(rawButton) ? {
-          button: { enabled: rawButton.enabled !== false, buttons: normalizeScriptButtons(rawButton.buttons) },
-        } : {}),
+        ...(normalizedButton ? { button: normalizedButton } : {}),
       });
     }
   };
   collectScripts(rawList, true, 0);
   return out;
+}
+
+export function extractTavernHelperVariables(
+  rawHelper: unknown,
+): Record<string, unknown> | undefined {
+  let rawVars: unknown;
+  if (Array.isArray(rawHelper)) {
+    const varsTuple = rawHelper.find(
+      (entry) => Array.isArray(entry) && entry[0] === 'variables' && entry[1] && typeof entry[1] === 'object' && !Array.isArray(entry[1]),
+    ) as [string, Record<string, unknown>] | undefined;
+    if (varsTuple) rawVars = varsTuple[1];
+  } else if (rawHelper && typeof rawHelper === 'object') {
+    const obj = rawHelper as Record<string, unknown>;
+    if (obj.variables && typeof obj.variables === 'object' && !Array.isArray(obj.variables)) {
+      rawVars = obj.variables;
+    }
+  }
+  if (!rawVars || typeof rawVars !== 'object' || Array.isArray(rawVars)) return undefined;
+  const entries = Object.entries(rawVars as Record<string, unknown>).filter(
+    ([k]) => k !== '__proto__' && k !== 'constructor' && k !== 'prototype',
+  );
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+export function extractExtensionTavernHelperScripts(
+  ext: Record<string, unknown> | undefined,
+  origins?: Set<string>,
+): TavernHelperScript[] {
+  if (!ext || typeof ext !== 'object') return [];
+  // Aliases often mirror the same scripts. Within a single list keep distinct scripts
+  // even if the author reused an id; Host resolves those collisions on import.
+  const result: TavernHelperScript[] = [];
+  const seenBodies = new Set<string>();
+  const seenIds = new Set<string>();
+  for (const key of ['tavern_helper', 'TavernHelper', 'TavernHelper_scripts', 'tavern_helper_scripts']) {
+    const authored = new Set<number>();
+    const group = extractTavernHelperScripts(ext[key], origins, result.length, authored);
+    const signatures = group.map(script => JSON.stringify([script.name, script.content]));
+    group.forEach((script, index) => {
+      if (authored.has(index) && seenIds.has(script.id)) return;
+      if (!seenBodies.has(signatures[index])) result.push(script);
+    });
+    for (const index of authored) seenIds.add(group[index].id);
+    for (const signature of signatures) seenBodies.add(signature);
+  }
+  return result;
 }
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -236,14 +296,21 @@ export function parseCharacterCardJson(
     }
   }
 
-  const tavernHelperScripts = extractTavernHelperScripts(
-    ext.tavern_helper ?? ext.TavernHelper,
-    origins,
-  );
+  const tavernHelperScripts = extractExtensionTavernHelperScripts(ext, origins);
+  const tavernHelperVariables =
+    extractTavernHelperVariables(ext.tavern_helper) ??
+    extractTavernHelperVariables(ext.TavernHelper);
 
   // Preserve arbitrary non-standard extension payloads (e.g. dch_portraits, dch_maps) generically
   const customExtensions = Object.fromEntries(
-    Object.entries(ext).filter(([key]) => key !== 'regex_scripts' && key !== 'tavern_helper'),
+    Object.entries(ext).filter(
+      ([key]) =>
+        key !== 'regex_scripts' &&
+        key !== 'tavern_helper' &&
+        key !== 'TavernHelper' &&
+        key !== 'TavernHelper_scripts' &&
+        key !== 'tavern_helper_scripts',
+    ),
   );
 
   const firstMessage = String(data.first_mes ?? data.firstMessage ?? '');
@@ -278,6 +345,7 @@ export function parseCharacterCardJson(
     embeddedLorebook,
     regexScripts: regexScripts.length > 0 ? regexScripts : undefined,
     tavernHelperScripts: tavernHelperScripts.length > 0 ? tavernHelperScripts : undefined,
+    tavernHelperVariables,
     customExtensions: Object.keys(customExtensions).length > 0 ? customExtensions : undefined,
     resourceOrigins: origins.size > 0 ? Array.from(origins) : undefined,
     importedAt: new Date().toISOString(),

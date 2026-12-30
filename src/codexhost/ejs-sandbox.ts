@@ -10,6 +10,7 @@ export interface HostEjsContext {
   statData: Record<string, unknown>;
   vars: Record<string, string>;
   card?: Card | null;
+  character?: Record<string, unknown>;
   lorebooks?: Lorebook[];
   userName?: string;
   checkSyntax?: boolean;
@@ -44,13 +45,13 @@ ${lodashSrc}
 ${ejsSrc}
 ;
 (async function render(payloadJson) {
-  const { template, statData, vars, wiMap, card, user, extra, presets, messages, typed, initial, checkSyntax, first } = JSON.parse(payloadJson);
+  const { template, statData, vars, wiMap, card, character, user, extra, presets, messages, typed, initial, checkSyntax, first } = JSON.parse(payloadJson);
   const options = { async: true, outputFunctionName: 'print' };
   if (checkSyntax) {
     try { ejs.compile(template, options); return ''; }
     catch (error) { return String(error.message).slice(0, 1024); }
   }
-  const variables = { ...(first ? initial : {}), ...vars, ...typed, stat_data: statData, display_data: statData, delta_data: {} };
+  const variables = { ...(first ? character : {}), ...(first ? initial : {}), ...vars, ...typed, stat_data: statData, display_data: statData, delta_data: {} };
   const forbidden = key => ['__proto__', 'constructor', 'prototype'].includes(key);
   function keys(key, opts) {
     key = String(key ?? '').trim();
@@ -61,6 +62,7 @@ ${ejsSrc}
   function getvar(key, opts) {
     const path = keys(key, opts);
     if (!path.length) return opts?.defaults;
+    if (opts?.scope === 'character') return _.get(character, path, opts.defaults);
     return _.has(variables, path) ? _.get(variables, path, opts?.defaults) : _.get(statData, path, opts?.defaults);
   }
   function setvar(key, value, opts = {}) {
@@ -218,6 +220,7 @@ export function renderHostEjsTemplate(template: string, ctx: HostEjsContext): st
       messages: /getChatMessage|last_/.test(template) ? ctx.messages ?? [] : [],
       template: template.replace(/^\s*@@preprocessing\s*\r?\n?/i, ''),
       statData: ctx.statData, vars: ctx.vars, user: ctx.userName ?? 'User',
+      character: ctx.character ?? ctx.card?.tavernHelperVariables ?? {},
       card: { name, description, personality, scenario },
       wiMap: /getwi|getWorldInfo/.test(template) ? loreLookup(ctx.lorebooks) : {},
     });

@@ -28,9 +28,9 @@ import { parsePresetJson } from '../core/preset-parser.js';
 import { parseRegexImportJson } from '../core/regex-parser.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
 import { initialVariables, templateBooks } from './prompt-template.js';
-import { composePrompt, promptFromParts, ensureHostEjsLoaded, hasEjsInStory, macroContext, displayTemplates, renderDisplayText, renderOpening, resolveInitState,
+import { composePrompt, promptFromParts, ensureHostEjsLoaded, hasEjsInStory, macroContext, displayTemplates, renderDisplayText, renderPlayerInput, renderOpening, resolveInitState,
   isHostEjsLoaded, renderHostEjs, tableTakesOver, VIEW_LIMIT, viewError } from './composer.js';
-import { activateCandidate, byId, candidatesOf, checkSize, harnesses, readLibrary, readStories,
+import { activateCandidate, byId, candidatesOf, characterVariables, checkSize, harnesses, readLibrary, readStories,
   MODEL_OPTION, resources, storeCard, storyDefaults, THREAD_ID, writeJson, writerMetadata,
   IMAGE_DEFAULTS, IMAGE_HARNESSES, normalizeImageSettings, type ImageTarget,
   type Card, type Candidate, type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig,
@@ -43,7 +43,7 @@ import { applyMessageOp, chatParts, chatVariablesFrom, generationTask, helperAcc
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
   readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
-export const HOST_VERSION = '0.11.8';
+export const HOST_VERSION = '0.11.9';
 function hostVersions() {
   try {
     const { version } = JSON.parse(readFileSync(new URL('./manifest.json', import.meta.url), 'utf8'));
@@ -149,8 +149,16 @@ const DRAFT_BLOCKED = '当前有待处理草稿，请先提交或放弃。';
 const TRANSFER_LIMIT = 1.5 * 1024 * 1024;
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
+// Only omit optional decorations from reader floors, never same-named user data.
+const decoratedFloors = new WeakSet<object>();
 function checkedResponse<T>(value: T): T {
-  const json = JSON.stringify(value);
+  let json = JSON.stringify(value);
+  if (Buffer.byteLength(json) >= IPC_LIMIT) {
+    json = JSON.stringify(value, function (key, item) {
+      if ((key === 'inputDisplayText' || key === 'inputSegments') && decoratedFloors.has(this)) return;
+      return item;
+    });
+  }
   if (Buffer.byteLength(json) >= IPC_LIMIT) throw Error('响应过大，超过 2 MiB 通信限制，请精简内容。');
   // Strip any stray undefined own properties so CodexHost's strict JSON IPC check never rejects.
   return JSON.parse(json) as T;
@@ -488,7 +496,7 @@ function helperPackage(s: Story, data: Library, preset: Preset | null, expanded:
   const refs = messageRefs(s);
   const message: Record<number, Record<string, unknown>> = {};
   for (const ref of refs) if (s.helperMessageVars?.[ref.key]) message[ref.id] = s.helperMessageVars[ref.key];
-  const variables = { global: store.global ?? {}, character: store.character?.[s.cardId] ?? {},
+  const variables = { global: store.global ?? {}, character: characterVariables(s, data),
     script: Object.fromEntries(scripts.flatMap(item => store.script?.[item.id] ? [[item.id, store.script[item.id]]] : [])),
     extension: store.extension ?? {}, message, jsonKeys: s.helperJsonKeys ?? [] };
   if (!expanded) return { scripts, variables };
@@ -527,7 +535,11 @@ function helperView(s: Story, data: Library, preset: Preset | null) {
   if (!s.richDisplayEnabled || !s.richBridgeEnabled) return summary;
   // Count escaped JSON after resolving ID collisions. Never send a partially cut script.
   const activeHelperScripts = [];
-  let budget = 256 * 1024 - 2;
+  // Cards can read their own defaults on the first line of a widget, before helper.chunk
+  // arrives. Reserve space in the existing inline budget, only for bridged stories.
+  const helperCharacter = s.card.tavernHelperVariables && { value: variables.character,
+    version: variableVersion('character', s.cardId, variables.character) };
+  let budget = 256 * 1024 - 2 - (helperCharacter ? jsonBytes(helperCharacter) + 20 : 0);
   for (const { id, name, source, content } of active) {
     const item = { id, name, source, content };
     const bytes = jsonBytes(item) + (activeHelperScripts.length ? 1 : 0);
@@ -535,7 +547,7 @@ function helperView(s: Story, data: Library, preset: Preset | null) {
     activeHelperScripts.push(item);
     budget -= bytes;
   }
-  return { ...summary, activeHelperScripts, helperKey: helperDigest(active), helperAccess: helperAccessOf(s.helperAccess),
+  return { ...summary, activeHelperScripts, ...(helperCharacter && { helperCharacter }), helperKey: helperDigest(active), helperAccess: helperAccessOf(s.helperAccess),
     ...(s.helperJsonKeys?.length && { helperJsonKeys: s.helperJsonKeys }),
     helperMessageKey: Object.keys(variables.message).length ? helperDigest(variables.message) : null,
     helperMessageCount: s.floors.reduce((n, f) => n + floorMessages(f), 1),
@@ -581,6 +593,8 @@ export class Studio {
     this.data = readLibrary(this.libraryFile, this.warnings);
     const cards = new Set(this.stories.map(s => s.cardId));
     this.data.favoriteCardIds = this.data.favoriteCardIds?.filter(id => cards.has(id));
+    const character = this.data.helperVariables?.character;
+    if (character) for (const id of Object.keys(character)) if (!cards.has(id)) delete character[id];
     // A recovered library may no longer contain resources referenced by intact stories.
     const presets = new Set(this.data.presets.map(p => p.id));
     const books = new Set(this.data.lorebooks.map(b => b.id));
@@ -1210,7 +1224,7 @@ export class Studio {
   }
   private opening(s: Story) {
     const { books, persona } = resources(s, this.data);
-    return renderOpening(s, persona, books);
+    return renderOpening(s, persona, books, characterVariables(s, this.data));
   }
   private table(s: Story) { return addons.readTableDbState(this.dir, s, this.warnings); }
   private archive(s: Story) { return addons.readAnalyzerState(this.dir, s, this.warnings); }
@@ -1259,7 +1273,7 @@ export class Studio {
     const s = this.get(p);
     const before = inRange(p.before, 2, s.floors.length + 1, '楼层');
     const { preset, persona, books, globalRegex } = resources(s, this.data);
-    const { floors, hasRich } = floorItems(s, resolveRegexScripts(globalRegex, preset, s.card), persona, books, before - 1);
+    const { floors, hasRich } = floorItems(s, resolveRegexScripts(globalRegex, preset, s.card), persona, books, before - 1, this.data);
     return { id: s.id, revision: s.revision, floors, ...(hasRich && { hasRichDisplay: true }) };
   }
   view(s: Story) {
@@ -1461,14 +1475,19 @@ export class Studio {
         .find(item => item.id === p.scopeId);
       if (p.scope === 'script' && !script) throw Error('脚本不存在或未启用。');
       const current = this.data.helperVariables;
-      const helperVariables = storeLibraryVariables(current, p.scope, p.scopeId, p.value);
+      const defaults = p.scope === 'character' ? s.card.tavernHelperVariables : undefined;
+      const helperVariables = storeLibraryVariables(current, p.scope, p.scopeId, p.value, !!defaults);
       const scope = p.scope as 'global' | 'character' | 'extension' | 'script';
       const id = scope === 'global' ? '' : String(p.scopeId).trim();
       const value = (store: typeof current) => (scope === 'global' ? store?.global : store?.[scope]?.[id])
-        ?? (script ? script.data : undefined) ?? {};
+        ?? defaults ?? (script ? script.data : undefined) ?? {};
       const old = value(current);
       // Legacy callers may initialize an empty group, never overwrite an existing value.
       if (p.baseline !== undefined || Object.keys(old).length) checkBaseline(p, variableVersion(scope, id, old));
+      if (scope === 'character') {
+        for (const run of this.stories) if (run.cardId === id && run.ejsEnabled)
+          this.checkInitialView(run, { ...this.data, helperVariables });
+      }
       this.updateLibrary({ helperVariables });
       return { stored: true, version: variableVersion(scope, id, value(helperVariables)) };
     }
@@ -1923,7 +1942,7 @@ export class Studio {
       .map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]));
     const { books, preset } = resources(s, this.data);
     const lorebooks = s.embeddedLorebookEnabled && s.card.embeddedLorebook ? [s.card.embeddedLorebook, ...books] : books;
-    return { text: await renderHostEjs(p.template, { statData: structuredClone(statData), vars, card: s.card, lorebooks, userName: s.player,
+    return { text: await renderHostEjs(p.template, { statData: structuredClone(statData), vars, card: s.card, character: characterVariables(s, this.data), lorebooks, userName: s.player,
       extra, initial: initialVariables(templateBooks(lorebooks)), presets: preset?.prompts,
       messages: s.floors.slice(-256).flatMap(f => [...(f.input ? [{ role: 'user', content: f.input }] : []),
         { role: 'assistant', content: f.text }]),
@@ -2041,10 +2060,15 @@ export class Studio {
     writeJson(this.file, next);
     this.stories = next;
     this.pruneHelperTransfers();
-    if (this.data.favoriteCardIds?.includes(s.cardId) && !next.some(x => x.cardId === s.cardId)) {
-      const favoriteCardIds = this.data.favoriteCardIds.filter(id => id !== s.cardId);
-      try { this.updateLibrary({ favoriteCardIds }); }
-      catch { this.data.favoriteCardIds = favoriteCardIds; } // Already deleted. Startup also prunes stale ids.
+    const character = this.data.helperVariables?.character;
+    if ((this.data.favoriteCardIds?.includes(s.cardId) || character?.[s.cardId]) && !next.some(x => x.cardId === s.cardId)) {
+      const changes: Partial<Library> = { favoriteCardIds: this.data.favoriteCardIds?.filter(id => id !== s.cardId) };
+      if (character?.[s.cardId]) {
+        const { [s.cardId]: removed, ...rest } = character;
+        changes.helperVariables = { ...this.data.helperVariables, character: rest };
+      }
+      try { this.updateLibrary(changes); }
+      catch { Object.assign(this.data, changes); } // Already deleted. Startup also prunes stale ids.
     }
     addons.deleteTableDbState(this.dir, s.id);
     addons.deleteAnalyzerState(this.dir, s.id);
@@ -2127,13 +2151,13 @@ export class Studio {
     let opening = 0;
     try {
       const { persona, books } = resources(s, this.data);
-      opening = renderOpening(s, persona, books).trim() ? 1 : 0;
+      opening = renderOpening(s, persona, books, characterVariables(s, this.data)).trim() ? 1 : 0;
     } catch { /* one playthrough's broken opening must not break the whole list */ }
     return opening + s.floors.reduce((n, f) => n + (f.input ? 2 : 1), 0);
   }
   private exportFile(s: Story, format: 'archive' | 'jsonl') {
     const { persona, books } = resources(s, this.data);
-    const opening = renderOpening(s, persona, books);
+    const opening = renderOpening(s, persona, books, characterVariables(s, this.data));
     const base = (s.card.name + '-' + s.playthroughName).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_');
     return format === 'jsonl'
       ? { filename: base + '.jsonl', text: stChatJsonl(s, opening) }
@@ -3267,8 +3291,8 @@ const floorMessages = (f: Floor) => 1 + Number(!!f.input);
 
 // The floors before `end` (0-based, exclusive) as the reader shows them, newest first until the
 // budget runs out; the newest one always fits, so every page makes progress.
-function floorItems(s: Story, scripts: RegexScript[], persona: string, books: Lorebook[], end: number, budget = 640 * 1024 - 2) {
-  const decorate = displayTemplates(s, books, persona);
+function floorItems(s: Story, scripts: RegexScript[], persona: string, books: Lorebook[], end: number, data: Library, budget = 640 * 1024 - 2) {
+  const decorate = displayTemplates(s, books, persona, characterVariables(s, data));
   let depth = s.floors.slice(end).reduce((n, f) => n + floorMessages(f), 0);
   const floors = [];
   let hasRich = false;
@@ -3278,6 +3302,8 @@ function floorItems(s: Story, scripts: RegexScript[], persona: string, books: Lo
     const display = renderDisplayText(decorate?.(i) ?? text, scripts, macroContext(s, persona, undefined, i + 1), {
       depth, richDisplay: s.richDisplayEnabled, unknownTagMode: s.unknownTagMode,
     });
+    const { rich, ...action } = renderPlayerInput(input, scripts,
+      { ...macroContext(s, persona, input, i), user: floor.player ?? s.player }, depth + 1, s.richDisplayEnabled);
     depth += floorMessages(floor);
     const candidates = candidatesOf(floor).map((c, index) => ({ index, harness: c.harness,
       ...(c.imported && { imported: true }), ...writerMetadata(c),
@@ -3294,10 +3320,16 @@ function floorItems(s: Story, scripts: RegexScript[], persona: string, books: Lo
       ...(memorySummary === undefined ? {} : { memorySummary }),
       ...(matchedLoreCount === undefined ? {} : { matchedLoreCount }),
       ...(durationMs === undefined ? {} : { durationMs }) };
-    budget -= jsonBytes(item) + (floors.length ? 1 : 0);
-    if (budget < 0 && floors.length) break;
-    if (display.hasRichBlocks) hasRich = true;
-    floors.unshift(item);
+    // Optional display data must never crowd a saved message out of the IPC page.
+    const room: number = budget - jsonBytes(item) - (floors.length ? 1 : 0);
+    if (room < 0 && floors.length) break;
+    const extra = jsonBytes(action) - 1;
+    const decorateInput = extra > 1 && extra <= room;
+    budget = room - (decorateInput ? extra : 0);
+    if (display.hasRichBlocks || rich) hasRich = true;
+    const row = { ...item, ...(decorateInput && action) };
+    if (decorateInput) decoratedFloors.add(row);
+    floors.unshift(row);
   }
   return { floors, hasRich };
 }
@@ -3308,12 +3340,12 @@ function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbS
   const { customTemplateJson, ...tableDbConfig } = s.tableDbConfig;
   const { preset, persona, books, globalRegex } = resources(s, data);
   const scripts = resolveRegexScripts(globalRegex, preset, s.card);
-  const opening = renderOpening(s, persona, books);
+  const opening = renderOpening(s, persona, books, characterVariables(s, data));
   const openingDisplay = renderDisplayText(opening, scripts, macroContext(s, persona, undefined, 0), {
     richDisplay: s.richDisplayEnabled, depth: s.floors.reduce((n, f) => n + floorMessages(f), 0),
     supplyStatusPlaceholder: false, unknownTagMode: s.unknownTagMode,
   });
-  const { floors, hasRich } = floorItems(s, scripts, persona, books, s.floors.length);
+  const { floors, hasRich } = floorItems(s, scripts, persona, books, s.floors.length, data);
   const hasRichDisplay = !!openingDisplay.hasRichBlocks || hasRich;
   const { card } = s;
   const embedded = card.embeddedLorebook;

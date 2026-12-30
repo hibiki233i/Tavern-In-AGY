@@ -175,7 +175,14 @@ export function applyRegexScripts(
     const regex = parseStRegex(patternStr);
     if (!regex) continue;
 
-    const rawReplace = script.replaceString ?? '';
+    let rawReplace = script.replaceString ?? '';
+    // In widget JavaScript, $$ may be a helper and $& may be a nested JS replacement.
+    // Escape both for the legacy pass below, without changing surrounding HTML or prose.
+    const widgetTemplate = /<script\b/i.test(rawReplace);
+    if (widgetTemplate) {
+      rawReplace = rawReplace.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, block =>
+        block.replace(/\$\$|\$&/g, token => token === '$$' ? '$$$$' : '$$&'));
+    }
     const trimStrings = script.trimStrings;
 
     if (needsAnchor && /StatusPlaceHolderImpl/i.test(patternStr) &&
@@ -233,6 +240,7 @@ export function applyRegexScripts(
               return tok;
             }
             if (numRef !== undefined) {
+              if (widgetTemplate && numRef === '0') return trimmedMatch;
               const idx = Number(numRef) - 1;
               if (idx >= 0 && idx < groups.length) {
                 return groups[idx] ?? '';
@@ -528,7 +536,7 @@ function isLightweightInlineStyleOnly(html: string): boolean {
   const styleBlocks = html.match(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi);
   if (!styleBlocks || styleBlocks.length === 0) return false;
   for (const block of styleBlocks) {
-    if (block.length > 350) return false;
+    if (block.length > 2500) return false;
     const inner = block.replace(/^<style\b[^>]*>|<\/style\s*>$/gi, '');
     if (/@import|javascript:|expression\s*\(/i.test(inner)) return false;
     // Reject global page-level or bare element selectors that could leak into the host reader UI
@@ -574,24 +582,98 @@ function needsSandboxWidget(html: string): boolean {
   return false;
 }
 
+function decodeBasicHtmlEntities(text: string): string {
+  return text
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#(\d+);/g, (m, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : m;
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (m, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : m;
+    })
+    .replace(/&amp;/gi, '&');
+}
+
 function extractHtmlTitle(html: string): string | undefined {
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  if (titleMatch?.[1]?.trim()) return titleMatch[1].trim();
+  if (titleMatch?.[1]?.trim()) return decodeBasicHtmlEntities(titleMatch[1].trim());
   const sumMatch = html.match(/<summary[^>]*>([\s\S]*?)<\/summary>/i);
   if (sumMatch?.[1]?.trim()) {
-    return sumMatch[1].replace(/<[^>]+>/g, '').trim().slice(0, 40);
+    return decodeBasicHtmlEntities(sumMatch[1].replace(/<[^>]+>/g, '').trim()).slice(0, 40);
   }
   return undefined;
 }
 
-function hasUnclosedContainerTag(fragment: string): boolean {
-  const tags = ['div', 'section', 'article', 'aside', 'blockquote', 'style', 'table'];
-  for (const tag of tags) {
-    const opens = (fragment.match(new RegExp(`<${tag}\\b[^>]*>`, 'gi')) ?? []).length;
-    const closes = (fragment.match(new RegExp(`<\\/${tag}>`, 'gi')) ?? []).length;
-    if (opens > closes) return true;
+const VOID_TAGS = new Set('area base br col embed hr img input link meta param source track wbr'.split(' '));
+const WIDGET_CONTAINER = /^(?:div|section|aside|article|table|nav|header|footer|blockquote|details|svg|form|main|p|ul|ol|pre|figure|textarea)$/;
+
+// 只记录原文边界。按空行拆完再拼会改变脚本模板字符串、pre 和 textarea 的内容。
+function scanWidgetMarkup(html: string, findProse = false, ranges?: Array<[number, number]>) {
+  const tags = /<!--|<(\/?)([a-z][\w:-]*)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
+  const stack: string[] = [];
+  let styled = false;
+  let visible = false;
+  let boundary = -1;
+  let match: RegExpExecArray | null;
+  let start = 0;
+  while ((match = tags.exec(html))) {
+    if (!stack.length) start = match.index;
+    if (match[0] === '<!--') {
+      const end = html.indexOf('-->', tags.lastIndex);
+      if (end < 0) { ranges?.push([start, html.length]); return { open: true, boundary: -1 }; }
+      tags.lastIndex = end + 3;
+      if (!stack.length) ranges?.push([start, tags.lastIndex]);
+      continue;
+    }
+    const tag = match[2].toLowerCase();
+    if (match[1]) {
+      const index = stack.lastIndexOf(tag);
+      if (index < 0) continue;
+      stack.length = index;
+    } else if (tag === 'script' || tag === 'style' || tag === 'textarea' || tag === 'title') {
+      // 原始文本中的 HTML 字符串不参与嵌套判断。后置脚本仍需与它操作的 DOM 共用 iframe。
+      if (tag === 'style' && boundary >= 0) break;
+      if (tag === 'script') boundary = -1;
+      if (tag === 'style') styled = true;
+      if (tag === 'textarea') visible = true;
+      const close = new RegExp('</' + tag + '\\s*>', 'ig');
+      close.lastIndex = tags.lastIndex;
+      if (!close.exec(html)) { ranges?.push([start, html.length]); return { open: true, boundary: -1 }; }
+      tags.lastIndex = close.lastIndex;
+    } else if (!VOID_TAGS.has(tag) && !match[0].endsWith('/>')) {
+      if (WIDGET_CONTAINER.test(tag)) visible = true;
+      if (STANDARD_HTML_TAGS.has(tag) || tag.includes('-')) stack.push(tag);
+      continue;
+    }
+    if (!stack.length) ranges?.push([start, tags.lastIndex]);
+    if (findProse && styled && visible && !stack.length && boundary < 0) {
+      const gap = /[ \t]*\r?\n[ \t]*\r?\n\s*(?=[^\s<])/y;
+      gap.lastIndex = tags.lastIndex;
+      if (gap.test(html)) boundary = tags.lastIndex;
+    }
   }
-  return false;
+  if (stack.length) ranges?.push([start, html.length]);
+  return { open: stack.length > 0, boundary };
+}
+
+function hasUnclosedContainerTag(fragment: string): boolean {
+  return scanWidgetMarkup(fragment).open;
+}
+
+function splitTrailingProseFromWidget(htmlPart: string): { widgetHtml: string; trailing: string } {
+  if (!/<style\b/i.test(htmlPart) || /(?:<!doctype\s+html|<html\b)/i.test(htmlPart)) {
+    return { widgetHtml: htmlPart, trailing: '' };
+  }
+  const { boundary } = scanWidgetMarkup(htmlPart, true);
+  return boundary < 0
+    ? { widgetHtml: htmlPart, trailing: '' }
+    : { widgetHtml: htmlPart.slice(0, boundary), trailing: htmlPart.slice(boundary).trimStart() };
 }
 
 function looksLikeHtmlFenceBody(body: string): boolean {
@@ -768,39 +850,70 @@ export function splitFloorSegments(input: string): FloorSegment[] {
   return segments;
 }
 
+const INLINE_STYLED_HTML_RE = /<(?:span|img|font|mark|ruby)\b[^>]+>/i;
+
+// Split only at top-level gaps and keep a standalone stylesheet with its following markup.
+function markupParts(text: string, separator: RegExp): string[] {
+  const ranges: Array<[number, number]> = [];
+  scanWidgetMarkup(text, false, ranges);
+  const parts: string[] = [];
+  let start = 0, range = 0;
+  for (const gap of text.matchAll(separator)) {
+    while (range < ranges.length && ranges[range][1] <= gap.index) range++;
+    if (range < ranges.length && ranges[range][0] < gap.index) continue;
+    const part = text.slice(start, gap.index);
+    if (/<\/style\s*>\s*$/i.test(part) && /^\s*</.test(text.slice(gap.index))) continue;
+    if (part.trim()) parts.push(part);
+    start = gap.index + gap[0].length;
+  }
+  if (text.slice(start).trim()) parts.push(text.slice(start));
+  return parts;
+}
+
+function pushInlineHtmlOrText(segments: FloorSegment[], para: string): void {
+  if (!INLINE_STYLED_HTML_RE.test(para)) {
+    segments.push({ kind: 'text', content: para });
+    return;
+  }
+  const lines = markupParts(para, /\r?\n/g);
+  const textLines: string[] = [];
+  const flushLines = () => {
+    if (textLines.length > 0) {
+      segments.push({ kind: 'text', content: textLines.join('\n') });
+      textLines.length = 0;
+    }
+  };
+  for (const line of lines) {
+    if (INLINE_STYLED_HTML_RE.test(line)) {
+      flushLines();
+      const sanitized = sanitizeStaticHtml(line.trim());
+      if (sanitized) segments.push({ kind: 'html', html: sanitized });
+    } else if (line.trim()) {
+      textLines.push(line);
+    }
+  }
+  flushLines();
+}
+
 function pushTextOrHtml(segments: FloorSegment[], chunk: string): void {
-  if (needsSandboxWidget(chunk)) {
+  while (needsSandboxWidget(chunk)) {
     // Preserve leading plain prose before the first styled/interactive HTML block so prose stays Warm Ink Serif
     const firstHtmlTag = chunk.search(/<(?:!doctype|html|style|script|div|section|aside|article|table|nav|header|footer|blockquote)\b/i);
     if (firstHtmlTag > 0) {
       const leading = chunk.slice(0, firstHtmlTag).trim();
-      const htmlPart = chunk.slice(firstHtmlTag).trim();
-      if (leading) {
-        segments.push({ kind: 'text', content: leading });
-      }
-      if (htmlPart) {
-        segments.push({ kind: 'widget', html: htmlPart, title: extractHtmlTitle(htmlPart) });
-      }
-      return;
+      if (leading) pushTextOrHtml(segments, leading);
+      chunk = chunk.slice(firstHtmlTag).trim();
     }
-    segments.push({ kind: 'widget', html: chunk, title: extractHtmlTitle(chunk) });
-    return;
+    const { widgetHtml, trailing } = splitTrailingProseFromWidget(chunk);
+    segments.push({ kind: 'widget', html: widgetHtml, title: extractHtmlTitle(widgetHtml) });
+    if (!trailing) return;
+    chunk = trailing;
   }
-  // If chunk contains inline lightweight HTML wrapper tags like <div style=...> or <table>,
-  // split on blank lines (preserving multi-line open HTML containers) so surrounding plain prose
-  // paragraphs stay `kind: 'text'` and keep Warm Ink Serif Markdown rendering.
-  if (/<(div|section|blockquote|table|aside|article|figure|hr|style)\b/i.test(chunk)) {
-    const rawParas = chunk.split(/\n{2,}/);
-    const mergedParas: string[] = [];
-    for (const p of rawParas) {
-      const trimmed = p.trim();
-      if (!trimmed) continue;
-      if (mergedParas.length > 0 && hasUnclosedContainerTag(mergedParas[mergedParas.length - 1])) {
-        mergedParas[mergedParas.length - 1] += `\n\n${trimmed}`;
-      } else {
-        mergedParas.push(trimmed);
-      }
-    }
+  // If chunk contains inline lightweight HTML wrapper tags like <div style=...>, <table>, or inline
+  // styled beautifier tags (<span style=...>, <img src=...>, <font color=...>), split on blank lines
+  // (preserving multi-line open HTML containers) so surrounding plain prose stays `kind: 'text'`.
+  if (/<(div|section|blockquote|table|aside|article|figure|hr|style)\b/i.test(chunk) || INLINE_STYLED_HTML_RE.test(chunk)) {
+    const mergedParas = markupParts(chunk, /\r?\n[ \t]*\r?\n/g).map(p => p.trim());
     let textBuf: string[] = [];
     const flushText = () => {
       if (textBuf.length > 0) {
@@ -812,6 +925,9 @@ function pushTextOrHtml(segments: FloorSegment[], chunk: string): void {
       if (/<(div|section|blockquote|table|aside|article|figure|hr|style)\b/i.test(para)) {
         flushText();
         segments.push({ kind: 'html', html: sanitizeStaticHtml(para) });
+      } else if (INLINE_STYLED_HTML_RE.test(para)) {
+        flushText();
+        pushInlineHtmlOrText(segments, para);
       } else {
         textBuf.push(para);
       }
