@@ -126,7 +126,7 @@ export type BackgroundJob = {
   directorMode: DirectorMode; harness: Harness; directorHarness?: Harness; directorThread: string; directorTurnId?: string;
   writerThread?: string; writerTurnId?: string; writerTaskName?: string; handoffFile?: string; outputFile?: string;
   startedAt: number; stopping?: boolean; blockedReason?: 'approval'; targetOrdinal?: number; sheetUids?: string[];
-  inputHash?: string; taskId?: number; presetId?: string;
+  inputHash?: string; loreIndexDigest?: string; taskId?: number; presetId?: string;
   /** An image job: what the picture is for, and the inbox name its agent was told to write. */
   imageTarget?: ImageTarget; imageBase?: string;
   /** A Tavern Helper generate() call: the script's own request id, echoed back with the result. */

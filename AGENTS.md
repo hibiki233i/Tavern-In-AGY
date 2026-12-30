@@ -43,6 +43,8 @@ git log --left-right --oneline main...origin/main
 
 ## 同步记录
 
+- Host v0.12.0（基于 694d269，从 e35629e..33ec2e6 选取 dcf95ea、d2d8767、ba4f7aa 等的相关改动）在请求副本里按当前开场或上一楼激活的候选解析编号，清理菜单和重复摘要，保留原始楼层。写手与 QRF 在 composer.ts 共用近期六轮与当前行动的扫描路径。普通命中不再受导入的 token_budget 截断，保留 TableDB 独立预算、写手和规划任务 256 KiB 限制。QRF 收到完整普通命中项及最多 150 条、8000 字符的索引，可用 `<lore>` 临时补入最多 6 条未命中设定。后台任务与待用提纲只保存索引摘要和编号，索引变化时跳过旧点名，重抽不借用下一轮规划。复审 v0.11.9 后补齐旧卡变量读取、面板连续写入和独立按钮渲染。验证见 tests/story-input.test.ts、tests/lorebook-engine.test.ts、tests/codexhost.test.ts 和 tests/host-browser.mjs。干净环境通过 709 项单测与集成测试、22 项 Chrome 用例、AGY 与 Host 构建、安装包检查。用构建后的模块复测 5 项卡库及 10 项移植用例。未在真实宿主或联网模型上生成。AGY 版本保持 v0.10.0，未合并 upstream/main 或安装。
+
 - Host v0.11.9（基于 79b39cf，从 e35629e..33ec2e6 选取 be916ca、1b3dd94、11f708a、f873a3a 等的相关改动）兼容卡片和预设的助手脚本别名与嵌套开关，按 cardId 共享角色变量覆盖，显式清空后重启仍为空。EJS 和获得助手授权的面板可读卡片默认变量。阅读器保留美化块内缩进、拆分后续正文、解码标题，已保存楼层的玩家输入支持 placement=1 展示正则。玩家面板限静态沙箱，超出通信预算时回退原文。验证见 tests/frontend-beautifier-compat.test.ts、tests/preset-parser.test.ts、tests/codexhost.test.ts 和 tests/host-browser.mjs，覆盖无常驻脚本的变量读写和窄屏玩家面板。AGY 保持 v0.10.0，未合并上游或安装。
 
 - Host v0.11.8（基于 7bc5241）在保持模型输入/输出（`PROMPT_LIMIT`/`REPLY_LIMIT` 256 KiB、卡片核心文本与预设 `prompts` 512 KiB）与宿主 `IPC_LIMIT`（2 MiB）不变的前提下，放宽非提示词体积上限：单段美化 HTML/widget（`boundedSegments`）`128 KiB → 1 MiB`（修复大型美化表单/状态栏被降级为源码文本）、初始视图快照 `VIEW_LIMIT` `1 → 1.5 MiB`、卡片助手脚本 `256 KiB → 2 MiB`、全局助手脚本单条 `128 → 512 KiB` / 累计 `512 KiB → 1 MiB`、正则 `replaceString` `32 → 512 KiB` / 单次导入与累计 `512 KiB → 1 MiB`、预设总记录与上传 `2 → 8 MiB`、`card_png` `12 → 32 MiB`、头像/`IMAGE_LIMIT` `8 → 16 MiB`、聊天/存档导入 `CHAT_LIMIT` `6 → 16 MiB`、EJS 沙箱内存 `16 → 32 MiB`、`helper.ejs` 模板 `256 KiB → 1 MiB`、消息变量与助手变量总量 `1 → 4 MiB`。验证入口为 `tests/codexhost.test.ts`。AGY 保持 v0.10.0，本次未合并 upstream/main。

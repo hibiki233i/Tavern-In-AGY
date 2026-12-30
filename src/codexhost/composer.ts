@@ -1,4 +1,7 @@
-import { renderTag, templateInjections, templateBooks, initialVariables, promptEntry } from './prompt-template.js';
+import { createHash } from 'node:crypto';
+import { cleanAssistantHistory, withSelectedAction } from '../core/story-input.js';
+import { buildPlannerLoreIndex, PLANNER_LORE_MAX_PROMOTIONS } from '../core/plot-planner.js';
+import { renderTag, ordinaryLore, templateInjections, templateBooks, initialVariables, promptEntry } from './prompt-template.js';
 import { buildBopomofoFilterHint, filterSensitiveWordsToBopomofo } from '../core/bopomofo-filter.js';
 import { buildPromptPaddingBlock } from '../core/prompt-padding.js';
 import { scanLorebooks } from '../core/lorebook-engine.js';
@@ -7,7 +10,7 @@ import { applyMvuUpdates, extractInitVarFromLorebooks, extractInitVarFromText,
   findMvuBlocks, mergeInitVarDefaults } from '../core/mvu-engine.js';
 import { compilePreset, compareInChatDepthBlocks } from '../core/preset-parser.js';
 import { applyRegexScripts, closeDanglingCotTags, foldUnknownCustomTags, resolveRegexScripts,
-  sanitizeStaticHtml, splitFloorSegments, type FloorSegment } from '../core/regex-engine.js';
+  sanitizeStaticHtml, splitFloorSegments, stripInitVarBlocks, type FloorSegment } from '../core/regex-engine.js';
 import { blankSpans, findProtectedSpans, removeSpans, type TextSpan } from '../core/text-ranges.js';
 import type { Lorebook, LorebookEntry, RegexScript } from '../core/types.js';
 import { getEffectiveDbBoundaryOrdinal, hasAnyDbDataRows } from '../core/table-db-engine.js';
@@ -114,7 +117,7 @@ export function macroContext(s: Story, persona: string, input?: string, turn = s
 
 function openingResult(s: Story, persona: string, books: Lorebook[], character?: Record<string, unknown>) {
   const raw = greeting(s.card, s.greetingIndex);
-  let narrative = removeSpans(raw, findMvuBlocks(raw)).replace(/<initvar>[\s\S]*?<\/initvar>/gi, '');
+  let narrative = stripInitVarBlocks(removeSpans(raw, findMvuBlocks(raw)));
   const ejsEvaluated = s.ejsEnabled && hasEjsTemplate(narrative) && isHostEjsLoaded();
   const statData = ejsEvaluated ? structuredClone(s.initState) : s.initState;
   const vars = { ...s.chatVariables };
@@ -154,14 +157,33 @@ const partRole = (role: unknown): PromptPart['role'] => role === 'user' || role 
 // fillHistory: without the memory plugin, take as many full floors as fit instead of the last 16.
 // Only for a writer that starts fresh each turn; a bound thread already holds every earlier prompt.
 // byteLimit: room left for this prompt when role instructions share its task file.
-export function composePrompt(s: Story, input: string, library: Library,
-  options: MemoryContext & { historyFloors?: Floor[]; baseState?: Record<string, unknown>;
-    fillHistory?: boolean; byteLimit?: number } = {}) {
+type PromptOptions = MemoryContext & { historyFloors?: Floor[]; baseState?: Record<string, unknown>;
+  fillHistory?: boolean; byteLimit?: number };
+
+const LORE_SCAN_TURNS = 6;
+
+// Both planning and writing resolve choices against the original preceding reply,
+// then remove unselected menus from prompt copies only. Keep original indices for depth.
+function prepareTurn(s: Story, input: string, library: Library, options: PromptOptions) {
   if (typeof input !== 'string' || !input.trim()) throw Error('请先输入行动。');
   const { card, player } = s;
-  const floors = options.historyFloors ?? s.floors;
+  const source = options.historyFloors ?? s.floors;
   const { preset, books, persona, globalRegex } = resources(s, library);
+  const character = characterVariables(s, library);
+  const initial = openingResult(s, persona, books, character);
+  const opening = cleanAssistantHistory(initial.opening);
+  const window = s.memoryEnabled ? s.recentFullFloors : options.fillHistory ? source.length : s.historyFloors;
+  const floors = source.slice();
+  const start = Math.max(0, floors.length - Math.max(256, window + (s.memoryEnabled ? s.summaryFloors : 0)));
+  for (let i = start; i < floors.length; i++) {
+    const f = source[i];
+    const choice = withSelectedAction(f.input, source[i - 1]?.text ?? initial.opening);
+    const text = cleanAssistantHistory(f.text);
+    if (text !== f.text || choice !== f.input) floors[i] = { ...f, input: choice, text };
+  }
+  input = withSelectedAction(input.trim(), source.at(-1)?.text ?? initial.opening);
   const ctx = macroContext({ ...s, floors }, persona, input);
+  if (!floors.length) ctx.lastCharMessage = opening;
   const active = activeBooks(s, books, options);
   const templates = s.ejsEnabled ? templateBooks(active) : active;
   const defaults = s.ejsEnabled ? initialVariables(templates) : {};
@@ -170,9 +192,6 @@ export function composePrompt(s: Story, input: string, library: Library,
   const ejsVars = { ...s.chatVariables };
   ctx.vars = ejsVars;
   ctx.statData = ejsStatData;
-  const character = characterVariables(s, library);
-  const initial = openingResult(s, persona, books, character);
-  const opening = initial.opening;
   let ejsEvaluated = initial.ejsEvaluated;
   // Only authored settings go through this path. History and action are data.
   const messages: PromptPart[] = [
@@ -191,19 +210,18 @@ export function composePrompt(s: Story, input: string, library: Library,
   const scripts = resolveRegexScripts(globalRegex, preset, card);
   const filter = (text: string, placement: number, depth: number) =>
     applyRegexScripts(text, scripts, { placement, depth, target: 'prompt', macroCtx: ctx });
-  const window = s.memoryEnabled ? s.recentFullFloors : options.fillHistory ? floors.length : s.historyFloors;
-  const recent = window ? floors.slice(-window) : [];
-  const boundary = floors.length - recent.length;
+  const recent = floors.slice(-Math.max(window, LORE_SCAN_TURNS));
+  const boundary = Math.max(0, floors.length - window);
   const limit = Math.min(PROMPT_LIMIT, options.byteLimit ?? PROMPT_LIMIT);
   // One entry per floor: a summary line, or the floor's messages. Trimming drops whole floors.
   const history: string[][] = [];
   // A summary line stands for its floor's messages when in-chat depth is counted.
   const summaryWeights: number[] = [];
   if (s.memoryEnabled) {
-    const covered = takeover ? getEffectiveDbBoundaryOrdinal(options.tableDbState) - Number(!!opening.trim()) : 0;
+    const covered = takeover ? getEffectiveDbBoundaryOrdinal(options.tableDbState) - Number(!!initial.opening.trim()) : 0;
     for (let i = Math.max(0, covered, boundary - s.summaryFloors); i < boundary; i++) {
       const f = floors[i];
-      const summary = f.memorySummary || [...f.text.slice(0, 360)].slice(0, 180).join('');
+      const summary = cleanAssistantHistory(f.memorySummary ?? '') || [...f.text.slice(0, 360)].slice(0, 180).join('');
       history.push([`[第 ${i + 1} 楼摘要] ${summary}`]);
       summaryWeights.push(1 + Number(!!f.input));
     }
@@ -219,23 +237,83 @@ export function composePrompt(s: Story, input: string, library: Library,
     const reply = card.name + '：' + filter(f.text, 2, ++depth);
     recentEntries.unshift(f.input ? [(f.player ?? player) + '：' + filter(f.input, 1, ++depth), reply] : [reply]);
   }
-  history.push(...recentEntries);
+  if (window) history.push(...recentEntries.slice(-window));
   const action = filter(input, 1, 0);
-  if (!floors.length) ctx.lastCharMessage = opening;
   const names = new Map(active.map(b => [b.id, b.name]));
   // SillyTavern reads no per-book recursion flag (recursive_scanning exists only in its card spec
   // types): recursion and whole-word matching are global settings, both on by default.
   const scan = scanLorebooks(templates.map(b => ({ ...b, recursiveScanning: s.loreRecursion,
     entries: s.ejsEnabled ? b.entries.filter(promptEntry) : b.entries })), {
-    recentMessages: [opening, ...history.map(entry => entry.join('\n')), action], currentTurn: floors.length + 1,
+    recentMessages: [...(floors.length < LORE_SCAN_TURNS ? [opening] : []),
+      ...recentEntries.slice(-LORE_SCAN_TURNS).flat(), action], currentTurn: floors.length + 1,
     cooldownTurns: 0, injectedLorebookTurns: {}, matchWholeWords: s.loreWholeWords,
   });
   const hits = [...scan.constantBefore, ...scan.constantAfter, ...scan.triggered];
+  return { ctx, floors, opening, action, templates, hits, names, preset, persona, takeover, history,
+    summaryWeights, summaries, limit, renderEjs, expand, evaluated: () => ejsEvaluated };
+}
+
+// An index code is local to the exact enabled entries shown to this planner. Rebuilding
+// the digest prevents reordering, editing or unbinding a shared book from retargeting it.
+function plannerLore(turn: ReturnType<typeof prepareTurn>) {
+  const books = turn.templates.filter(b => b.id !== '__tavern_tabledb__' && b.id !== '__tavern_ruby__')
+    .map(b => ({ ...b, entries: b.entries.filter(ordinaryLore) }));
+  const index = buildPlannerLoreIndex(books);
+  const hash = createHash('sha256').update(JSON.stringify([turn.action, turn.floors.length]));
+  for (const [id, item] of index.entries) hash.update(JSON.stringify([id, item.bookId, item.entry]));
+  return { ...index, digest: hash.digest('hex') };
+}
+
+export function planningContext(s: Story, input: string, library: Library, options: MemoryContext) {
+  const turn = prepareTurn(s, input, library, options);
+  const index = plannerLore(turn);
+  const codes = new Map([...index.entries].map(([id, item]) => [item.entry, id]));
+  // Matches beyond the title index cap still contribute their entire bodies.
+  const blocks: string[] = [];
+  let bytes = 0;
+  for (const { bookId, entry } of turn.hits) {
+    if (bookId === '__tavern_tabledb__' || bookId === '__tavern_ruby__' || !ordinaryLore(entry)) continue;
+    const id = codes.get(entry);
+    const block = `### ${id ? id + ' ' : ''}${entry.comment.trim() || '未命名词条'}\n${turn.expand(entry.content)}`;
+    bytes += Buffer.byteLength(block) + (blocks.length ? 2 : 0);
+    if (bytes > PROMPT_LIMIT) throw Error('QRF 命中世界书超过 256 KiB，请精简设定或停用部分词条。');
+    blocks.push(block);
+  }
+  const matchedLoreText = blocks.join('\n\n');
+  return { floors: turn.floors, opening: turn.opening, input: turn.action, matchedLoreText,
+    loreIndexText: index.indexText, loreIndexDigest: index.digest };
+}
+
+export function composePrompt(s: Story, input: string, library: Library, options: PromptOptions = {}) {
+  const { card, player } = s;
+  const turn = prepareTurn(s, input, library, options);
+  const { ctx, floors, opening, action, hits, names, preset, persona, takeover, history,
+    summaryWeights, limit, renderEjs, expand } = turn;
+  let { summaries } = turn;
+  const plan = options.plotPlan;
+  const promoted: typeof hits = [];
+  if (plan?.loreIndexDigest && plan.promotedLoreCodes?.length) {
+    const index = plannerLore(turn);
+    if (index.digest === plan.loreIndexDigest) {
+      const seen = new Set(hits.map(hit => hit.entryKey));
+      for (const code of plan.promotedLoreCodes) {
+        const item = index.entries.get(code);
+        if (!item || seen.has(item.entryKey)) continue;
+        seen.add(item.entryKey);
+        promoted.push(item);
+        if (promoted.length >= PLANNER_LORE_MAX_PROMOTIONS) break;
+      }
+    }
+  }
   type Place = NonNullable<LorebookEntry['stPosition']> | LorebookEntry['position'];
   const place = (entry: LorebookEntry): Place => entry.stPosition ?? entry.position;
   const matchedLore = hits.map(({ bookId, entry }) => ({
     bookName: names.get(bookId)!, comment: entry.comment, position: place(entry),
   }));
+  // Explicit QRF requests are temporary context, independent of preset World Info
+  // slots and outlets. Normal matches keep their original locations and are not repeated.
+  for (const { bookId, entry } of promoted)
+    matchedLore.push({ bookName: names.get(bookId)!, comment: entry.comment, position: 'in_chat' });
   const injections = s.ejsEnabled ? templateInjections(hits.map(x => x.entry), expand) : null;
   const placed = (where: Place) => hits.filter(x => (!injections || injections.ordinary.has(x.entry)) && place(x.entry) === where)
     .sort((a, b) => a.entry.order - b.entry.order).map(x => x.entry);
@@ -277,6 +355,8 @@ export function composePrompt(s: Story, input: string, library: Library,
   const tailParts: PromptPart[] = [
     sys('【当前状态】'), sys(JSON.stringify(ctx.statData)),
     sys(s.authorsNoteDepth === null ? noteText : ''),
+    ...(promoted.length ? [sys('【本轮补充世界书（QRF）】\n' +
+      promoted.map(({ entry }) => expand(entry.content)).join('\n'))] : []),
     sys(options.plotPlan?.planText.trim() ? '【本轮剧情细纲（QRF）】\n' + options.plotPlan.planText.trim() : ''),
     sys('【玩家行动】'), { role: 'user', content: player + '：' + action },
     ...blocks.filter(b => b.depth <= 0).map(b => ({ role: partRole(b.role), content: b.text })),
@@ -340,8 +420,10 @@ export function composePrompt(s: Story, input: string, library: Library,
     const bytes = Buffer.byteLength(prompt);
     if (bytes <= limit) {
       return { prompt, parts, bytes, truncatedFloors: floors.length - history.length,
-        matchedLore, presetName: preset?.name ?? null, ejsEvaluated, filteredHitCount, paddingApplied: !!padding };
+        matchedLore, presetName: preset?.name ?? null, ejsEvaluated: turn.evaluated(), filteredHitCount, paddingApplied: !!padding };
     }
+    if (!history.length && matchedLore.length)
+      throw Error('本轮设定、命中世界书、输入与角色指令合计超过 256 KiB，请精简设定或停用部分词条。');
     if (!history.length) throw Error(limit < PROMPT_LIMIT
       ? '角色指令与本轮任务合计超过 256 KiB，请精简。' : '本轮设定和输入超过 256 KiB，请精简。');
     history.shift();

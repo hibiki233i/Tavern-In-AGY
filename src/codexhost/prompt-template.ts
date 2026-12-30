@@ -49,6 +49,10 @@ export function promptEntry(entry: LorebookEntry) {
   return !renderTag.test(entry.comment.trim()) && !initialTag.test(entry.comment.trim());
 }
 
+export function ordinaryLore(entry: LorebookEntry) {
+  return promptEntry(entry) && !parseDirective(entry.comment);
+}
+
 function parseDirective(raw: string): Directive | undefined {
   const title = raw.trim();
   const tag = /^\[GENERATE:(?:(\d+):)?(BEFORE|AFTER)\]/i.exec(title);

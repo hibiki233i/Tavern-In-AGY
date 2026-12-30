@@ -28,7 +28,7 @@ import { parsePresetJson } from '../core/preset-parser.js';
 import { parseRegexImportJson } from '../core/regex-parser.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
 import { initialVariables, templateBooks } from './prompt-template.js';
-import { composePrompt, promptFromParts, ensureHostEjsLoaded, hasEjsInStory, macroContext, displayTemplates, renderDisplayText, renderPlayerInput, renderOpening, resolveInitState,
+import { composePrompt, planningContext, promptFromParts, ensureHostEjsLoaded, hasEjsInStory, macroContext, displayTemplates, renderDisplayText, renderPlayerInput, renderOpening, resolveInitState,
   isHostEjsLoaded, renderHostEjs, tableTakesOver, VIEW_LIMIT, viewError } from './composer.js';
 import { activateCandidate, byId, candidatesOf, characterVariables, checkSize, harnesses, readLibrary, readStories,
   MODEL_OPTION, resources, storeCard, storyDefaults, THREAD_ID, writeJson, writerMetadata,
@@ -43,7 +43,7 @@ import { applyMessageOp, chatParts, chatVariablesFrom, generationTask, helperAcc
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
   readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
-export const HOST_VERSION = '0.11.9';
+export const HOST_VERSION = '0.12.0';
 function hostVersions() {
   try {
     const { version } = JSON.parse(readFileSync(new URL('./manifest.json', import.meta.url), 'utf8'));
@@ -298,7 +298,7 @@ function privateDir(path: string) {
   chmodSync(path, 0o700);
 }
 type Directed = Pending | BackgroundJob;
-type BackgroundMeta = Pick<BackgroundJob, 'targetOrdinal' | 'sheetUids' | 'inputHash' | 'taskId' | 'presetId' |
+type BackgroundMeta = Pick<BackgroundJob, 'targetOrdinal' | 'sheetUids' | 'inputHash' | 'loreIndexDigest' | 'taskId' | 'presetId' |
   'imageTarget' | 'imageBase' | 'helperRequest' | 'helperClaimHash'>;
 // An image job skips the analyzer's role and model and is delegated to the chosen image harness.
 type Delegate = { harness: Harness; model?: string; thinking?: string };
@@ -537,8 +537,8 @@ function helperView(s: Story, data: Library, preset: Preset | null) {
   const activeHelperScripts = [];
   // Cards can read their own defaults on the first line of a widget, before helper.chunk
   // arrives. Reserve space in the existing inline budget, only for bridged stories.
-  const helperCharacter = s.card.tavernHelperVariables && { value: variables.character,
-    version: variableVersion('character', s.cardId, variables.character) };
+  const helperCharacter = (s.card.tavernHelperVariables || data.helperVariables?.character?.[s.cardId]) &&
+    { value: variables.character, version: variableVersion('character', s.cardId, variables.character) };
   let budget = 256 * 1024 - 2 - (helperCharacter ? jsonBytes(helperCharacter) + 20 : 0);
   for (const { id, name, source, content } of active) {
     const item = { id, name, source, content };
@@ -1232,7 +1232,7 @@ export class Studio {
     const plan = s.pendingPlotPlan;
     return { tableDbState: s.tableDbConfig.enabled ? this.table(s) : null,
       rubyLorebook: s.analyzerSettings.enabled ? this.archive(s).chatLorebook : null,
-      plotPlan: s.plotPlannerConfig.enabled && plan && input && plan.inputHash === addons.hashText(input.trim()) ? plan : null };
+      plotPlan: s.plotPlannerConfig.enabled && plan?.storyKey === s.id && input && plan.inputHash === addons.hashText(input.trim()) ? plan : null };
   }
   async ensureEjsForStory(s: Story) {
     if (s.ejsEnabled && !isHostEjsLoaded() && hasEjsInStory(s, this.data, this.memory(s))) await this.ensureEjs();
@@ -1380,6 +1380,7 @@ export class Studio {
       if (s.floors.length) throw Error('已有楼层，不能切换开场白。');
       if (!Number.isInteger(p.greetingIndex) || p.greetingIndex < 0 ||
           p.greetingIndex > (s.card.alternateGreetings?.length ?? 0)) throw Error('开场白序号无效。');
+      if (s.greetingIndex !== p.greetingIndex) delete next.pendingPlotPlan;
       next.greetingIndex = p.greetingIndex;
     }
     return next;
@@ -1485,7 +1486,7 @@ export class Studio {
       // Legacy callers may initialize an empty group, never overwrite an existing value.
       if (p.baseline !== undefined || Object.keys(old).length) checkBaseline(p, variableVersion(scope, id, old));
       if (scope === 'character') {
-        for (const run of this.stories) if (run.cardId === id && run.ejsEnabled)
+        for (const run of this.stories) if (run.cardId === id && (run.ejsEnabled || bridged(run)))
           this.checkInitialView(run, { ...this.data, helperVariables });
       }
       this.updateLibrary({ helperVariables });
@@ -2215,7 +2216,8 @@ export class Studio {
     budget: { fillHistory?: boolean; byteLimit?: number } = {}, override?: unknown) {
     const historyFloors = retry ? s.floors.slice(0, -1) : s.floors;
     await this.ensureEjsForStory(s);
-    const memory = this.memory(s, input);
+    // A pending plan belongs to the next action, including when a reroll repeats its text.
+    const memory = this.memory(s, retry ? undefined : input);
     const composed = composePrompt(s, input, this.data, {
       ...memory, ...budget, historyFloors, baseState: historyFloors.at(-1)?.state ?? s.initState,
     });
@@ -2512,10 +2514,15 @@ export class Studio {
   async planStart(p: Revision & { input: string }) {
     const run = rpcRunner(this.run), s = this.idle(p);
     if (!s.plotPlannerConfig.enabled) throw Error('请先启用 QRF。');
-    const task = addons.buildQrfTask(s, editedText(p.input, 64, '行动'),
-      s.tableDbConfig.enabled && s.plotPlannerConfig.includeTableDbContext ? this.table(s) : null,
-      s.analyzerSettings.enabled ? this.archive(s) : null, this.opening(s));
-    return this.dispatchBackground(s, 'qrf_plan', 'QRF 剧情规划', task, { inputHash: task.inputHash }, run);
+    const input = editedText(p.input, 64, '行动');
+    await this.ensureEjsForStory(s);
+    const memory = this.memory(s);
+    const context = planningContext(s, input, this.data, memory);
+    const task = addons.buildQrfTask(s, input, memory.tableDbState, memory.rubyLorebook, context);
+    if (Buffer.byteLength(task.prompt) > REPLY_LIMIT)
+      throw Error('QRF 规划材料与命中世界书合计超过 256 KiB，请精简设定或停用部分词条。');
+    return this.dispatchBackground(s, 'qrf_plan', 'QRF 剧情规划', task,
+      { inputHash: task.inputHash, loreIndexDigest: context.loreIndexDigest }, run);
   }
   clearPlan(p: Revision) {
     const s = this.idle(p);
@@ -2714,7 +2721,7 @@ export class Studio {
       const next = { ...current, backgroundJob: undefined, revision: current.revision + 1 };
       const { kind, label, targetOrdinal, sheetUids, inputHash, taskId, presetId } = req;
       if (kind === 'qrf_plan' && inputHash) {
-        next.pendingPlotPlan = apply(() => addons.finishQrfOutput(current, raw, inputHash));
+        next.pendingPlotPlan = apply(() => addons.finishQrfOutput(current, raw, inputHash, req.loreIndexDigest));
         completed = { kind, label, recalledCodes: next.pendingPlotPlan.recalledCodes, summary: '剧情细纲已就绪。' };
       } else if (kind === 'table_fill' && targetOrdinal && sheetUids?.length) {
         const db = this.table(current);

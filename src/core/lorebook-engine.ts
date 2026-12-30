@@ -228,6 +228,7 @@ export interface LorebookScanOptions {
   currentTurn: number;
   cooldownTurns: number;
   injectedLorebookTurns: Record<string, number>;
+  /** An explicit limit opts into trimming ordinary matches. TableDB has its own budget. */
   tokenBudgetOverride?: number;
   /**
    * Whole-word matching for entries that leave `matchWholeWords` unset, like SillyTavern's global
@@ -333,13 +334,9 @@ export function scanLorebooks(
   // Sort by ST order descending (higher order = higher priority)
   candidates.sort((a, b) => b.entry.order - a.entry.order);
 
-  // Isolate structured TableDB virtual lorebook budget from standard card/external lorebooks
-  // so high-order DB rows (10000+) never inflate card budgets or starve card green-light entries.
-  const standardBooks = lorebooks.filter((b) => !b.id.startsWith('table-db-'));
-  const tableDbBooks = lorebooks.filter((b) => b.id.startsWith('table-db-'));
-  const standardBudget =
-    options.tokenBudgetOverride ??
-    Math.max(512, ...(standardBooks.length > 0 ? standardBooks : lorebooks).map((b) => b.tokenBudget || 2048));
+  // 普通书保留导入的 token_budget 供导出，默认完整注入所有命中项。
+  const isTable = (id: string) => id === '__tavern_tabledb__' || id.startsWith('table-db-');
+  const tableDbBooks = lorebooks.filter(b => isTable(b.id));
   const tableDbBudget =
     options.tokenBudgetOverride ??
     Math.max(2048, ...tableDbBooks.map((b) => b.tokenBudget || 16384));
@@ -347,8 +344,6 @@ export function scanLorebooks(
   const triggered: TriggeredLorebookEntry[] = [];
   let usedStandardTokens = 0;
   let usedTableDbTokens = 0;
-  let triggeredStandardCount = 0;
-  let triggeredTableDbCount = 0;
 
   for (const item of candidates) {
     const lastTurn = options.injectedLorebookTurns[item.entryKey];
@@ -362,22 +357,15 @@ export function scanLorebooks(
     }
 
     const cost = estimateTokens(item.entry.content);
-    const isTableDb = item.bookId.startsWith('table-db-');
-    if (isTableDb) {
-      if (triggeredTableDbCount > 0 && usedTableDbTokens + cost > tableDbBudget) {
-        continue;
-      }
-      triggered.push(item);
+    if (isTable(item.bookId)) {
+      if (usedTableDbTokens > 0 && usedTableDbTokens + cost > tableDbBudget) continue;
       usedTableDbTokens += cost;
-      triggeredTableDbCount += 1;
     } else {
-      if (triggeredStandardCount > 0 && usedStandardTokens + cost > standardBudget) {
-        continue;
-      }
-      triggered.push(item);
+      if (options.tokenBudgetOverride !== undefined && usedStandardTokens > 0 &&
+          usedStandardTokens + cost > options.tokenBudgetOverride) continue;
       usedStandardTokens += cost;
-      triggeredStandardCount += 1;
     }
+    triggered.push(item);
   }
 
   return {

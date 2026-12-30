@@ -165,6 +165,8 @@ export interface PlotPlannerConfig {
 
 export interface PendingPlotPlan {
   inputHash: string;
+  loreIndexDigest?: string;
+  promotedLoreCodes?: string[];
   planText: string;
   recalledCodes: string[];
   createdAt: number;

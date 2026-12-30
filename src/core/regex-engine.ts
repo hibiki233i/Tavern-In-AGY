@@ -1,7 +1,7 @@
 import type { CharacterCard, Preset, RegexScript } from './types.js';
 import { evaluateMacros, type MacroContext } from './macro-engine.js';
 import { findMvuBlocks } from './mvu-engine.js';
-import { blankSpans, findProtectedSpans, removeSpans } from './text-ranges.js';
+import { blankSpans, findNestedTagSpans, findProtectedSpans, removeSpans, type TextSpan } from './text-ranges.js';
 
 export function resolveRegexScripts(
   globalScripts: readonly RegexScript[],
@@ -74,6 +74,71 @@ export function closeDanglingCotTags(input: string): string {
 
   const splitPos = dangling.bodyStart + boundary.index;
   return `${input.slice(0, splitPos)}\n</${dangling.tagName}${dangling.suffix}>\n${input.slice(splitPos)}`;
+}
+
+const PROMPT_OPTION_TAG_NAMES = [
+  'wave_options',
+  'options',
+  'choices',
+  'actions',
+  'branches',
+  'suggestions',
+  'action_options',
+  'next_actions',
+  'choice_list',
+  'user_options',
+  'player_options',
+  'story_options',
+  'prompt_options',
+] as const;
+
+function pairedPromptSpans(input: string, tagNames: readonly string[]): TextSpan[] {
+  if (!input || !input.includes('<')) return [];
+  const protectedSpans = findProtectedSpans(input, {
+    fencedCode: true, inlineCode: true, htmlDocs: true, cotBlocks: true,
+  });
+  const scannable = blankSpans(input, protectedSpans);
+  const spans: TextSpan[] = [];
+  for (const tagName of tagNames) {
+    const view = tagName === 'summary' ? blankSpans(scannable, findNestedTagSpans(scannable, 'details')) : scannable;
+    spans.push(...findNestedTagSpans(view, tagName));
+  }
+  return spans;
+}
+
+/** Only a single unambiguous menu can be the target of a numbered reply. */
+export function promptOptionBody(input: string): string {
+  const spans = pairedPromptSpans(input, PROMPT_OPTION_TAG_NAMES);
+  if (spans.length !== 1) return '';
+  const { start, end } = spans[0];
+  return input.slice(input.indexOf('>', start) + 1, input.lastIndexOf('<', end - 1)).trim();
+}
+
+function stripPairedTagsForPrompt(input: string, tagNames: readonly string[]): string {
+  const spans = pairedPromptSpans(input, tagNames);
+  if (spans.length === 0) return input;
+  return removeSpans(input, spans).replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * Strips non-narrative action-option blocks (e.g. `<wave_options>`, `<options>`, `<choices>`)
+ * from historical assistant prose before sending it back into the model prompt or lorebook scanner,
+ * while ignoring literal tag mentions inside fenced/inline code blocks and never mutating stored floors.
+ */
+export function stripPromptOptionBlocks(input: string): string {
+  return stripPairedTagsForPrompt(input, PROMPT_OPTION_TAG_NAMES);
+}
+
+/**
+ * Strips `<initvar>...</initvar>` initialization blocks from opening scenes before injecting them
+ * into the model prompt (their data has already been extracted into `statData`).
+ */
+export function stripInitVarBlocks(input: string): string {
+  return stripPairedTagsForPrompt(input, ['initvar']);
+}
+
+export function stripPromptSummaries(input: string): string {
+  return stripPairedTagsForPrompt(input, ['memory_summary', 'wave_summary', 'summary']);
 }
 
 export type FloorSegment =
@@ -898,7 +963,7 @@ function pushInlineHtmlOrText(segments: FloorSegment[], para: string): void {
 function pushTextOrHtml(segments: FloorSegment[], chunk: string): void {
   while (needsSandboxWidget(chunk)) {
     // Preserve leading plain prose before the first styled/interactive HTML block so prose stays Warm Ink Serif
-    const firstHtmlTag = chunk.search(/<(?:!doctype|html|style|script|div|section|aside|article|table|nav|header|footer|blockquote)\b/i);
+    const firstHtmlTag = chunk.search(/<(?:!doctype|html|style|script|div|section|aside|article|table|nav|header|footer|blockquote|form|button|input|textarea|select|label|fieldset|canvas|figure)\b/i);
     if (firstHtmlTag > 0) {
       const leading = chunk.slice(0, firstHtmlTag).trim();
       if (leading) pushTextOrHtml(segments, leading);

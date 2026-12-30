@@ -53,6 +53,21 @@ describe('lorebook-engine', () => {
     },
   };
 
+  it('keeps all ordinary matches without spending the separate table budget', () => {
+    const entries = [1, 2].map(uid => ({
+      uid, key: ['port'], order: 3 - uid, content: String(uid).repeat(3000),
+    }));
+    const ordinary = parseLorebookJson({ token_budget: 24, entries }, 'Port', 'ordinary');
+    const table = parseLorebookJson({ token_budget: 2048, entries }, 'Cargo', 'table-db-cargo');
+    const options = { recentMessages: ['port'], currentTurn: 1, cooldownTurns: 0, injectedLorebookTurns: {} };
+    const result = scanLorebooks([ordinary, table], options);
+    expect(result.triggered.map(x => x.entryKey)).toEqual(['ordinary:1', 'table-db-cargo:1', 'ordinary:2']);
+    expect(result.estimatedTokens).toBe(3600);
+    expect(scanLorebooks([{ ...table, id: '__tavern_tabledb__' }], options).triggered).toHaveLength(1);
+    expect(ordinary.tokenBudget).toBe(24);
+    expect(scanLorebooks([ordinary], { ...options, tokenBudgetOverride: 2048 }).triggered).toHaveLength(1);
+  });
+
   it('separates constant entries, matches regex/recursive entries, and applies cooldown', () => {
     const book = parseLorebookJson(rawBook);
     expect(book.entries).toHaveLength(4);

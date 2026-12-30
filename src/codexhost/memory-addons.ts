@@ -8,7 +8,7 @@ import { applyAnalyzerOutputToLorebook, assembleAnalyzerTaskPrompt, buildIncreme
 import { checkKeywordScan, collectDueTasks, computeCycleLength, listAllEnabledTasks,
   resolveTaskBySpec } from '../core/analyzer-scheduler.js';
 import { formatSanitizeSummary, sanitizeAnalyzerOutput } from '../core/analyzer-sanitizer.js';
-import { buildPlotPlannerPrompt, parsePlotPlanOutput } from '../core/plot-planner.js';
+import { buildPlotPlannerPrompt, LORE_INDEX_MAX_ENTRIES, parsePlotPlanOutput } from '../core/plot-planner.js';
 import { appendTableDbLog, applyTableEditCommands, buildTableUpdatePrompt, captureTableFloorSnapshot,
   createStoryTableDatabaseState, getEffectiveDbBoundaryOrdinal, getOrderedSheets, isChronicleSheetName,
   parseTableEditResponse, planTableDatabaseUpdates, rollbackTableDatabaseStateToOrdinal } from '../core/table-db-engine.js';
@@ -16,6 +16,7 @@ import { exportShujukuTemplateObject, parseShujukuTemplateJson } from '../core/t
 import type { PendingPlotPlan, StoryTableDatabaseState, TableDbRunLogEntry } from '../core/table-db-types.js';
 import { buildShujukuSummaryFromDbState, buildTableDbOverviewForPlanner } from '../core/table-db-worldbook.js';
 import type { CharacterCard, Lorebook, StoryTurn } from '../core/types.js';
+import type { planningContext } from './composer.js';
 import type { ExternalTask } from './external-api.js';
 import { readJson, THREAD_ID, writeJson, type BackgroundJob, type DirectorMode, type Story } from './store.js';
 
@@ -302,21 +303,26 @@ export function applyTableFillOutput(db: Database, rawText: string, targetOrdina
 export function hashText(text: string) {
   return createHash('sha1').update(text).digest('hex').slice(0, 12);
 }
-export function buildQrfTask(s: Story, input: string, db: Database | null, archive: AnalyzerState | null, openingText: string) {
+export function buildQrfTask(s: Story, input: string, db: Database | null, rubyLorebook: Lorebook | null,
+  context: ReturnType<typeof planningContext>) {
   const config = s.plotPlannerConfig;
   const overview = s.tableDbConfig.enabled && config.includeTableDbContext ? buildTableDbOverviewForPlanner(db) : null;
-  const turns = storyTurns(s);
-  if (openingText) turns.unshift({ turnId: 'opening', index: 0, narrative: openingText, createdAt: '' });
-  const bundle = buildPlotPlannerPrompt({ config, userInput: input.trim(), card: coreCard(s), turns,
+  const turns = storyTurns({ ...s, floors: context.floors });
+  if (context.opening) turns.unshift({ turnId: 'opening', index: 0, narrative: context.opening, createdAt: '' });
+  const bundle = buildPlotPlannerPrompt({ config, userInput: context.input.trim(), card: coreCard(s), turns,
     userName: s.player, tableDbOverview: overview?.overviewText, hasChronicleCodes: overview?.hasChronicleCodes,
-    rubyArchiveLorebook: s.analyzerSettings.enabled ? archive?.chatLorebook : null });
+    rubyArchiveLorebook: rubyLorebook, loreIndexText: context.loreIndexText, matchedLoreText: context.matchedLoreText });
   return { ...chatTask(bundle, config.externalModelOverride), inputHash: hashText(input.trim()) };
 }
-export function finishQrfOutput(s: Story, rawText: string, inputHash: string): PendingPlotPlan {
-  const plan = parsePlotPlanOutput(rawText, s.plotPlannerConfig.enableChronicleRecall);
-  if (!plan.planText) throw Error('剧情细纲为空。');
+export function finishQrfOutput(s: Story, rawText: string, inputHash: string, loreIndexDigest?: string): PendingPlotPlan {
+  const { planText, recalledCodes, promotedLoreCodes } = parsePlotPlanOutput(rawText, s.plotPlannerConfig.enableChronicleRecall);
+  if (!planText) throw Error('剧情细纲为空。');
+  // Never persist untrusted lore text, only bounded references to the dispatch-time index.
+  const codes = promotedLoreCodes.filter(code => /^L\d{3}$/.test(code) && code !== 'L000' && Number(code.slice(1)) <= LORE_INDEX_MAX_ENTRIES);
+  const plan = { planText, recalledCodes, inputHash, storyKey: s.id, createdAt: Date.now(),
+    ...(loreIndexDigest && codes.length && { loreIndexDigest, promotedLoreCodes: codes }) };
   bounded(plan, 64);
-  return { ...plan, inputHash, storyKey: s.id, createdAt: Date.now() };
+  return plan;
 }
 
 export function effectiveAnalyzerConfig(s: Story) {

@@ -331,3 +331,10 @@ it('preserves multiline inline elements and standalone scoped styles with their 
     { kind: 'html', html: styled }, { kind: 'text', content: '结尾' },
   ]);
 });
+
+it('keeps a standalone button with the script that binds it', () => {
+  const html = '<button>前进</button><script>go()</script>';
+  expect(splitFloorSegments('地点 旧街\n\n' + html)).toEqual([
+    { kind: 'text', content: '地点 旧街' }, { kind: 'widget', html },
+  ]);
+});

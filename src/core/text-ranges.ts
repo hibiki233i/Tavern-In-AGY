@@ -178,7 +178,7 @@ export function findProtectedSpans(text: string, opts: ProtectedScanOptions): Te
  */
 export function findNestedTagSpans(text: string, tagName: string): TextSpan[] {
   const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const tokenRe = new RegExp(`<(\\/)?${escaped}\\b[^>]*>`, 'gi');
+  const tokenRe = new RegExp(`<(\\/)?${escaped}(?=[\\s/>])[^>]*>`, 'gi');
   const spans: TextSpan[] = [];
   let depth = 0;
   let outerStart = -1;
@@ -187,6 +187,7 @@ export function findNestedTagSpans(text: string, tagName: string): TextSpan[] {
   while ((m = tokenRe.exec(text)) !== null) {
     const isClose = Boolean(m[1]);
     if (!isClose) {
+      if (/\/>\s*$/.test(m[0])) continue;
       if (depth === 0) outerStart = m.index;
       depth += 1;
     } else if (depth > 0) {

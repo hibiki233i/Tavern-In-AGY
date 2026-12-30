@@ -10,7 +10,7 @@ export { sandboxRelay };
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
-export const READER_VERSION = '0.11.9';
+export const READER_VERSION = '0.12.0';
 export function versionWarning(versions) {
   if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
   if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
@@ -2895,18 +2895,21 @@ export function mount(container, api, context) {
   function floorVariables(story) {
     const owner = resident ?? passive;
     if (!bridgeOn(story) || story !== state.story) return null;
-    if (owner?.variables && owner.key === assistantKey(story))
-      return { ...owner.variables, jsonKeys: list(story.helperJsonKeys) };
-    return story.helperCharacter ? { character: story.helperCharacter.value, jsonKeys: list(story.helperJsonKeys) } : null;
+    const variables = owner?.key === assistantKey(story) && owner.variables;
+    if (!variables && !story.helperCharacter) return null;
+    return { ...variables, ...(story.helperCharacter && { character: story.helperCharacter.value }),
+      jsonKeys: list(story.helperJsonKeys) };
   }
 
   function floorVersions() {
     const owner = resident ?? passive;
     const versions = owner?.key === assistantKey(state.story) && owner.versions;
-    if (!versions && state.story?.helperCharacter) return new Map([['character', state.story.helperCharacter.version]]);
-    // A later broadcast may cross an already queued write. Only pair versions
-    // with the initial snapshot, never silently rebase another frame's draft.
-    return versions && new Map([...versions].filter(([key]) => /^(global$|character$|script:|extension:)/.test(key)));
+    if (!versions && !state.story?.helperCharacter) return;
+    // A freshly rendered plate receives the value and version from the same view.
+    // Never rebase the resident's snapshot or another frame's queued draft.
+    const copy = new Map([...(versions || [])].filter(([key]) => /^(global$|character$|script:|extension:)/.test(key)));
+    if (state.story.helperCharacter) copy.set('character', state.story.helperCharacter.version);
+    return copy;
   }
 
   function sendFloorVariables(token, slot) {
@@ -2928,7 +2931,7 @@ export function mount(container, api, context) {
   }
 
   function assistantKey(story) {
-    return JSON.stringify([variableKey(story), story.helperMessageKey, story.helperCharacter?.version,
+    return JSON.stringify([variableKey(story), story.helperMessageKey,
       story.player, story.name, story.lorebookIds, story.embeddedLorebook?.enabled]);
   }
 
@@ -3533,11 +3536,7 @@ export function mount(container, api, context) {
       try {
         const { view, seq } = await call('get', { id: story.id });
         if (!currentHelper(slot) || state.story !== story || view?.id !== story.id) return;
-        const owner = resident ?? passive;
         if (!applyView(view, seq)) return;
-        if (owner?.key === assistantKey(story) &&
-            assistantKey({ ...story, helperCharacter: view.helperCharacter }) === assistantKey(view))
-          owner.key = assistantKey(view);
         if (displayKey(view) !== displayKey(story)) bodyKey = '';
         render();
       } catch { /* The write succeeded. The next story read retries the display refresh. */ }

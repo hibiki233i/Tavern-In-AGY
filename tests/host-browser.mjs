@@ -645,3 +645,36 @@ test('a card with no resident scripts can read and change its own defaults on in
   await page.reload();
   await inner.getByText('旧街',{exact:true}).waitFor();
 });
+
+test('a redrawn widget with a resident script uses the new character write baseline', async t=>{
+  const first_mes = `地点 <%= getvar("city") %>\n\n<button>前进</button><script>
+  const scope={type:'character'};
+  document.querySelector('button').onclick=()=>replaceVariables({city:getVariables(scope).city==='渡口'?'旧街':'茶铺'},scope);
+  </script>`;
+  const data={name:'向导',first_mes,extensions:{tavern_helper:{variables:{city:'渡口'},
+    scripts:[{id:'resident',name:'常驻',content:'// reader',enabled:true}]}}};
+  const story=await rpc['story.configure']({...await rpc.create({json:JSON.stringify({data})}),
+    richDisplayEnabled:true,richBridgeEnabled:true});
+  const {page,panel}=await reader(t,story);
+  await panel.locator('summary').filter({hasText:'已载入'}).waitFor();
+  const inner=page.frameLocator('.ts-sandbox iframe').frameLocator('iframe');
+  for (const city of ['旧街','茶铺']) {
+    await inner.getByRole('button',{name:'前进'}).click();
+    await page.getByText('地点 '+city,{exact:true}).waitFor();
+  }
+  assert.equal((await rpc.get({id:story.id})).helperCharacter.value.city,'茶铺');
+});
+
+test('legacy cards restore stored character variables without a resident script after restart', async t=>{
+  const first_mes = `<div id="city"></div><script>
+    document.getElementById('city').textContent=getVariables({type:'character'}).city;
+  </script>`;
+  const story=await rpc['story.configure']({...await rpc.create({json:JSON.stringify({name:'旧卡',first_mes})}),
+    richDisplayEnabled:true,richBridgeEnabled:true});
+  await rpc['helper.store']({id:story.id,revision:story.revision,scope:'character',scopeId:story.cardId,value:{city:'旧码头'}});
+  await restartBackend();
+  const {page}=await reader(t,story);
+  await page.frameLocator('.ts-sandbox iframe').frameLocator('iframe').getByText('旧码头',{exact:true}).waitFor();
+  const off=await rpc['story.configure']({id:story.id,revision:story.revision,richBridgeEnabled:false});
+  assert.equal(off.helperCharacter,undefined);
+});

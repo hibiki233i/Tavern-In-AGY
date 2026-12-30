@@ -1,5 +1,6 @@
 import { cleanAnalyzerBodyText, extractAnalyzerBodyContent } from './analyzer-engine.js';
 import { stripThinkingBlocks } from './table-db-engine.js';
+import type { TriggeredLorebookEntry } from './lorebook-engine.js';
 import type { PlotPlannerConfig } from './table-db-types.js';
 import type { CharacterCard, LiveCharacterState, Lorebook, StoryTurn } from './types.js';
 
@@ -11,9 +12,19 @@ export interface PlotPlannerPromptBundle {
 export interface ParsedPlotPlanOutput {
   planText: string;
   recalledCodes: string[];
+  /** World-book index ids the planner asked to hand to the writer (`<lore>L001, L003</lore>`) */
+  promotedLoreCodes: string[];
 }
 
 const CHRONICLE_CODE_RE = /\bAM\d{4}\b/gi;
+const LORE_CODE_RE = /\bL\d{3,5}\b/gi;
+const LORE_BLOCK_RE = /<\s*lore\b[^>]*>([\s\S]*?)<\/\s*lore\s*>/gi;
+const LORE_OPEN_RE = /<\s*lore\b[^>]*>([^\n<]*)/gi;
+
+/** The planner names at most this many world-book entries per turn. */
+export const PLANNER_LORE_MAX_PROMOTIONS = 6;
+export const LORE_INDEX_MAX_ENTRIES = 150;
+const LORE_INDEX_MAX_CHARS = 8_000;
 
 export function extractRecalledChronicleCodes(text: string): string[] {
   if (!text) return [];
@@ -28,21 +39,115 @@ export function extractRecalledChronicleCodes(text: string): string[] {
   return Array.from(found);
 }
 
+/**
+ * Ids named inside `<lore>...</lore>` only. Unlike chronicle codes, an id is never taken from the
+ * plan prose: the planner has not read those entries, so a stray "L003" in a sentence is not a request.
+ */
+export function extractPromotedLoreCodes(text: string): string[] {
+  if (!text) return [];
+  const found = new Set<string>();
+  for (const block of text.matchAll(LORE_BLOCK_RE)) {
+    for (const m of block[1].matchAll(LORE_CODE_RE)) {
+      found.add(m[0].toUpperCase());
+    }
+  }
+  // An unclosed `<lore>` at the end of the output still names entries; take them up to the line end.
+  for (const block of text.replace(LORE_BLOCK_RE, '').matchAll(LORE_OPEN_RE)) {
+    for (const m of block[1].matchAll(LORE_CODE_RE)) {
+      found.add(m[0].toUpperCase());
+    }
+  }
+  return Array.from(found);
+}
+
+/** Strips the `<lore>` block, closed or not, so it never reaches the writer's directive. */
+function stripLoreBlocks(text: string): string {
+  return text.replace(LORE_BLOCK_RE, '').replace(LORE_OPEN_RE, '').trim();
+}
+
 export function parsePlotPlanOutput(
   rawText: string,
   enableChronicleRecall = true,
 ): ParsedPlotPlanOutput {
   const cleaned = stripThinkingBlocks(rawText);
-  if (!cleaned) return { planText: '', recalledCodes: [] };
+  if (!cleaned) return { planText: '', recalledCodes: [], promotedLoreCodes: [] };
 
   const recalledCodes = enableChronicleRecall ? extractRecalledChronicleCodes(cleaned) : [];
+  const promotedLoreCodes = extractPromotedLoreCodes(cleaned);
 
-  // Extract <plot>...</plot> when present; strip <recall> wrapper from final directive text
+  // Extract <plot>...</plot> when present; strip <recall>/<lore> wrappers from final directive text
   const plotMatch = cleaned.match(/<\s*plot\b[^>]*>([\s\S]*?)<\/\s*plot\s*>/i);
   let planText = plotMatch ? plotMatch[1].trim() : cleaned;
-  planText = planText.replace(/<\s*recall\b[^>]*>[\s\S]*?<\/\s*recall\s*>/gi, '').trim();
+  planText = stripLoreBlocks(
+    planText.replace(/<\s*recall\b[^>]*>[\s\S]*?<\/\s*recall\s*>/gi, ''),
+  );
 
-  return { planText, recalledCodes };
+  return { planText, recalledCodes, promotedLoreCodes };
+}
+
+export interface PlannerLoreIndex {
+  indexText: string;
+  entries: Map<string, TriggeredLorebookEntry>;
+  total: number;
+  listed: number;
+}
+
+function truncate(text: string, max: number): string {
+  text = text.replace(/\s+/g, ' ');
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+/**
+ * Lists every enabled world-book entry as `id | 常驻/触发 | title | keywords`, without any body text.
+ * Ids are assigned in book order and are only stable for as long as the books are unchanged;
+ * callers must verify the index before looking up a later response.
+ */
+export function buildPlannerLoreIndex(
+  books: ReadonlyArray<Lorebook | null | undefined>,
+): PlannerLoreIndex {
+  const entries = new Map<string, TriggeredLorebookEntry>();
+  const lines: string[] = [];
+  let total = 0;
+  let used = 0;
+  let capped = false;
+
+  for (const book of books) {
+    if (!book) continue;
+    for (const entry of book.entries) {
+      if (!entry.enabled || !entry.content.trim()) continue;
+      total += 1;
+      if (capped) continue;
+
+      const id = `L${String(total).padStart(3, '0')}`;
+      const title = truncate(entry.comment.trim() || entry.keys[0]?.trim() || '未命名词条', 40);
+      const mode = entry.constant
+        ? '常驻'
+        : entry.selective && entry.secondaryKeys.length > 0
+          ? '触发+次级词'
+          : '触发';
+      const keywords = entry.constant
+        ? '—'
+        : entry.keys
+            .slice(0, 6)
+            .map((k) => truncate(k.trim(), 24))
+            .filter(Boolean)
+            .join('、') || '无关键词';
+      const line = `- ${id} | ${mode} | ${title} | ${keywords}`;
+      if (lines.length >= LORE_INDEX_MAX_ENTRIES || used + line.length + 1 > LORE_INDEX_MAX_CHARS) {
+        capped = true;
+        continue;
+      }
+      lines.push(line);
+      used += line.length + 1;
+      entries.set(id, { bookId: book.id, entryKey: `${book.id}:${entry.uid}`, entry });
+    }
+  }
+
+  if (capped) {
+    const note = `（其余 ${total - entries.size} 条词条因长度上限未列出）`;
+    if (used + note.length <= LORE_INDEX_MAX_CHARS) lines.push(note);
+  }
+  return { indexText: lines.join('\n'), entries, total, listed: entries.size };
 }
 
 export function buildPlotPlannerPrompt(params: {
@@ -55,6 +160,8 @@ export function buildPlotPlannerPrompt(params: {
   tableDbOverview?: string;
   hasChronicleCodes?: boolean;
   rubyArchiveLorebook?: Lorebook | null;
+  loreIndexText?: string;
+  matchedLoreText?: string;
 }): PlotPlannerPromptBundle {
   const {
     config,
@@ -89,7 +196,7 @@ export function buildPlotPlannerPrompt(params: {
   for (const t of recentSlice) {
     const parts: string[] = [];
     if (t.userMessage?.trim()) {
-      parts.push(`【${userName || 'User'}】${cleanAnalyzerBodyText(t.userMessage)}`);
+      parts.push(`【${t.userName || userName || 'User'}】${cleanAnalyzerBodyText(t.userMessage)}`);
     }
     const ai = cleanAnalyzerBodyText(extractAnalyzerBodyContent(t.narrative || ''));
     if (ai) {
@@ -138,6 +245,10 @@ export function buildPlotPlannerPrompt(params: {
       userParts.push(`【动态角色/剧情档案】\n${archiveLines.join('\n\n')}`);
     }
   }
+
+  if (params.matchedLoreText) userParts.push('【本轮已命中的世界书词条】\n' + params.matchedLoreText);
+  if (params.loreIndexText) userParts.push('【世界书索引】\n' + params.loreIndexText +
+    `\n如需让写手临时读取未命中的设定，在提纲外附 <lore>L003, L017</lore>，最多 ${PLANNER_LORE_MAX_PROMOTIONS} 条。只写方向，不要编造未读细节。`);
 
   if (recentLines.length > 0) {
     userParts.push(`【近期剧情（最近 ${recentLines.length} 轮）】\n${recentLines.join('\n\n')}`);

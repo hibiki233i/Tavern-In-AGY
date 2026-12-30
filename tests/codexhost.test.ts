@@ -1223,16 +1223,16 @@ it('extracts summaries after MVU, compresses old floors and refuses a summary-on
   await studio.start({ ...cc, revision: 1 });
   expect(sent[0]).toContain('<memory_summary>');
   expect(sent[0]).not.toContain('story_commit_turn');
-  finish(cc.thread, '雾中出港。<memory_summary>已启程</memory_summary><update>[{"op":"add","path":"/天","value":1}]</update>');
+  finish(cc.thread, '雾中出港。<memory_summary>已启程<choices>1. 旧路线 2. 其他</choices></memory_summary><update>[{"op":"add","path":"/天","value":1}]</update>');
   const first = studio.view(await studio.sync(cc));
-  expect(first.floors[0]).toMatchObject({ memorySummary: '已启程', text: '雾中出港。', displayText: '雾中出港。' });
+  expect(first.floors[0]).toMatchObject({ memorySummary: '已启程<choices>1. 旧路线 2. 其他</choices>', text: '雾中出港。', displayText: '雾中出港。' });
   expect(first.state).toEqual({ 天: 1 });
   await studio.start({ ...cc, revision: 2 });
   finish(cc.thread, '日出。');
   await studio.sync(cc);
   await studio.start({ ...cc, revision: 3 });
   ordered(sent[2], ['[第 1 楼摘要] 已启程', '日出。', '【当前状态】']);
-  expect(sent[2]).not.toContain('雾中出港');
+  expect(sent[2]).not.toMatch(/雾中出港|旧路线/);
   finish(cc.thread, '<memory_summary>没有正文</memory_summary>');
   await expect(studio.sync(cc)).rejects.toThrow(/正文为空/);
   expect(studio.get(cc).floors).toHaveLength(2);
@@ -2219,9 +2219,11 @@ it.each(['thread', 'subagent'] as const)('applies %s analysis once across restar
   expect((await call('tabledb.rollback', { ...view, ordinal: 0 })).tabledb.stats.totalRows).toBe(0);
 });
 
-it('uses the opening offset for takeover, leaves a summary gap and restores hybrid and empty-table fallback', async () => {
-  const f = directorFixture(), { studio, selection, cc } = f;
+it.each(['开场白', '<options>1. 启程 2. 停留</options>'])('uses the opening offset for takeover and hybrid fallback with %s', async first_mes => {
+  const f = directorFixture(), { studio } = f;
   await f.setup();
+  const story = studio.create({ json: JSON.stringify({ name: '青禾', first_mes }) });
+  const selection = { ...f.selection, id: story.id }, cc = { ...f.cc, id: story.id };
   let s = studio.configure({ ...selection, directorMode: 'subagent', memoryEnabled: true, recentFullFloors: 1,
     memoryLongTermMode: 'table_db_takeover', tableDbConfig: { enabled: true } });
   const params = () => ({ ...cc, revision: s.revision });
@@ -4873,4 +4875,133 @@ it('drops optional player markup when the opening and the newest floor together 
   expect(response.story.floors[0]).toMatchObject({ input: 'aaaaaaaa', text: 'hey' });
   expect(response.story.floors[0].inputSegments).toBeUndefined();
   expect(Buffer.byteLength(JSON.stringify(response))).toBeLessThan(2 * 1024 * 1024);
+});
+
+it('resolves the active greeting and candidate for prompts, macros, EJS and lore without rewriting stored choices', async () => {
+  const { studio, cc } = fixture();
+  const greeting = '岔路。<wave_options>1. 到港口 2. 去森林</wave_options>';
+  const replies = ['抬头。<choices>1. 看灯塔 2. 听钟声</choices><wave_summary>旧摘要</wave_summary>',
+    '低头。<options>1. 查木箱 2. 读纸条</options>'];
+  const s = await studio.createForHost({ json: JSON.stringify({
+    name: '向导', first_mes: '另一个开场<options>1. 原路线 2. 回家</options>', alternate_greetings: [greeting],
+    description: '上文 {{lastCharMessage}}，动作 <%= last_user_message %>，前句 <%= last_char_message %>',
+    character_book: { entries: ['港口', '森林', '灯塔', '钟声', '木箱', '纸条'].map((key, uid) =>
+      ({ uid, keys: [key], comment: key, content: '设定-' + key })) },
+  }) });
+  const on = studio.configure({ id: s.id, revision: s.revision, greetingIndex: 1 });
+  const first = studio.preview({ ...cc, ...on, input: '第二个' });
+  expect(first).toContain('【已选行动】去森林');
+  expect(first).toContain('设定-森林');
+  expect(first).not.toMatch(/港口|另一个开场|wave_options/);
+  const jsonl = [{ user_name: '旅人', character_name: '向导' }, { name: '向导', is_user: false, mes: greeting },
+    { name: '旅人', is_user: true, mes: '2' }, { name: '向导', is_user: false, mes: replies[0], swipe_id: 0, swipes: replies }]
+    .map(line => JSON.stringify(line)).join('\n');
+  const { story } = studio.importChat({ ...on, jsonl });
+  const preview = studio.preview({ ...cc, id: story.id, revision: story.revision, input: '选1' });
+  expect(preview).toContain('设定-森林');
+  expect(preview).toContain('设定-灯塔');
+  expect(preview).toContain('旅人：2\n【已选行动】去森林');
+  expect(preview).not.toMatch(/钟声|港口|木箱|旧摘要|<choices>/);
+  expect(studio.get(story).floors[0]).toMatchObject({ input: '2', text: replies[0] });
+  const next = studio.selectCandidate({ id: story.id, revision: story.revision, floorIndex: 1, candidateIndex: 1 });
+  const other = studio.preview({ ...cc, id: next.id, revision: next.revision, input: '1' });
+  expect(other).toContain('设定-木箱');
+  expect(other).not.toMatch(/灯塔|钟声|纸条/);
+  expect(studio.view(next).floors[0].text).toBe(replies[1]);
+});
+
+it('gives QRF full ordinary hits beyond its index, and promotes only named active entries for this action', async () => {
+  const f = directorFixture(), { studio, cc } = f;
+  await f.setup();
+  const s = studio.create({ json: JSON.stringify({ name: '灯塔', first_mes: '路口<choices>1. 去海湾 2. 进山洞</choices>' }) });
+  const content = '海'.repeat(8500) + '尽头标记';
+  const entries = [
+    { uid: 1, key: ['海湾'], comment: '海图', content },
+    { uid: 2, key: ['船长'], comment: '船长', content: '船长戴金戒', position: 7, outletName: '未引用的出口' },
+    { uid: 3, key: ['山洞'], comment: '岔路', content: '石碑文字' },
+    { uid: 4, constant: true, comment: '气象', content: '海风正强' },
+    { uid: 5, key: ['海湾'], comment: '隐藏', content: '禁用正文', disable: true },
+    { uid: 6, key: ['海湾'], comment: '[RENDER:BEFORE]额外', content: '渲染面板' },
+    ...Array.from({ length: 160 }, (_, i) => ({ uid: i + 10, key: ['索引外'], content: '无关设定' })),
+    { uid: 201, key: ['海湾'], comment: '尾项', content: '索引外命中' },
+  ];
+  const book = studio.importLorebook({ json: JSON.stringify({ token_budget: 24, entries }) });
+  const configured = studio.configure({ id: s.id, revision: s.revision, directorMode: 'subagent', lorebookIds: [book.id],
+    loreRecursion: false, plotPlannerConfig: { enabled: true } });
+  const start = async () => (await studio.planStart({ ...studio.get(configured), input: '1' })).backgroundJob!;
+  const job = await start();
+  const task = readFileSync(join(f.handoff, job.handoffFile!), 'utf8');
+  for (const text of ['【已选行动】去海湾', '海风正强', content, '索引外命中', 'L002 | 触发 | 船长']) expect(task).toContain(text);
+  expect(task).not.toMatch(/进山洞|<choices>|船长戴金戒|石碑文字|禁用正文|渲染面板|无关设定/);
+  nativeResult(f, job.key, '<plot>偶遇船长</plot><lore>L001,L002,L002,L999</lore>');
+  const { view } = await studio.syncBackground(s);
+  expect(view.pendingPlotPlan?.planText).toBe('偶遇船长');
+  expect(JSON.stringify(view.pendingPlotPlan)).not.toContain('戴金戒');
+  const p = { ...cc, id: s.id, revision: view.revision, input: '1' };
+  const writer = new Studio(f.dir, f.run, f.host).preview(p);
+  for (const text of [content, '海风正强', '索引外命中', '船长戴金戒']) expect(writer.split(text)).toHaveLength(2);
+  expect(writer).not.toMatch(/石碑文字|<lore>|L002|渲染面板/);
+  expect(studio.preview({ ...p, input: '  1 ' })).toContain('船长戴金戒');
+  expect(studio.preview({ ...p, input: '2' })).not.toMatch(/船长戴金戒|偶遇船长/);
+  studio.clearPlan(view);
+  const next = await start();
+  studio.toggleEntry({ id: book.id, uid: 2, enabled: false });
+  nativeResult(f, next.key, '<plot>继续探索</plot><lore>L002</lore>');
+  const changed = (await studio.syncBackground(s)).view;
+  expect(studio.preview({ ...p, revision: changed.revision })).not.toMatch(/船长戴金戒|石碑文字/);
+});
+
+it('rejects full lore over the writer and external QRF budgets before dispatch', async () => {
+  const { studio, cc, sent } = fixture();
+  const book = studio.importLorebook({ json: JSON.stringify({ token_budget: 24, entries: [1, 2].map(uid =>
+    ({ uid, key: ['票'], content: '大'.repeat(46000) })) }) });
+  const s = studio.configure({ ...cc, lorebookIds: [book.id], backgroundExecutor: 'external_api', plotPlannerConfig: { enabled: true } });
+  expect(() => studio.preview({ ...cc, revision: s.revision })).toThrow(/世界书.*256 KiB/);
+  await expect(studio.planStart({ ...s, input: cc.input })).rejects.toThrow(/世界书.*256 KiB/);
+  expect(studio.get(s).backgroundJob).toBeUndefined();
+  expect(sent).toEqual([]);
+});
+
+it('does not apply a plan for the next choice when regenerating a previous identically numbered action', async () => {
+  const f = directorFixture(), { studio } = f;
+  await f.setup();
+  const s = studio.create({ json: JSON.stringify({ name: '旅人', first_mes: '<options>1. 上岸 2. 登船</options>' }) });
+  const configured = studio.configure({ id: s.id, revision: s.revision, directorMode: 'subagent', plotPlannerConfig: { enabled: true } });
+  const params = () => ({ ...f.cc, id: s.id, revision: studio.get(s).revision, input: '2' });
+  await studio.bind(params());
+  await studio.start(params());
+  f.finish(f.cc.thread, '已出发。<options>1. 升帆 2. 投锚</options>');
+  await studio.sync(configured);
+  const job = (await studio.planStart(params())).backgroundJob!;
+  const task = readFileSync(join(f.handoff, job.handoffFile!), 'utf8');
+  expect(task).toContain('【已选行动】登船');
+  expect(task).toContain('【已选行动】投锚');
+  expect(task).not.toMatch(/升帆|上岸/);
+  nativeResult(f, job.key, '<plot>投锚后的计划</plot>');
+  await studio.syncBackground(s);
+  expect(studio.preview(params())).toContain('投锚后的计划');
+  await studio.regenerate(params());
+  expect(f.sent.at(-1)).toContain('【已选行动】登船');
+  expect(f.sent.at(-1)).not.toMatch(/投锚|升帆|QRF/);
+});
+
+it('limits QRF to six distinct additions, then invalidates the whole plan on a greeting switch', async () => {
+  const f = directorFixture(), { studio } = f;
+  await f.setup();
+  const s = studio.create({ json: JSON.stringify({ name: '渡船', first_mes: '<options>1. 出港 2. 留宿</options>',
+    alternate_greetings: ['<choices>1. 返程 2. 观景</choices>'], character_book: {
+      entries: Array.from({ length: 8 }, (_, i) => ({ uid: i, keys: ['无关'], content: '补充-' + (i + 1) })),
+    } }) });
+  const on = studio.configure({ id: s.id, revision: s.revision, plotPlannerConfig: { enabled: true }, directorMode: 'subagent' });
+  const job = (await studio.planStart({ ...on, input: '1' })).backgroundJob!;
+  nativeResult(f, job.key, '<plot>出港计划</plot><lore>L099,L002,L002,L001,L003,L004,L005,L006,L007,L008</lore>');
+  const { view } = await studio.syncBackground(s);
+  const params = { ...f.cc, id: s.id, revision: view.revision, input: '1' };
+  const prompt = studio.preview(params);
+  expect(prompt.match(/补充-\d/g)).toEqual(['补充-2', '补充-1', '补充-3', '补充-4', '补充-5', '补充-6']);
+  const changed = studio.configure({ ...params, greetingIndex: 1 });
+  expect(changed.pendingPlotPlan).toBeUndefined();
+  const alternate = studio.preview({ ...params, revision: changed.revision });
+  expect(alternate).toContain('【已选行动】返程');
+  expect(alternate).not.toMatch(/补充-|出港计划/);
 });
