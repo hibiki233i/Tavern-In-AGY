@@ -62,8 +62,21 @@ export type Candidate = WriterMetadata & {
 };
 // player: the name the input was written under. Older floors lack it and fall back to the story's.
 export type Floor = Pick<Pending, 'key' | 'thread' | 'input' | 'turnId' | 'startedAt'> & Candidate & {
+  /** A standalone player message. An empty assistant reply is a separate, valid case. */
+  userOnly?: true;
+  /** Without a snapshot of its own, a player-only floor follows the preceding active reply. */
+  userState?: true;
   candidates?: Candidate[]; activeCandidate?: number; player?: string;
 };
+
+export const floorMessages = (f: Floor) => f.userOnly ? 1 : 1 + Number(!!f.input);
+
+export function floorParts(f: Floor) {
+  return [
+    ...(f.input || f.userOnly ? [{ role: 'user' as const, content: f.input }] : []),
+    ...(f.userOnly ? [] : [{ role: 'assistant' as const, content: f.text }]),
+  ];
+}
 
 export function writerMetadata({ model, thinking, writerRole, writerThread }: WriterMetadata): WriterMetadata {
   return {
@@ -79,6 +92,7 @@ function sourceOf({ reasoning, imported, image }: Candidate): Pick<Candidate, 'r
 }
 
 export function candidatesOf(floor: Floor): Candidate[] {
+  if (floor.userOnly) return [];
   if (floor.candidates?.length) return floor.candidates;
   const { harness, text, state, memorySummary, matchedLoreCount, durationMs } = floor;
   return [{ harness, text, state, memorySummary, matchedLoreCount, durationMs, ...sourceOf(floor),

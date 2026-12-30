@@ -30,7 +30,7 @@ import { resolveRegexScripts } from '../core/regex-engine.js';
 import { initialVariables, templateBooks } from './prompt-template.js';
 import { composePrompt, planningContext, promptFromParts, ensureHostEjsLoaded, hasEjsInStory, macroContext, displayTemplates, renderDisplayText, renderPlayerInput, renderOpening, resolveInitState,
   isHostEjsLoaded, renderHostEjs, tableTakesOver, VIEW_LIMIT, viewError } from './composer.js';
-import { activateCandidate, byId, candidatesOf, characterVariables, checkSize, harnesses, readLibrary, readStories,
+import { activateCandidate, byId, candidatesOf, characterVariables, checkSize, floorMessages, floorParts, harnesses, readLibrary, readStories,
   MODEL_OPTION, resources, storeCard, storyDefaults, THREAD_ID, writeJson, writerMetadata,
   IMAGE_DEFAULTS, IMAGE_HARNESSES, normalizeImageSettings, type ImageTarget,
   type Card, type Candidate, type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig,
@@ -43,7 +43,7 @@ import { applyMessageOp, chatParts, chatVariablesFrom, generationTask, helperAcc
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
   readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
-export const HOST_VERSION = '0.12.0';
+export const HOST_VERSION = '0.12.1';
 function hostVersions() {
   try {
     const { version } = JSON.parse(readFileSync(new URL('./manifest.json', import.meta.url), 'utf8'));
@@ -1447,7 +1447,7 @@ export class Studio {
         Array.isArray(p.variables) || jsonBytes(p.variables) > 64 * 1024) throw Error('助手变量无效或超过 64 KiB。');
     const next = { ...s, revision: s.revision + 1, ...protectedChat(s) };
     for (const [key, value] of Object.entries(p.variables)) {
-      if (/^[_$]/.test(key)) continue;
+      if (/^[_$]/.test(key) || key === 'stat_data') continue;
       if (key !== key.trim() || /[{}\n]|::/.test(key)) throw Error('变量名无效。');
       next.chatVariables = editors.variables(next, 'set', key, value);
     }
@@ -1519,7 +1519,7 @@ export class Studio {
     else delete vars[ref.key];
     if (Buffer.byteLength(JSON.stringify(vars)) > 4 * 1024 * 1024) throw Error('消息变量合计超过 4 MiB。');
     let next: Story = { ...s, revision: s.revision + 1, helperMessageVars: vars };
-    if (stat_data !== undefined && ref.part !== 'u') {
+    if (stat_data !== undefined && (ref.part !== 'u' || s.floors[ref.floor - 1]?.userOnly)) {
       const state = checkedState(stat_data as Story['initState']);
       if (ref.part === 'opening') {
         if (s.floors.length) throw Error('已有楼层后不能改写开场时的状态。');
@@ -1527,11 +1527,15 @@ export class Studio {
         this.checkInitialView(next, this.data);
       } else {
         const i = ref.floor - 1, floor = s.floors[i], index = floor.activeCandidate ?? 0;
-        const candidates = candidatesOf(floor).slice();
-        candidates[index] = { ...candidates[index], state };
         const floors = s.floors.slice();
-        floors[i] = activateCandidate(floor, candidates, index);
+        if (floor.userOnly) floors[i] = { ...floor, state, userState: true };
+        else {
+          const candidates = candidatesOf(floor).slice();
+          candidates[index] = { ...candidates[index], state };
+          floors[i] = activateCandidate(floor, candidates, index);
+        }
         next = { ...next, floors };
+        this.syncPlayerStates(next, i + 1);
       }
     }
     return this.save(next);
@@ -1906,7 +1910,7 @@ export class Studio {
     if (p.op === 'brief') {
       return stories.map(x => {
         const last = x.floors.at(-1);
-        const text = last?.text ?? '';
+        const text = last?.userOnly ? last.input : last?.text ?? '';
         return { file_name: fileName(x), file_id: x.id, char_name: x.card.name, ch_name: x.card.name, avatar_url: null,
           chat_items: this.chatLines(x),
           file_size: jsonBytes(x.floors), mes: [...text].slice(0, 200).join(''),
@@ -1945,8 +1949,7 @@ export class Studio {
     const lorebooks = s.embeddedLorebookEnabled && s.card.embeddedLorebook ? [s.card.embeddedLorebook, ...books] : books;
     return { text: await renderHostEjs(p.template, { statData: structuredClone(statData), vars, card: s.card, character: characterVariables(s, this.data), lorebooks, userName: s.player,
       extra, initial: initialVariables(templateBooks(lorebooks)), presets: preset?.prompts,
-      messages: s.floors.slice(-256).flatMap(f => [...(f.input ? [{ role: 'user', content: f.input }] : []),
-        { role: 'assistant', content: f.text }]),
+      messages: s.floors.slice(-256).flatMap(floorParts),
       jsonKeys: [...(s.helperJsonKeys ?? []), ...Object.keys(extra).filter(k => typeof extra[k] !== 'string')] }) };
   }
   /** generate() / generateRaw(): one request through the story's background executor. */
@@ -2093,10 +2096,13 @@ export class Studio {
       throw Error('无法解析聊天记录，请检查 SillyTavern JSONL 文件是否含有效消息。');
     }
     if (!chat.turns.length) throw Error('去除开场白后没有可导入的楼层。');
-    const story = this.newPlaythrough(s, 0, p.playthroughName, chat.greetingIndex);
-    // The JSONL parser restores messages and MVU snapshots, not Host chat variables.
-    story.chatVariables = {};
-    story.helperJsonKeys = [];
+    // Check the opening with the imported variables. Do not inherit the source chat's type markers.
+    const variables = chatVariablesFrom(plainVariables(chat.chatVariables ?? {}, '聊天变量'));
+    const story = this.newPlaythrough({ ...s, ...variables }, 0, p.playthroughName, chat.greetingIndex);
+    if (chat.greetingState) {
+      story.initState = chat.greetingState;
+      this.checkInitialView(story, this.data);
+    }
     let state = story.initState;
     let bytes = jsonBytes(story);
     const harness = s.preferredHarness ?? 'claude-code';
@@ -2114,6 +2120,7 @@ export class Studio {
       let floor: Floor = {
         key: randomUUID(), thread: '', input: turn.userMessage ?? '', turnId: turn.turnId,
         startedAt: Date.parse(turn.createdAt), ...(player && { player }), ...candidate(turn, base),
+        ...(turn.userOnly && { userOnly: true, ...(turn.statData && { userState: true }) }),
       };
       if (turn.swipes) floor = activateCandidate(floor,
         turn.swipes.map((swipe, i) => i === turn.swipeIndex ? candidatesOf(floor)[0] : candidate(swipe, base)),
@@ -2141,6 +2148,7 @@ export class Studio {
     story.chatVariables = restored.chatVariables ?? {};
     story.helperJsonKeys = restored.helperJsonKeys ?? [];
     story.floors = restored.floors;
+    this.syncPlayerStates(story, 0);
     if (jsonBytes(story) > (uploaded ? maxBytes + IPC_LIMIT : IPC_LIMIT))
       throw Error('还原后的存档超过 ' + (uploaded ? maxBytes + IPC_LIMIT : IPC_LIMIT) / 1024 / 1024 + ' MiB。');
     // An archive of another card still restores; the reader says whose it was.
@@ -2154,7 +2162,7 @@ export class Studio {
       const { persona, books } = resources(s, this.data);
       opening = renderOpening(s, persona, books, characterVariables(s, this.data)).trim() ? 1 : 0;
     } catch { /* one playthrough's broken opening must not break the whole list */ }
-    return opening + s.floors.reduce((n, f) => n + (f.input ? 2 : 1), 0);
+    return opening + s.floors.reduce((n, f) => n + floorMessages(f), 0);
   }
   private exportFile(s: Story, format: 'archive' | 'jsonl') {
     const { persona, books } = resources(s, this.data);
@@ -2163,7 +2171,7 @@ export class Studio {
     return format === 'jsonl'
       ? { filename: base + '.jsonl', text: stChatJsonl(s, opening) }
       : { filename: base + '.json', text: archiveJson(s, { opening,
-        floors: s.floors.map(f => ({ ...f, candidates: candidatesOf(f), activeCandidate: f.activeCandidate ?? 0 })) }) };
+        floors: s.floors.map(f => f.userOnly ? f : { ...f, candidates: candidatesOf(f), activeCandidate: f.activeCandidate ?? 0 }) }) };
   }
   // Single-shot export for archives that fit one Host message; exportBegin has no such ceiling.
   exportStory(p: Ref) {
@@ -2233,7 +2241,7 @@ export class Studio {
     const access = helperAccessOf(s.helperAccess);
     if (!bridged(s) || !(access.requestHook || access.generate)) throw Error('本故事没有允许脚本读取请求。');
     const retry = p.regenerate === true;
-    if (retry && !s.floors.length) throw Error('暂无可重抽的楼层。');
+    if (retry && (!s.floors.length || s.floors.at(-1)?.userOnly)) throw Error('暂无可重抽的楼层。');
     const input = retry ? s.floors.at(-1)!.input : editedText(p.input ?? '', 64, '行动');
     const { parts, matchedLore } = await this.composeTurn(s, input, retry, this.writerBudget(s, p));
     return { id: s.id, revision: s.revision, parts, matchedLore: matchedLore.length };
@@ -2242,7 +2250,7 @@ export class Studio {
     const run = rpcRunner(this.run);
     const s=this.idle(p), h=target(p.harness);
     const retry = mode === 'regenerate';
-    if (retry && !s.floors.length) throw Error('暂无可重抽的楼层。');
+    if (retry && (!s.floors.length || s.floors.at(-1)?.userOnly)) throw Error('暂无可重抽的楼层。');
     const input = retry ? s.floors.at(-1)!.input : p.input ?? '';
     if (p.dispatchMode !== undefined) dispatchMode(p.dispatchMode);
     const directed = p.dispatchMode === 'director' || (!p.thread && s.dispatchMode === 'director');
@@ -2595,6 +2603,7 @@ export class Studio {
     } else if (p.target === 'floor') {
       const i = inRange(p.floorIndex as number, 1, s.floors.length, '楼层') - 1;
       const floor = s.floors[i];
+      if (floor.userOnly) throw Error('独立玩家消息没有配图。');
       target = { kind: 'floor', floorKey: floor.key, candidate: floor.activeCandidate ?? 0 };
       label = `第 ${i + 1} 楼配图`;
       const persona = s.personaId === null ? undefined : this.data.personas.find(x => x.id === s.personaId);
@@ -2630,6 +2639,7 @@ export class Studio {
     if (p.target !== 'floor') throw Error('配图对象无效。');
     const i = inRange(p.floorIndex as number, 1, s.floors.length, '楼层') - 1;
     const floor = s.floors[i];
+    if (floor.userOnly) throw Error('独立玩家消息没有配图。');
     const index = floor.activeCandidate ?? 0;
     const candidates = candidatesOf(floor).map((c, n) => {
       if (n !== index) return c;
@@ -3229,7 +3239,20 @@ export class Studio {
     if (isThreadHarness(s.pending.harness)) delete bindings[s.pending.harness];
     return this.save({...s,bindings,pending:undefined});
   }
+  // Rebase only inherited player snapshots after switching candidates, moving or deleting messages.
+  // Bound the expanded size before a long run of standalone rows can duplicate a large state on disk.
+  private syncPlayerStates(s: Story, start: number) {
+    let remaining = 64 * 1024 * 1024;
+    for (let i = start; i < s.floors.length; i++) {
+      const floor = s.floors[i];
+      if (!floor.userOnly || floor.userState) continue;
+      const state = s.floors[i - 1]?.state ?? s.initState;
+      if ((remaining -= jsonBytes(state)) < 0) throw Error('存档过大。');
+      if (floor.state !== state) s.floors[i] = { ...floor, state };
+    }
+  }
   private saveFloors(next: Story, unchangedCount?: number) {
+    if (unchangedCount !== undefined) this.syncPlayerStates(next, unchangedCount);
     const saved = { ...next, pendingPlotPlan: undefined,
       ...(next.helperMessageVars && { helperMessageVars: retainedMessageVars(next, next.floors) }) };
     if (unchangedCount === undefined) return this.save(saved);
@@ -3258,6 +3281,10 @@ export class Studio {
     const i = inRange(p.floorIndex, 1, s.floors.length, '楼层') - 1;
     const floor = s.floors[i];
     const input = editedText(p.input, 64, '行动');
+    if (floor.userOnly) {
+      if (p.text !== '') throw Error('独立玩家消息只能修改行动。');
+      return this.replaceFloor(s, i, { ...floor, input });
+    }
     const body = narrative(editedText(p.text, 200, '正文'));
     const index = floor.activeCandidate ?? 0;
     const candidates = candidatesOf(floor).slice();
@@ -3268,6 +3295,7 @@ export class Studio {
     const s = this.idle(p);
     const i = inRange(p.floorIndex, 1, s.floors.length, '楼层') - 1;
     const floor = s.floors[i];
+    if (floor.userOnly) throw Error('独立玩家消息没有候选。');
     const candidates = candidatesOf(floor);
     const index = inRange(p.candidateIndex, 0, candidates.length - 1, '候选序号');
     return this.replaceFloor(s, i, activateCandidate(floor, candidates, index));
@@ -3281,6 +3309,7 @@ export class Studio {
       this.checkInitialView(next, this.data);
       return this.save(next);
     }
+    if (floor.userOnly) return this.replaceFloor(s, s.floors.length - 1, { ...floor, state, userState: true }, s.bindings);
     const index = floor.activeCandidate ?? 0;
     const candidates = candidatesOf(floor).slice();
     candidates[index] = { ...candidates[index], state };
@@ -3293,9 +3322,6 @@ interface Context {
   handle(method:string,handler:(params:unknown)=>unknown):void;
 }
 
-// Display depth counts messages, the latest at 0, as SillyTavern's message formatting does.
-const floorMessages = (f: Floor) => 1 + Number(!!f.input);
-
 // The floors before `end` (0-based, exclusive) as the reader shows them, newest first until the
 // budget runs out; the newest one always fits, so every page makes progress.
 function floorItems(s: Story, scripts: RegexScript[], persona: string, books: Lorebook[], end: number, data: Library, budget = 640 * 1024 - 2) {
@@ -3306,11 +3332,11 @@ function floorItems(s: Story, scripts: RegexScript[], persona: string, books: Lo
   for (let i = end - 1; i >= 0; i--) {
     const floor = s.floors[i];
     const { text, input, harness, matchedLoreCount, durationMs, memorySummary } = floor;
-    const display = renderDisplayText(decorate?.(i) ?? text, scripts, macroContext(s, persona, undefined, i + 1), {
+    const display = floor.userOnly ? { displayText: '' } : renderDisplayText(decorate?.(i) ?? text, scripts, macroContext(s, persona, undefined, i + 1), {
       depth, richDisplay: s.richDisplayEnabled, unknownTagMode: s.unknownTagMode,
     });
     const { rich, ...action } = renderPlayerInput(input, scripts,
-      { ...macroContext(s, persona, input, i), user: floor.player ?? s.player }, depth + 1, s.richDisplayEnabled);
+      { ...macroContext(s, persona, input, i), user: floor.player ?? s.player }, depth + Number(!floor.userOnly), s.richDisplayEnabled);
     depth += floorMessages(floor);
     const candidates = candidatesOf(floor).map((c, index) => ({ index, harness: c.harness,
       ...(c.imported && { imported: true }), ...writerMetadata(c),
@@ -3319,7 +3345,7 @@ function floorItems(s: Story, scripts: RegexScript[], persona: string, books: Lo
     }));
     // Imported reasoning sits beside the text; a reply's own thought tags are found in it.
     const thinking = [floor.reasoning, display.thinking].filter(Boolean).join('\n\n');
-    const item = { text, input, harness, index: i + 1, ...display, ...(thinking && { thinking }),
+    const item = { text, input, harness, index: i + 1, ...(floor.userOnly && { userOnly: true }), ...display, ...(thinking && { thinking }),
       ...(floor.image && { image: floor.image }),
       ...(floor.imported && { imported: true }), ...writerMetadata(floor),
       ...(floor.player === undefined ? {} : { player: floor.player }),

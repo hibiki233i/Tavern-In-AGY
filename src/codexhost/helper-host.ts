@@ -137,16 +137,18 @@ export function storeLibraryVariables(store: HelperVariableStore | undefined, sc
 }
 
 export function protectedChat(s: Pick<Story, 'chatVariables' | 'helperJsonKeys'>) {
-  const chatVariables = Object.fromEntries(Object.entries(s.chatVariables).filter(([key]) => /^[_$]/.test(key)));
+  const chatVariables = Object.fromEntries(Object.entries(s.chatVariables).filter(([key]) => /^[_$]/.test(key) || key === 'stat_data'));
   const helperJsonKeys = (s.helperJsonKeys ?? []).filter(key => Object.hasOwn(chatVariables, key));
   return { chatVariables, helperJsonKeys };
 }
 
 /** The chat scope: strings stay as they are, anything else is kept as JSON and read back as JSON. */
-export function chatVariablesFrom(value: Record<string, unknown>, story: Story) {
-  const { chatVariables, helperJsonKeys: json } = protectedChat(story);
+export function chatVariablesFrom(value: Record<string, unknown>, story?: Story) {
+  // Only an import into a brand new playthrough can initialize protected keys.
+  const { chatVariables, helperJsonKeys: json } = protectedChat(story ?? { chatVariables: {} });
   for (const [key, item] of Object.entries(value)) {
-    if (/^[_$]/.test(key) || key === 'stat_data' || item === undefined) continue;
+    if ((story && (/^[_$]/.test(key) || key === 'stat_data')) || item === undefined) continue;
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
     if (key !== key.trim() || !key || [...key].length > 256 || /[{}\n]|::/.test(key)) throw Error('变量名无效：' + key.slice(0, 40));
     if (typeof item === 'string') chatVariables[key] = item;
     else {
@@ -168,8 +170,8 @@ export function messageRefs(s: Pick<Story, 'floors'>): MessageRef[] {
   const refs: MessageRef[] = [{ id: 0, role: 'assistant', floor: 0, part: 'opening', key: 'opening' }];
   let id = 1;
   s.floors.forEach((f, i) => {
-    if (f.input) refs.push({ id: id++, role: 'user', floor: i + 1, part: 'u', key: f.key + ':u' });
-    refs.push({ id: id++, role: 'assistant', floor: i + 1, part: 'a', key: f.key + ':a' });
+    if (f.input || f.userOnly) refs.push({ id: id++, role: 'user', floor: i + 1, part: 'u', key: f.key + ':u' });
+    if (!f.userOnly) refs.push({ id: id++, role: 'assistant', floor: i + 1, part: 'a', key: f.key + ':a' });
   });
   return refs;
 }
@@ -201,8 +203,8 @@ export type MessageEdit = { floors: Floor[]; unchanged: number; greetingIndex?: 
 /**
  * Applies one message operation to the floors. A floor is one input and one reply, so a structural
  * change is re-grouped: a reply takes the input just before it, and the original floor is kept as
- * it was wherever its input and reply still sit together. A player message must be followed by a
- * reply; an empty trailing input is the reader's input box, not a floor.
+ * it was wherever its input and reply still sit together. Imported standalone player messages
+ * stay separate. Newly inserted actions still require a reply.
  */
 export function applyMessageOp(s: Pick<Story, 'floors' | 'initState' | 'preferredHarness' | 'greetingIndex'>,
   op: MessageOp, greetingCount: number, narrate: (raw: string) => Pick<Candidate, 'text' | 'memorySummary'>): MessageEdit {
@@ -261,8 +263,8 @@ export function applyMessageOp(s: Pick<Story, 'floors' | 'initState' | 'preferre
   // A structural change: flatten, edit, re-group.
   const rows: Row[] = [];
   s.floors.forEach((f, i) => {
-    if (f.input) rows.push({ role: 'user', text: f.input, from: i, part: 'u' });
-    rows.push({ role: 'assistant', text: f.text, from: i, part: 'a' });
+    if (f.input || f.userOnly) rows.push({ role: 'user', text: f.input, from: i, part: 'u' });
+    if (!f.userOnly) rows.push({ role: 'assistant', text: f.text, from: i, part: 'a' });
   });
   const at = (id: number) => id - 1; // message id n is row n-1
   if (op.op === 'create') {
@@ -298,7 +300,9 @@ export function applyMessageOp(s: Pick<Story, 'floors' | 'initState' | 'preferre
   for (const row of rows) {
     if (row.role === 'user') {
       if (input) throw Error('两条玩家消息之间需要一条角色回复。');
-      input = row;
+      const original = row.from === undefined ? undefined : s.floors[row.from];
+      if (original?.userOnly) floors.push(original);
+      else input = row;
       continue;
     }
     const source = row.from === undefined ? undefined : s.floors[row.from];

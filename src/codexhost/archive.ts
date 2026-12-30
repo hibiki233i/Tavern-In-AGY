@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { openingDigest } from '../core/st-chat-importer.js';
 import { ROLE_SLUG } from './roles.js';
 import { activateCandidate, candidatesOf, harnesses, MODEL_OPTION, type Floor, type Story } from './store.js';
 
@@ -28,7 +29,7 @@ const candidate = z.object({
 
 // key, thread and writerThread belonged to the original playthrough's sessions and are not restored.
 const floor = candidate.extend({
-  input: z.string(), player: name.optional(), turnId: z.string().max(200).optional(),
+  input: z.string(), userOnly: z.literal(true).optional(), userState: z.literal(true).optional(), player: name.optional(), turnId: z.string().max(200).optional(),
   startedAt: z.number().finite().optional(),
   candidates: z.array(candidate).min(1).optional(), activeCandidate: z.number().int().min(0).optional(),
 });
@@ -70,6 +71,11 @@ export function parseArchive(json: string): RestoredArchive {
     const { candidates, activeCandidate, input, player, turnId, startedAt, ...active } = f;
     const restored: Floor = { key: randomUUID(), thread: '', input, ...active,
       ...(player && { player }), ...(turnId && { turnId }), ...(startedAt !== undefined && { startedAt }) };
+    if (f.userState && !f.userOnly) throw Error('独立玩家状态必须属于玩家消息。');
+    if (f.userOnly) {
+      if (f.text || candidates || activeCandidate !== undefined) throw Error('独立玩家消息不能包含角色回复或候选。');
+      return restored;
+    }
     if (!candidates) return restored;
     const index = activeCandidate ?? 0;
     if (index >= candidates.length) throw Error(`存档第 ${i + 1} 楼的当前候选不存在。`);
@@ -94,17 +100,31 @@ export function archiveJson(s: Story, extra: { opening: string; floors: unknown[
 export function stChatJsonl(s: Story, opening: string) {
   const time = (ms?: number) => new Date(ms !== undefined && Number.isFinite(ms) ? ms : Date.now()).toISOString();
   const extra = (c: { reasoning?: string; memorySummary?: string }) => ({
-    ...(c.reasoning && { reasoning: c.reasoning }), ...(c.memorySummary && { memory_summary: c.memorySummary }) });
+    ...(c.reasoning && { reasoning: c.reasoning }), ...(c.memorySummary && {
+      memory_summary: c.memorySummary, tavern_memory_summary: c.memorySummary,
+    }) });
+  // Decode marked keys only. Strings that look like JSON must stay strings.
+  const variables: Record<string, unknown> = { ...s.chatVariables };
+  for (const key of s.helperJsonKeys ?? []) {
+    if (validMarker(s.chatVariables, key)) variables[key] = JSON.parse(s.chatVariables[key]);
+  }
   const lines: object[] = [{
     user_name: s.player, character_name: s.card.name, create_date: time(s.floors[0]?.startedAt),
-    chat_metadata: { variables: s.chatVariables },
+    chat_metadata: { variables },
   }];
-  if (opening.trim()) lines.push({ name: s.card.name, is_user: false, is_system: false, send_date: time(s.floors[0]?.startedAt),
-    mes: opening, extra: {}, swipe_id: 0, swipes: [opening], variables: [{ stat_data: s.initState }] });
+  if (opening.trim()) {
+    const template = [s.card.firstMessage, ...(s.card.alternateGreetings ?? [])][s.greetingIndex] ?? '';
+    const marker = { index: s.greetingIndex, digest: openingDigest(template, opening) };
+    lines.push({ name: s.card.name, is_user: false, is_system: false, send_date: time(s.floors[0]?.startedAt),
+      mes: opening, extra: { tavern_host_opening: marker }, swipe_id: 0, swipes: [opening], variables: [{ stat_data: s.initState }] });
+  }
   for (const f of s.floors) {
     const at = time(f.startedAt);
+    if (f.input || f.userOnly) lines.push({ name: f.player ?? s.player, is_user: true, is_system: false,
+      send_date: at, mes: f.input, ...(f.userState && { variables: [{ stat_data: f.state }] }),
+      extra: f.userOnly ? { tavern_user_only: true } : {} });
+    if (f.userOnly) continue;
     const candidates = candidatesOf(f);
-    if (f.input) lines.push({ name: f.player ?? s.player, is_user: true, is_system: false, send_date: at, mes: f.input, extra: {} });
     lines.push({ name: s.card.name, is_user: false, is_system: false, send_date: at, mes: f.text, extra: extra(f),
       swipe_id: f.activeCandidate ?? 0, swipes: candidates.map(c => c.text),
       swipe_info: candidates.map(c => ({ send_date: at, extra: extra(c) })),

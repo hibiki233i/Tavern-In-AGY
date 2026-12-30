@@ -10,7 +10,7 @@ export { sandboxRelay };
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
-export const READER_VERSION = '0.12.0';
+export const READER_VERSION = '0.12.1';
 export function versionWarning(versions) {
   if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
   if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
@@ -255,7 +255,7 @@ const HELPER_INFO_BYTES = 2 * 1024;
 const handName = (id) => HANDS.find((x) => x.id === id)?.name ?? id ?? '未知后端';
 // A floor or candidate from an imported chat was written by no harness here.
 const writerOf = (item) => (item?.imported === true ? 'imported' : item?.harness);
-const writerName = (item) => (item?.imported === true ? '导入的聊天' : handName(item?.harness));
+const writerName = (item) => item?.userOnly ? '玩家消息' : (item?.imported === true ? '导入的聊天' : handName(item?.harness));
 const lastIndex = (story) => story?.floors?.at(-1)?.index ?? 0;
 const list = (value) => (Array.isArray(value) ? value : []);
 const utf8 = new TextEncoder();
@@ -3072,6 +3072,7 @@ export function mount(container, api, context) {
       delete resident.input;
     } else if (kind === 'message' && typeof value === 'string' && value.trim() && story.floors.length) {
       const floor = story.floors.at(-1);
+      if (floor.userOnly) return reply('最后一楼只有玩家消息，没有可替换的正文。');
       title = '替换最后一楼正文';
       method = 'floor.edit';
       extra = { floorIndex: floor.index, input: floor.input ?? '', text: value };
@@ -3134,13 +3135,13 @@ export function mount(container, api, context) {
     let hit = snapshots.get(story);
     if (!hit) {
       const floors = list(story.floors);
-      const count = floors.reduce((n, floor) => n + (floor.input ? 2 : 1), 0);
+      const count = floors.reduce((n, floor) => n + (floor.input && !floor.userOnly ? 2 : 1), 0);
       let id = (story.helperMessageCount ?? count + 1) - count;
       const messages = [{ message_id: 0, role: 'assistant', name: story.name, message: story.opening,
         floor: 0, swipe: greetingAt(story) }];
       for (const f of floors) {
-        if (f.input) messages.push({ message_id: id++, role: 'user', name: floorPlayer(story, f), message: f.input, floor: f.index });
-        messages.push({ message_id: id++, role: 'assistant', name: story.name,
+        if (f.input || f.userOnly) messages.push({ message_id: id++, role: 'user', name: floorPlayer(story, f), message: f.input, floor: f.index });
+        if (!f.userOnly) messages.push({ message_id: id++, role: 'assistant', name: story.name,
           message: f.displayText ?? f.text, floor: f.index, swipe: candidateAt(f), swipeCount: candidateTotal(f) });
       }
       const base = {
@@ -4281,7 +4282,7 @@ export function mount(container, api, context) {
     const story = state.story;
     const hand = currentHand();
     const last = story?.floors?.at(-1);
-    if (!story || sendHeld(story) || !last || !canDispatch(story, hand)) return;
+    if (!story || sendHeld(story) || !last || last.userOnly || !canDispatch(story, hand)) return;
     const directed = isDirectorMode(story) || isWriterOnly(hand);
     void act(async () => {
       let params;
@@ -4369,8 +4370,8 @@ export function mount(container, api, context) {
     const input = typeof floor.input === 'string' ? floor.input : '';
     const text = typeof floor.text === 'string' ? floor.text : '';
     state.floorAsk = null;
-    state.edit = { id: story.id, index: floor.index, input, text, baseInput: input, baseText: text };
-    focusNext = `floor-text-${floor.index}`;
+    state.edit = { id: story.id, index: floor.index, input, text, baseInput: input, baseText: text, userOnly: !!floor.userOnly };
+    focusNext = floor.userOnly ? `floor-input-${floor.index}` : `floor-text-${floor.index}`;
     revealFocus = true;
     render();
   }
@@ -4389,10 +4390,10 @@ export function mount(container, api, context) {
     const story = state.story;
     const edit = state.edit;
     if (!story || !edit || edit.id !== story.id || held(story) || state.busy || !editDirty(edit)) return;
-    if (!edit.text.trim()) {
-      state.notice = { tone: 'error', text: '正文不能为空。想删掉这一楼，可以用「回滚至此」或「撤回上一楼」。' };
+    if (edit.userOnly ? !edit.input.trim() : !edit.text.trim()) {
+      state.notice = { tone: 'error', text: edit.userOnly ? '玩家消息不能为空。' : '正文不能为空。想删掉这一楼，可以用「回滚至此」或「撤回上一楼」。' };
       announce(state.notice.text);
-      focusNext = `floor-text-${edit.index}`;
+      focusNext = edit.userOnly ? `floor-input-${edit.index}` : `floor-text-${edit.index}`;
       render();
       return;
     }
@@ -7441,17 +7442,17 @@ export function mount(container, api, context) {
       'aria-label': `第 ${floor.index} 楼，${writerName(floor)}${floor.imported === true ? '' : ' 执笔'}`,
     },
     editing ? floorEditor(story, floor) : [
-      floor.input ? h(action ? 'div' : 'p', { class: 'ts-action' },
+      floor.input || floor.userOnly ? h(action ? 'div' : 'p', { class: 'ts-action' },
         floorPlayer(story, floor) === story.player ? face(story.personaAvatar, story.player, 'is-mini') : null,
         h('span', { class: 'ts-who', text: `${floorPlayer(story, floor)}：` }),
         action ? segmentsView(story, 'input-' + floor.index, action) : floor.inputDisplayText ?? floor.input) : null,
       thinking ? foldable(state.thoughts, key, 'ts-thought', '思考过程', thinking) : null,
-      segments ? segmentsView(story, floor.index, segments) : prose(body),
+      floor.userOnly ? null : segments ? segmentsView(story, floor.index, segments) : prose(body),
       floor.image ? plate(story, floor) : null,
       summary ? foldable(state.summaries, key, 'ts-summary', '剧情摘要', summary) : null,
     ],
     h('div', { class: 'ts-colophon' },
-      face(story.avatarImage, story.name, 'is-mini'),
+      floor.userOnly ? null : face(story.avatarImage, story.name, 'is-mini'),
       h('span', { class: 'ts-floor-no', text: `第 ${floor.index} 楼` }),
       h('span', { class: 'ts-hand-tag', text: writerName(floor) }),
       modelNote(floor),
@@ -7496,7 +7497,7 @@ export function mount(container, api, context) {
           'aria-label': `从第 ${n} 楼分叉出新周目`, title: '以这一楼为结尾另开一个周目，原来的周目不变',
           onclick: () => branchFrom(floor), text: '分叉',
         }),
-        imageReady() ? h('button', {
+        !floor.userOnly && imageReady() ? h('button', {
           class: 'ts-mini', type: 'button', 'data-focus': `floor-image-${n}`, disabled: locked || !state.director,
           'aria-label': `为第 ${n} 楼配图`, title: state.director ? '请配图助手按这一楼的正文画一张插画' : '要先启动酒馆导演',
           onclick: () => startImage('floor', n), text: floor.image ? '重画配图' : '配图',
@@ -7576,7 +7577,7 @@ export function mount(container, api, context) {
       text: state.busy ? '正在保存…' : '保存修改',
     });
     const sync = () => {
-      save.disabled = state.busy || held(story) || !edit.text.trim() || !editDirty(edit);
+      save.disabled = state.busy || held(story) || !(edit.userOnly ? edit.input : edit.text).trim() || !editDirty(edit);
     };
     const onkeydown = (event) => {
       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
@@ -7597,8 +7598,8 @@ export function mount(container, api, context) {
         placeholder: '这一楼没有记录行动', disabled: state.busy,
         oninput: (event) => { edit.input = event.target.value; sync(); }, onkeydown,
       }),
-      h('label', { class: 'ts-label', for: textId, text: '正文' }),
-      h('textarea', {
+      edit.userOnly ? null : h('label', { class: 'ts-label', for: textId, text: '正文' }),
+      edit.userOnly ? null : h('textarea', {
         id: textId, class: 'ts-field ts-redact-text', rows: String(Math.min(18, Math.max(6, lines))), value: edit.text,
         'data-focus': `floor-text-${n}`, disabled: state.busy,
         oninput: (event) => { edit.text = event.target.value; sync(); }, onkeydown,
@@ -8728,7 +8729,7 @@ export function mount(container, api, context) {
   // Redraws the last floor with the selected, bound writer; the result joins it as another draft.
   function redraftButton(story, hand) {
     const last = story.floors.at(-1);
-    if (!isStage3(story) || !last) return null;
+    if (!isStage3(story) || !last || last.userOnly) return null;
     const same = last.harness === hand;
     return h('button', {
       class: 'ts-btn', type: 'button', 'data-focus': 'redraft', disabled: sendHeld(story), onclick: regenerate,
@@ -9868,7 +9869,7 @@ export function mount(container, api, context) {
           h('label', { class: 'ts-ghost', for: fileId, text: '导入记录或存档' })),
         h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'story-export', onclick: () => exportStory('archive'), text: '导出存档' }),
         h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'story-export-jsonl', onclick: () => exportStory('jsonl'), text: '导出为 ST 记录' })),
-      h('p', { class: 'ts-hint', text: `SillyTavern 的聊天记录（.jsonl，${uploadNote('chat_jsonl')}）和本插件导出的存档（.json）都会导入成这张卡的一个新周目。存档保留全部楼层、候选稿和状态；ST 记录可以放回 SillyTavern 继续玩。` }),
+      h('p', { class: 'ts-hint', text: `SillyTavern 的聊天记录（.jsonl，${uploadNote('chat_jsonl')}）和本插件导出的存档（.json）都会导入成这张卡的一个新周目。ST 记录保留聊天变量、独立玩家消息、候选稿和逐稿摘要。完整备份请选书房存档。` }),
       h('div', { class: 'ts-farewell' },
         isConfirming('story', story.id)
           ? h('div', { class: 'ts-confirm', role: 'group', 'aria-label': '确认删除存档' },

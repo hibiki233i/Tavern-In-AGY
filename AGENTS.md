@@ -43,6 +43,8 @@ git log --left-right --oneline main...origin/main
 
 ## 同步记录
 
+- Host v0.12.1（基于 f401cca，从 e35629e..33ec2e6 选取 224a119、6d93574 的 JSONL 互通改动）导入时按新周目校验并恢复聊天变量，导出时保留 JSON 类型，当前稿与每条候选均兼容两种摘要字段、推理和 MVU。独立玩家消息与空回复分开保存，阅读器、助手、EJS 和写手按实际消息处理。独立玩家状态默认跟随上一楼候选，显式修改后独立保存。开场标记同时核对卡内模板和渲染结果，防止重复导入或吞掉手改内容。独立审核后补测候选不明、切稿状态继承、开场去重和变量隔离。干净环境通过 716 项测试、23 项 Chrome 用例、AGY 与 Host 构建及安装包检查。用构建后的模块复测 5 项卡库与 20 项移植用例，并用上游 33ec2e6 的 JSONL 导出器、导入器双向核验。使用合成样本，未调用真实写手。AGY 版本保持 v0.10.0，未合并 upstream/main。
+
 - Host v0.12.0（基于 694d269，从 e35629e..33ec2e6 选取 dcf95ea、d2d8767、ba4f7aa 等的相关改动）在请求副本里按当前开场或上一楼激活的候选解析编号，清理菜单和重复摘要，保留原始楼层。写手与 QRF 在 composer.ts 共用近期六轮与当前行动的扫描路径。普通命中不再受导入的 token_budget 截断，保留 TableDB 独立预算、写手和规划任务 256 KiB 限制。QRF 收到完整普通命中项及最多 150 条、8000 字符的索引，可用 `<lore>` 临时补入最多 6 条未命中设定。后台任务与待用提纲只保存索引摘要和编号，索引变化时跳过旧点名，重抽不借用下一轮规划。复审 v0.11.9 后补齐旧卡变量读取、面板连续写入和独立按钮渲染。验证见 tests/story-input.test.ts、tests/lorebook-engine.test.ts、tests/codexhost.test.ts 和 tests/host-browser.mjs。干净环境通过 709 项单测与集成测试、22 项 Chrome 用例、AGY 与 Host 构建、安装包检查。用构建后的模块复测 5 项卡库及 10 项移植用例。未在真实宿主或联网模型上生成。AGY 版本保持 v0.10.0，未合并 upstream/main 或安装。
 
 - Host v0.11.9（基于 79b39cf，从 e35629e..33ec2e6 选取 be916ca、1b3dd94、11f708a、f873a3a 等的相关改动）兼容卡片和预设的助手脚本别名与嵌套开关，按 cardId 共享角色变量覆盖，显式清空后重启仍为空。EJS 和获得助手授权的面板可读卡片默认变量。阅读器保留美化块内缩进、拆分后续正文、解码标题，已保存楼层的玩家输入支持 placement=1 展示正则。玩家面板限静态沙箱，超出通信预算时回退原文。验证见 tests/frontend-beautifier-compat.test.ts、tests/preset-parser.test.ts、tests/codexhost.test.ts 和 tests/host-browser.mjs，覆盖无常驻脚本的变量读写和窄屏玩家面板。AGY 保持 v0.10.0，未合并上游或安装。

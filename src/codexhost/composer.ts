@@ -16,7 +16,7 @@ import type { Lorebook, LorebookEntry, RegexScript } from '../core/types.js';
 import { getEffectiveDbBoundaryOrdinal, hasAnyDbDataRows } from '../core/table-db-engine.js';
 import type { PendingPlotPlan, StoryTableDatabaseState } from '../core/table-db-types.js';
 import { buildTableDatabaseLorebook } from '../core/table-db-worldbook.js';
-import { characterVariables, resources, type Card, type Floor, type Library, type Story } from './store.js';
+import { characterVariables, floorMessages, floorParts, resources, type Card, type Floor, type Library, type Story } from './store.js';
 
 const PROMPT_LIMIT = 256 * 1024;
 export const VIEW_LIMIT = 1536 * 1024;
@@ -106,12 +106,14 @@ export function resolveInitState(card: Card, externalLorebooks: Lorebook[], embe
 
 export function macroContext(s: Story, persona: string, input?: string, turn = s.floors.length): MacroContext {
   const last = s.floors[turn - 1];
-  const lastCharMessage = last?.text ?? greeting(s.card, s.greetingIndex);
+  let previous = turn - 1;
+  while (s.floors[previous]?.userOnly) previous--;
+  const lastCharMessage = s.floors[previous]?.text ?? greeting(s.card, s.greetingIndex);
   return {
     char: s.card.name, user: s.player, persona, scenario: s.card.scenario, vars: {},
     statData: last?.state ?? s.initState, original: s.card.postHistoryInstructions,
     lastUserMessage: input ?? last?.input ?? '', lastCharMessage,
-    lastMessage: input ?? lastCharMessage, lastMessageId: turn + (input === undefined ? 0 : 1),
+    lastMessage: input ?? (last?.userOnly ? last.input : lastCharMessage), lastMessageId: turn + (input === undefined ? 0 : 1),
   };
 }
 
@@ -196,8 +198,7 @@ function prepareTurn(s: Story, input: string, library: Library, options: PromptO
   // Only authored settings go through this path. History and action are data.
   const messages: PromptPart[] = [
     { role: 'assistant', content: opening },
-    ...floors.slice(-256).flatMap(f => [...(f.input ? [{ role: 'user' as const, content: f.input }] : []),
-      { role: 'assistant' as const, content: f.text }]),
+    ...floors.slice(-256).flatMap(floorParts),
     { role: 'user', content: input },
   ];
   const renderEjs = (raw: string) => {
@@ -214,16 +215,17 @@ function prepareTurn(s: Story, input: string, library: Library, options: PromptO
   const boundary = Math.max(0, floors.length - window);
   const limit = Math.min(PROMPT_LIMIT, options.byteLimit ?? PROMPT_LIMIT);
   // One entry per floor: a summary line, or the floor's messages. Trimming drops whole floors.
-  const history: string[][] = [];
+  const history: PromptPart[][] = [];
   // A summary line stands for its floor's messages when in-chat depth is counted.
   const summaryWeights: number[] = [];
   if (s.memoryEnabled) {
     const covered = takeover ? getEffectiveDbBoundaryOrdinal(options.tableDbState) - Number(!!initial.opening.trim()) : 0;
     for (let i = Math.max(0, covered, boundary - s.summaryFloors); i < boundary; i++) {
       const f = floors[i];
-      const summary = cleanAssistantHistory(f.memorySummary ?? '') || [...f.text.slice(0, 360)].slice(0, 180).join('');
-      history.push([`[第 ${i + 1} 楼摘要] ${summary}`]);
-      summaryWeights.push(1 + Number(!!f.input));
+      const body = f.userOnly ? (f.player ?? player) + '：' + f.input : f.text;
+      const summary = cleanAssistantHistory(f.memorySummary ?? '') || [...body.slice(0, 360)].slice(0, 180).join('');
+      history.push([{ role: 'system', content: `[第 ${i + 1} 楼摘要] ${summary}` }]);
+      summaryWeights.push(floorMessages(f));
     }
   }
   let summaries = history.length;
@@ -231,11 +233,13 @@ function prepareTurn(s: Story, input: string, library: Library, options: PromptO
   // turn's action is 0, the last reply 1, the input before it 2. A floor without an input (possible
   // in an imported chat) has no message to count. Each floor keeps the name it was written under,
   // so switching personas never rewrites who said what.
-  const recentEntries: string[][] = [];
+  const recentEntries: PromptPart[][] = [];
   for (let i = recent.length - 1, depth = 0; i >= 0; i--) {
     const f = recent[i];
-    const reply = card.name + '：' + filter(f.text, 2, ++depth);
-    recentEntries.unshift(f.input ? [(f.player ?? player) + '：' + filter(f.input, 1, ++depth), reply] : [reply]);
+    const parts: PromptPart[] = [];
+    if (!f.userOnly) parts.push({ role: 'assistant', content: card.name + '：' + filter(f.text, 2, ++depth) });
+    if (f.input || f.userOnly) parts.unshift({ role: 'user', content: (f.player ?? player) + '：' + filter(f.input, 1, ++depth) });
+    recentEntries.unshift(parts);
   }
   if (window) history.push(...recentEntries.slice(-window));
   const action = filter(input, 1, 0);
@@ -245,7 +249,7 @@ function prepareTurn(s: Story, input: string, library: Library, options: PromptO
   const scan = scanLorebooks(templates.map(b => ({ ...b, recursiveScanning: s.loreRecursion,
     entries: s.ejsEnabled ? b.entries.filter(promptEntry) : b.entries })), {
     recentMessages: [...(floors.length < LORE_SCAN_TURNS ? [opening] : []),
-      ...recentEntries.slice(-LORE_SCAN_TURNS).flat(), action], currentTurn: floors.length + 1,
+      ...recentEntries.slice(-LORE_SCAN_TURNS).flat().map(p => p.content), action], currentTurn: floors.length + 1,
     cooldownTurns: 0, injectedLorebookTurns: {}, matchWholeWords: s.loreWholeWords,
   });
   const hits = [...scan.constantBefore, ...scan.constantAfter, ...scan.triggered];
@@ -374,9 +378,8 @@ export function composePrompt(s: Story, input: string, library: Library, options
   const deep = blocks.filter(b => b.depth >= 1);
   type Unit = { text: string; weight: number; role: PromptPart['role'] };
   const depthUnits = () => {
-    const units: Unit[] = [...history.slice(0, summaries).map(([text], i) => ({ text, weight: summaryWeights[i], role: 'system' as const })),
-      ...history.slice(summaries).flatMap(entry => entry.map((text, n) => ({ text, weight: 1,
-        role: entry.length === 2 && n === 0 ? 'user' as const : 'assistant' as const })))];
+    const units: Unit[] = history.flatMap((entry, i) => entry.map(({ content, role }) =>
+      ({ text: content, weight: i < summaries ? summaryWeights[i] : 1, role })));
     let floor = 0;
     for (const block of deep) {
       let at = units.length;
@@ -399,7 +402,7 @@ export function composePrompt(s: Story, input: string, library: Library, options
   // prompt per floor: with a filled history that would be quadratic.
   let size = Buffer.byteLength([...head, ...withDepthBlocks(), ...tail].join('\n'));
   while (size > limit && history.length > 1) {
-    size -= Buffer.byteLength(history.shift()!.join('\n')) + 1;
+    size -= Buffer.byteLength(history.shift()!.map(p => p.content).join('\n')) + 1;
     if (summaries) {
       summaries--;
       summaryWeights.shift();
@@ -485,7 +488,7 @@ export function displayTemplates(s: Story, books: Lorebook[], persona: string, c
   if (!candidates.length) return;
   const initial = initialVariables(templates);
   let current = 0;
-  const ids = s.floors.map(f => current += 1 + Number(!!f.input));
+  const ids = s.floors.map(f => current += floorMessages(f));
   return (index: number) => {
     const floor = s.floors[index];
     const matched = scanLorebooks(candidates, {

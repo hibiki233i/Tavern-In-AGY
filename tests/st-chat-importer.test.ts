@@ -173,6 +173,43 @@ describe('parseSillyTavernChatJsonl swipes', () => {
   });
 });
 
+describe('AGY and Host chat compatibility', () => {
+  it('reads typed metadata safely and separates marked player messages from explicit empty replies', () => {
+    const chat = [
+      '{"chat_metadata":{"variables":{"clock":0,"choice":"2","data":[{"ok":false,"constructor":7}],"__proto__":{}}}}',
+      JSON.stringify({ name: '甲', is_user: true, mes: '独白', extra: { tavern_user_only: true } }),
+      JSON.stringify({ name: '甲', is_user: true, mes: '追问' }),
+      JSON.stringify({ mes: '', extra: { tavern_memory_summary: '沉默' } }),
+      JSON.stringify({ name: '甲', is_user: true, mes: '', extra: { tavern_user_only: true } }),
+      JSON.stringify({ mes: '稍后' }),
+    ].join('\n');
+    const { chatVariables, turns } = parseSillyTavernChatJsonl(chat);
+    expect(chatVariables).toEqual({ clock: 0, choice: '2', data: [{ ok: false }] });
+    expect(turns).toMatchObject([
+      { userOnly: true, userMessage: '独白' }, { userMessage: '追问', narrative: '', memorySummary: '沉默' },
+      { userOnly: true, userMessage: '' }, { narrative: '稍后' },
+    ]);
+    expect(turns[1]).not.toHaveProperty('userOnly');
+    expect(turns[3]).not.toHaveProperty('userMessage');
+  });
+
+  it('keeps edited mes, resolves summaries per swipe and never borrows state from another candidate', () => {
+    const msg = { mes: '手改', swipes: ['甲', '旧稿', '丙'], swipe_id: 1,
+      swipe_info: [{ extra: { tavern_memory_summary: '甲摘要' } },
+        { extra: { reasoning: '推理', tavern_memory_summary: '乙摘要' } },
+        { extra: { memory_summary: '丙摘要' } }], variables: [{ stat_data: { n: 1 } }] };
+    const parse = (extra = {}) => parseSillyTavernChatJsonl(JSON.stringify({ ...msg, extra }), { includeSwipes: true }).turns[0];
+    expect(parse().swipes).toEqual([{ narrative: '甲', memorySummary: '甲摘要', statData: { n: 1 } },
+      { narrative: '手改', memorySummary: '乙摘要', thought: '推理' }, { narrative: '丙', memorySummary: '丙摘要' }]);
+    expect(parse({ memory_summary: '改后', reasoning: '新推理' })).toMatchObject({ memorySummary: '改后', thought: '新推理' });
+    for (const swipe_id of [undefined, 99, -1]) {
+      const [turn] = parseSillyTavernChatJsonl(JSON.stringify({ ...msg, swipe_id }), { includeSwipes: true }).turns;
+      expect(turn.narrative).toBe('手改');
+      for (const key of ['statData', 'swipes', 'memorySummary', 'thought']) expect(turn).not.toHaveProperty(key);
+    }
+  });
+});
+
 describe('parseSillyTavernChatJsonl opening detection', () => {
   it('recognizes an opening saved with the header names filled in', () => {
     const chat = [

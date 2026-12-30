@@ -3606,6 +3606,118 @@ it('exports a SillyTavern chat with swipes, speakers, reasoning and summaries th
   expect(fields(new Studio(dir).get(again.story))).toEqual(fields(new Studio(dir).get(story)));
 });
 
+it('round-trips AGY JSONL typed variables, empty replies, player-only rows and edited swipes via disk and both formats', async () => {
+  const { studio, cc, dir } = fixture();
+  const variables = { n: 3, b: false, arr: [null, { key: '值' }], nil: null, str: '3', raw: '{"n":4}', _keep: 0 };
+  const jsonl = [
+    { user_name: '甲', chat_metadata: { variables } },
+    { is_user: true, mes: '自言自语', extra: { tavern_user_only: true } },
+    { is_user: true, mes: '喊话' }, { mes: '', extra: { tavern_memory_summary: '无声' } },
+    { mes: '改好的乙', swipe_id: 1, swipes: ['甲稿', '旧乙'],
+      variables: [{ stat_data: { n: 1 } }, { stat_data: { n: 2 } }],
+      swipe_info: [{ extra: { reasoning: '想甲', memory_summary: '甲摘要' } },
+        { extra: { reasoning: '想乙', tavern_memory_summary: '乙摘要' } }] },
+    { is_user: true, mes: '最后一句' },
+  ].map(row => JSON.stringify(row)).join('\n');
+  const { story } = studio.importChat({ ...cc, jsonl });
+  const fresh = new Studio(dir);
+  const saved = fresh.get(story);
+  expect(saved.helperJsonKeys).toEqual(['_keep', 'arr', 'b', 'n', 'nil']);
+  expect(saved.chatVariables).toMatchObject({ n: '3', b: 'false', nil: 'null', str: '3', raw: '{"n":4}' });
+  expect(saved.floors).toMatchObject([{ userOnly: true, input: '自言自语' }, { input: '喊话', text: '', memorySummary: '无声' },
+    { text: '改好的乙', state: { n: 2 }, reasoning: '想乙', memorySummary: '乙摘要' }, { userOnly: true, input: '最后一句' }]);
+  const preview = fresh.previewDetail({ ...cc, ...story, input: '再问' });
+  expect(preview.parts.filter(p => p.role !== 'system').slice(0, 5).map(p => [p.role, p.content])).toEqual([
+    ['user', '甲：自言自语'], ['user', '甲：喊话'], ['assistant', '青禾：'], ['assistant', '青禾：改好的乙'], ['user', '甲：最后一句'],
+  ]);
+  const archive = fresh.exportStory(story).json;
+  const restored = fresh.importArchive({ ...cc, json: archive }).story;
+  const { text } = await download(api(dir).call, restored.id, 'jsonl');
+  const rows = text.trim().split('\n').map(line => JSON.parse(line));
+  expect(rows[0].chat_metadata.variables).toEqual(variables);
+  expect(rows.slice(2).map(r => [r.is_user, r.mes, r.extra.tavern_user_only])).toEqual([
+    [true, '自言自语', true], [true, '喊话', undefined], [false, '', undefined], [false, '改好的乙', undefined], [true, '最后一句', true],
+  ]);
+  expect(rows[5]).toMatchObject({ extra: { tavern_memory_summary: '乙摘要', memory_summary: '乙摘要' },
+    swipe_info: [{ extra: { tavern_memory_summary: '甲摘要', memory_summary: '甲摘要' } }, { extra: { reasoning: '想乙' } }] });
+  const again = fresh.importChat({ ...cc, jsonl: text }).story;
+  expect(fresh.get(again).helperJsonKeys).toEqual(saved.helperJsonKeys);
+  fresh.selectCandidate({ ...again, floorIndex: 3, candidateIndex: 0 });
+  expect(fresh.get(again).floors[2]).toMatchObject({ text: '甲稿', memorySummary: '甲摘要', reasoning: '想甲', state: { n: 1 } });
+  expect(fresh.get(again).floors[3].state).toEqual({ n: 1 });
+  fresh.patchState({ ...fresh.get(again), state: { n: 9 } });
+  const patched = await download(api(dir).call, again.id, 'jsonl');
+  const copy = fresh.importChat({ ...cc, jsonl: patched.text }).story;
+  fresh.selectCandidate({ ...copy, floorIndex: 3, candidateIndex: 1 });
+  expect(new Studio(dir).get(copy).floors[3].state).toEqual({ n: 9 });
+  expect(fresh.get(cc).floors).toEqual([]);
+});
+
+it('recognizes rendered alternate openings on JSONL reimport without swallowing a hand-edited opening', async () => {
+  const { studio, dir } = fixture();
+  const base = studio.create({ json: JSON.stringify({ name: '守灯人', first_mes: '清晨。',
+    alternate_greetings: ['黄昏。<initvar>{"灯":1}</initvar>'] }) });
+  const { story } = studio.importChat({ ...base, jsonl: [
+    { mes: '黄昏。<initvar>{"灯":1}</initvar>' }, { is_user: true, mes: '点灯' },
+  ].map(line => JSON.stringify(line)).join('\n') });
+  const { text } = await download(api(dir).call, story.id, 'jsonl');
+  const copy = studio.importChat({ ...base, jsonl: text }).story;
+  expect(copy).toMatchObject({ greetingIndex: 1, totalFloors: 1, state: { 灯: 1 } });
+  const edited = studio.importChat({ ...base, jsonl: text.replace('黄昏。', '暮色中。') }).story;
+  expect(edited.floors[0].text).toBe('暮色中。');
+});
+
+it('retains adjusted initial state through a Host JSONL opening even before the first reply', async () => {
+  const { studio, cc, dir } = fixture();
+  studio.patchState({ ...cc, state: { hp: 14 } });
+  const { text } = await download(api(dir).call, cc.id, 'jsonl');
+  const { story } = studio.importChat({ ...studio.get(cc), jsonl: text + '{"is_user":true,"mes":"等等"}' });
+  expect(studio.get(story).initState).toEqual({ hp: 14 });
+  expect(story.state).toEqual({ hp: 14 });
+});
+
+it('preserves JSONL player-only message ids, state and protected chat keys across reviewed edits and deletion', async () => {
+  const { studio, ref, dir } = await helperStory();
+  const jsonl = [
+    { chat_metadata: { variables: { _old: 1, stat_data: { note: 'chat' } } } },
+    { is_user: true, mes: '甲', extra: { tavern_user_only: true } },
+    { is_user: true, mes: '乙' }, { mes: '丙', variables: [{ stat_data: { hp: 5 } }] },
+    { is_user: true, mes: '丁' },
+  ].map(row => JSON.stringify(row)).join('\n');
+  const { story } = studio.importChat({ ...ref, jsonl });
+  const current = () => studio.get(story);
+  expect(story.state).toEqual({ hp: 5 });
+  expect(story.floors.map(f => f.candidateCount)).toEqual([0, 1, 0]);
+  expect(() => studio.selectCandidate({ ...current(), floorIndex: 3, candidateIndex: 0 })).toThrow(/没有候选/);
+  const update = { scope: 'message', messageId: 4, value: { stat_data: { hp: 9 }, note: '末行' } };
+  expect(() => studio.helperStore({ ...current(), ...update })).toThrow(/确认/);
+  studio.helperStore({ ...current(), ...update, reviewed: true });
+  studio.helperStore({ ...current(), scope: 'chat', value: { _old: 2, stat_data: {}, new: false }, reviewed: true });
+  expect(current().chatVariables).toEqual({ _old: '1', stat_data: '{"note":"chat"}', new: 'false' });
+  studio.helperMessages({ ...current(), change: { op: 'delete', ids: [2, 3] }, reviewed: true });
+  const fresh = new Studio(dir);
+  const saved = fresh.get(story);
+  expect(saved.floors.map(f => f.input)).toEqual(['甲', '丁']);
+  expect(saved.floors[1].state).toEqual({ hp: 9 });
+  expect(saved.helperMessageVars).toEqual({ [saved.floors[1].key + ':u']: { note: '末行' } });
+  expect(fresh.view(saved).helperMessageCount).toBe(3);
+  const brief = fresh.helperChatHistory({ id: story.id, op: 'brief', name: 'current' }) as any[];
+  expect(brief.find(b => b.file_id === story.id)).toMatchObject({ chat_items: 3, mes: '丁' });
+  fresh.deleteStory(story);
+  expect(() => new Studio(dir).get(story)).toThrow(/不存在/);
+  expect(fresh.get(ref).chatVariables).toEqual({});
+});
+
+it('rejects invalid JSONL variable names and count or byte overflow before saving a playthrough', () => {
+  const { studio, cc, dir } = fixture();
+  for (const variables of [{ 'bad::key': true }, { ' ': 3 }, { x: '雪'.repeat(22000) },
+    Object.fromEntries(Array.from({ length: 201 }, (_, i) => ['k' + i, i])), { a: ['"'.repeat(20000)] }]) {
+    const jsonl = JSON.stringify({ chat_metadata: { variables } }) + '\n{"mes":"正文"}';
+    expect(() => studio.importChat({ ...cc, jsonl })).toThrow(/变量/);
+  }
+  expect(new Studio(dir).library().stories).toHaveLength(1);
+});
+
 it('exports and restores stories larger than one Host message in chunks', async () => {
   const { studio, cc, dir } = fixture();
   const lines: object[] = [{ user_name: 'A', character_name: '青禾' }];

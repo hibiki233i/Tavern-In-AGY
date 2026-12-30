@@ -47,7 +47,7 @@ async function jobReply(method, params) {
   if (method === 'bg.stop' && key === jobs.get(id)?.key) jobs.delete(id);
   return {...story,backgroundJob:jobs.get(id) ?? null};
 }
-const allowed = new Set(['library','get','story.configure','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
+const allowed = new Set(['library','get','story.configure','floor.edit','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
 const server = createServer(async (req, res) => {
   if (req.headers.host === new URL(origin).host) {
     if (req.url === '/' || req.url === '/?sidebar') return res.end(html);
@@ -611,6 +611,30 @@ test('the helper bridge loads static HTTPS portraits by default without granting
   assert.match(policy,/img-src data: https:;/);
   assert.match(policy,/script-src 'nonce-[^']+';/);
   await inner.locator('img').evaluate(img=>img.decode());
+});
+
+test('JSONL player-only rows stay separate in the sidebar, editor and live helper after restart', async t=>{
+  const base = await card('记录');
+  const jsonl = [{chat_metadata:{variables:{n:2,raw:'2',flag:false}}},
+    {is_user:true,mes:'独白',extra:{tavern_user_only:true}}, {is_user:true,mes:'敲门'},
+    {mes:'开门'}, {is_user:true,mes:'等一下'}].map(row=>JSON.stringify(row)).join('\n');
+  const {story} = await rpc['story.importChat']({...base,jsonl});
+  assert.equal(story.helperMessageCount,5);
+  const r = await reader(t,story,true);
+  const last = r.page.getByRole('article',{name:'第 3 楼，玩家消息'});
+  await last.getByRole('button',{name:'编辑第 3 楼'}).click();
+  assert.equal(await last.locator('textarea').count(),1);
+  await last.locator('textarea').fill('再等一下');
+  await last.getByRole('button',{name:'保存修改'}).click();
+  await last.locator('.ts-action').filter({hasText:'再等一下'}).waitFor();
+  await restartBackend();
+  await r.page.reload();
+  await r.open();
+  await r.click('消息');
+  await r.result('["独白","敲门","开门","再等一下"]');
+  await r.click('读取');
+  await r.result('{"n":2,"raw":"2","flag":false}');
+  assert.equal(await r.page.locator('[data-focus="redraft"]').count(),0);
 });
 
 test('a player beautifier uses a static panel inside the action and keeps its original input', async t=>{
