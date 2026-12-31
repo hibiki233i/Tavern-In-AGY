@@ -247,6 +247,8 @@ export function applyMessageOp(s: Pick<Story, 'floors' | 'initState' | 'preferre
       }
       if (op.swipeId !== undefined) {
         if (!Number.isInteger(op.swipeId) || op.swipeId < 0 || op.swipeId >= candidates.length) throw Error('候选序号不存在。');
+        if (op.swipeId === index && op.swipes === undefined && op.message === undefined)
+          return { floors: s.floors, unchanged: s.floors.length };
         index = op.swipeId;
       }
       if (op.message !== undefined) {

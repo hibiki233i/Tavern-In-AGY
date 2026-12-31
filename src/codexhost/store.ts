@@ -66,6 +66,8 @@ export type Floor = Pick<Pending, 'key' | 'thread' | 'input' | 'turnId' | 'start
   userOnly?: true;
   /** Without a snapshot of its own, a player-only floor follows the preceding active reply. */
   userState?: true;
+  /** Stable across regenerated floor keys. The active index distinguishes identical drafts. */
+  replyGroup?: string;
   candidates?: Candidate[]; activeCandidate?: number; player?: string;
 };
 

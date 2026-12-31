@@ -47,7 +47,7 @@ async function jobReply(method, params) {
   if (method === 'bg.stop' && key === jobs.get(id)?.key) jobs.delete(id);
   return {...story,backgroundJob:jobs.get(id) ?? null};
 }
-const allowed = new Set(['library','get','story.configure','floor.edit','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
+const allowed = new Set(['card.page','card.replacePreview','card.replace','upload.begin','upload.chunk','upload.abort','story.branch','library','get','story.configure','floor.edit','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
 const server = createServer(async (req, res) => {
   if (req.headers.host === new URL(origin).host) {
     if (req.url === '/' || req.url === '/?sidebar') return res.end(html);
@@ -701,4 +701,94 @@ test('legacy cards restore stored character variables without a resident script 
   await page.frameLocator('.ts-sandbox iframe').frameLocator('iframe').getByText('旧码头',{exact:true}).waitFor();
   const off=await rpc['story.configure']({id:story.id,revision:story.revision,richBridgeEnabled:false});
   assert.equal(off.helperCharacter,undefined);
+});
+
+test('sidebar card replacement previews plain text and changes only selected fields in one run', async t=>{
+  const a = await card('青禾');
+  const b = (await rpc['story.branch']({...a,playthroughName:'第二次'})).story;
+  const {page} = await reader(t,a,true);
+  await page.locator('[data-focus="card-library"]').click();
+  await page.getByRole('button',{name:'更新角色卡 青禾'}).click();
+  const panel = page.locator('.ts-replace');
+  const data = {name:'新名',first_mes:'新开场',description:'<img src=x onerror="window.bad=true">守夜人'};
+  await panel.getByLabel('选择新版角色卡').setInputFiles({name:'更新.json',mimeType:'application/json',
+    buffer:Buffer.from(JSON.stringify({data}))});
+  const group = panel.locator('fieldset').first();
+  await group.getByRole('checkbox',{name:'描述'}).waitFor();
+  assert.match(await group.innerText(), /当前/);
+  assert.equal(await panel.locator('img').count(),0);
+  assert.ok(await panel.evaluate(el=>el.scrollWidth <= el.clientWidth + 1));
+  await group.getByRole('checkbox',{name:'描述'}).check();
+  await panel.getByRole('button',{name:'确认更新 1 个周目'}).click();
+  await page.getByText(/已更新 1 个周目/).waitFor();
+  await restartBackend();
+  assert.equal((await rpc['card.get']({id:a.id})).description,data.description);
+  assert.notEqual((await rpc['card.get']({id:b.id})).description,data.description);
+  assert.equal((await rpc.get({id:a.id})).name,'青禾');
+  assert.equal((await rpc.get({id:a.id})).richBridgeEnabled,false);
+  assert.equal((await rpc.get({id:b.id})).richBridgeEnabled,true);
+});
+
+test('replay forks before an edited action and preserves both drafts on dispatch failure', async t=>{
+  await rpc['externalApi.save']({settings:{enabled:true,url:'https://models.example.org/v1',model:'fake'}});
+  const base = await rpc.create({json:JSON.stringify({name:'舟',first_mes:'渡口'})});
+  const jsonl = [{chat_metadata:{}},{is_user:true,mes:'登船'},{mes:'船开了'},{is_user:true,mes:'问路'},{mes:'向北'}]
+    .map(row=>JSON.stringify(row)).join('\n');
+  const {story} = await rpc['story.importChat']({...base,jsonl});
+  const {page} = await reader(t,story);
+  await page.locator('.ts-draft').fill('原来未发送的行动');
+  await page.getByRole('button',{name:'重演第 2 楼'}).click();
+  await page.locator('.ts-redact textarea').fill('改向西行');
+  await page.getByRole('button',{name:'新建分支并重演'}).click();
+  await page.waitForFunction(()=>document.querySelector('.ts-draft')?.value==='改向西行');
+  await page.locator('.ts-notice').filter({hasText:'Blocked RPC start'}).waitFor();
+  const id = await page.locator('.ts-switch').inputValue();
+  const starts = calls.filter(c=>c.method==='start');
+  assert.equal(starts.length,1);
+  assert.equal(starts[0].params.id,id);
+  assert.equal(starts[0].params.input,'改向西行');
+  assert.notEqual(id,story.id);
+  assert.deepEqual((await rpc.get({id})).floors.map(f=>f.input),['登船']);
+  assert.deepEqual((await rpc.get({id:story.id})).floors.map(f=>f.input),['登船','问路']);
+  await page.locator('.ts-switch').selectOption(story.id);
+  await page.waitForFunction(()=>document.querySelector('.ts-draft')?.value==='原来未发送的行动');
+});
+
+test('replay of the first action keeps it visible before writer setup', async t=>{
+  const base = await rpc.create({json:JSON.stringify({name:'渡口',first_mes:'天亮了'})});
+  const jsonl = [{chat_metadata:{}},{is_user:true,mes:'登船'},{mes:'船开了'}].map(row=>JSON.stringify(row)).join('\n');
+  const {story} = await rpc['story.importChat']({...base,jsonl});
+  const {page} = await reader(t,story,true);
+  await page.getByRole('button',{name:'重演第 1 楼'}).click();
+  await page.locator('.ts-redact textarea').fill('不上船');
+  await page.getByRole('button',{name:'新建分支并重演'}).click();
+  assert.equal(await page.locator('.ts-draft').inputValue(),'不上船');
+  assert.equal(calls.find(c=>c.method==='story.branch').params.fromFloor,0);
+  assert.equal(calls.some(c=>c.method==='start'),false);
+});
+
+test('card replacement drops an old preview after a failed file change and revokes the assistant before readback', async t=>{
+  const a = await card('渡口');
+  const {page, panel:assistant} = await reader(t,a);
+  await assistant.locator('iframe').waitFor({state:'attached'});
+  await page.locator('[data-focus="card-library"]').click();
+  await page.getByRole('button',{name:'更新角色卡 渡口'}).click();
+  const panel = page.locator('.ts-replace');
+  const pick = text=>panel.getByLabel('选择新版角色卡').setInputFiles({name:'新.json',mimeType:'application/json',
+    buffer:Buffer.from(text)});
+  const good = JSON.stringify({name:'渡口',first_mes:'天亮了'});
+  await pick(good);
+  await panel.getByRole('checkbox',{name:'开场及备选开场'}).check();
+  await pick('{');
+  await page.getByText(/这个 JSON 文件无法解析/).waitFor();
+  assert.equal(await panel.getByRole('button',{name:/确认更新/}).count(),0);
+  assert.equal(calls.some(c=>c.method==='card.replace'),false);
+  await pick(good);
+  await panel.getByRole('checkbox',{name:'开场及备选开场'}).check();
+  await page.route(origin+'/rpc', route=>route.request().postDataJSON().method==='get'
+    ? route.fulfill({json:{error:'测试读取失败'}}) : route.continue());
+  await panel.getByRole('button',{name:'确认更新 1 个周目'}).click();
+  await page.getByText(/角色卡已保存，重新读取失败/).waitFor();
+  assert.equal(await assistant.locator('iframe').count(),0);
+  assert.equal((await rpc.get({id:a.id})).richBridgeEnabled,false);
 });

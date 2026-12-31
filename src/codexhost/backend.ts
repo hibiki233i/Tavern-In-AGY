@@ -15,6 +15,7 @@ import { BUILTIN_SENSITIVE_WORDS, filterSensitiveWordsToBopomofo } from '../core
 import { BUILTIN_PADDING_CORPUS } from '../core/prompt-padding.js';
 import { archiveJson, parseArchive, stChatJsonl } from './archive.js';
 import { clearInbox, IMAGE_LIMIT, ImageStore, imageTask, placeReference, takeInbox, type ImageBrief } from './images.js';
+import { replacementChanges, replaceFields, type Replacement, type ReplacementSelection } from './card-replacement.js';
 import * as editors from './editors.js';
 import * as addons from './memory-addons.js';
 import type { BackgroundJob, BackgroundJobKind } from './store.js';
@@ -43,7 +44,7 @@ import { applyMessageOp, chatParts, chatVariablesFrom, generationTask, helperAcc
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
   readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
-export const HOST_VERSION = '0.12.1';
+export const HOST_VERSION = '0.13.0';
 function hostVersions() {
   try {
     const { version } = JSON.parse(readFileSync(new URL('./manifest.json', import.meta.url), 'utf8'));
@@ -410,7 +411,7 @@ function completedFloors(s: Story, mode: Draft['mode'], turn: Turn, text: string
     : parseFloor(baseState, turn, text, { userName: turn.player ?? s.player, charName: s.card.name });
   if (previous) {
     const candidates = [...candidatesOf(previous), ...candidatesOf(floor)];
-    floors.push(activateCandidate(floor, candidates, candidates.length - 1));
+    floors.push(activateCandidate({ ...floor, replyGroup: previous.replyGroup ?? previous.key }, candidates, candidates.length - 1));
   } else {
     floors.push(floor);
   }
@@ -560,6 +561,7 @@ function retainedMessageVars(s: Story, floors: Floor[], refs = messageRefs({ flo
 }
 
 export class Studio {
+  private readonly replacements = new Map<string, Replacement>();
   private readonly file: string;
   private stories: Story[];
   private readonly libraryFile: string;
@@ -1020,7 +1022,7 @@ export class Studio {
   library() {
     const { defaultConfig, ...status } = this.directorStatus();
     return {
-      ...status, versions: hostVersions(), defaultDirector: defaultConfig, ...this.imageSettingsView(), ...this.defaultsView(),
+      ...status, cardReplacement: true, branchReplay: true, versions: hostVersions(), defaultDirector: defaultConfig, ...this.imageSettingsView(), ...this.defaultsView(),
       externalApi: this.getExternalApi(), helperScripts: this.data.helperScripts.map(helperSummary),
       paddingCorpus: BUILTIN_PADDING_CORPUS.map(({ id, title }) => ({ id, title })),
       builtinSensitiveWordCount: BUILTIN_SENSITIVE_WORDS.length,
@@ -1237,6 +1239,83 @@ export class Studio {
   async ensureEjsForStory(s: Story) {
     if (s.ejsEnabled && !isHostEjsLoaded() && hasEjsInStory(s, this.data, this.memory(s))) await this.ensureEjs();
   }
+  previewReplacement(id: string, kind: string, data: string) {
+    const { cardId } = this.get({ id });
+    if (kind !== 'card_png' && kind !== 'card_json') throw Error('请上传 PNG 或 JSON 角色卡。');
+    const bytes = kind === 'card_png' ? Buffer.from(data, 'base64') : undefined;
+    const incoming = storeCard(bytes ? parseCharacterCardPng(bytes) : parseCharacterCardJson(JSON.parse(data)));
+    const png = bytes && bytes.length <= IMAGE_LIMIT ? bytes : undefined;
+    const token = randomUUID();
+    const preview: Replacement = { expires: Date.now() + 300000, cardId, incoming, png, runs: new Map() };
+    const runs = this.stories.filter(s => s.cardId === cardId).map(s => {
+      const changes = replacementChanges(s.card, incoming);
+      preview.runs.set(s.id, { revision: s.revision, avatar: s.card.avatarImage, changes });
+      return { id: s.id, name: s.playthroughName, count: s.floors.length, changes };
+    });
+    const result = checkedResponse({ token, avatar: !!png, oversizedAvatar: !!bytes && !png, runs });
+    while (this.replacements.size >= 3) this.replacements.delete(this.replacements.keys().next().value!);
+    this.replacements.set(token, preview);
+    return result;
+  }
+
+  async applyReplacement(p: ReplacementSelection) {
+    const preview = this.replacements.get(p.token);
+    if (!preview || preview.expires <= Date.now()) {
+      this.replacements.delete(p.token);
+      throw Error('预览已失效，请重新选择文件。');
+    }
+    const avatar = p.avatar === true;
+    if (avatar && !preview.png) throw Error('预览中没有可更新的头像。');
+    if (!Array.isArray(p.targets) || p.targets.length > preview.runs.size || (!p.targets.length && !avatar))
+      throw Error('请选择要更新的周目和字段。');
+    const edits = new Map<string, string[]>();
+    for (const target of p.targets) {
+      if (!target || !preview.runs.has(target.id) || edits.has(target.id)) throw Error('周目不在预览中或重复选择。');
+      edits.set(target.id, target.fields);
+    }
+    // Loading QuickJS can yield. Do it before the final idle/revision checks for the whole batch.
+    for (const id of edits.keys()) await this.ensureEjsForStory(this.get({ id }));
+    if (preview !== this.replacements.get(p.token) || preview.expires <= Date.now()) throw Error('请重新预览角色卡。');
+    const group = this.stories.filter(s => s.cardId === preview.cardId);
+    const targets = avatar ? group : group.filter(s => edits.has(s.id));
+    if (targets.length !== (avatar ? preview.runs.size : edits.size)) throw Error('周目已更新，请重新预览。');
+    const changes = new Map<string, Story>();
+    for (const s of targets) {
+      const prior = preview.runs.get(s.id);
+      if (!prior || prior.avatar !== s.card.avatarImage) throw Error('角色卡已更新，请重新预览。');
+      this.idle({ id: s.id, revision: prior.revision });
+      const next = edits.has(s.id) ? replaceFields(s, preview, edits.get(s.id)!, p.confirmScripts === true) : { ...s };
+      next.revision++;
+      changes.set(s.id, next);
+    }
+    let image: string | undefined;
+    try {
+      if (avatar) image = this.images.save(preview.png!);
+      for (const story of changes.values()) {
+        if (image) story.card = { ...story.card, avatarImage: image };
+        checkSize(story.card, '卡片文本');
+        if (edits.has(story.id)) {
+          const old = this.get(story);
+          if (Boolean(this.opening(old).trim()) !== Boolean(this.opening(story).trim()) &&
+              (addons.hasTableDbDataToProtect(this.table(old)) || this.archive(old).lastProcessedOrdinal))
+            throw Error('此周目已有记忆数据，不能改变开场是否为空。请保留原开场或另开周目。');
+          this.checkInitialView(story, this.data);
+        }
+        checkedResponse(this.view(story));
+      }
+      const next = this.stories.map(s => changes.get(s.id) ?? s);
+      const result = checkedResponse({ updated: [...changes.keys()], stories: this.list(next) });
+      writeJson(this.file, next);
+      this.stories = next;
+      this.replacements.delete(p.token);
+      this.pruneHelperTransfers();
+      return result;
+    } catch (error) {
+      if (image && !this.stories.some(s => s.card.avatarImage === image)) rmSync(join(this.images.dir, image), { force: true });
+      throw error;
+    }
+  }
+
   private initialStory({json,png,player,personaId}: Create): Story {
     if (!json && !png) throw Error('请选择角色卡。');
     const bytes = png ? Buffer.from(png, 'base64') : null;
@@ -1550,7 +1629,9 @@ export class Studio {
     const vars = retainedMessageVars(s, edit.floors);
     const next = { ...s, revision: s.revision + 1, floors: edit.floors, bindings: {}, helperMessageVars: vars };
     if (jsonBytes(next) > 64 * 1024 * 1024) throw Error('存档过大。');
-    return this.saveFloors(next, edit.unchanged);
+    const op = p.change as MessageOp;
+    const switching = op.op === 'set' && op.swipeId !== undefined && op.message === undefined && op.swipes === undefined;
+    return this.saveFloors(next, edit.unchanged, switching);
   }
   private helperBook(s: Story, name: unknown) {
     if (typeof name !== 'string' || !name.trim()) throw Error('请指定世界书名称。');
@@ -2023,7 +2104,7 @@ export class Studio {
     this.save(story);
     return response;
   }
-  branch(p: Revision & { fromFloor?: number; playthroughName?: string }) {
+  branch(p: Revision & { fromFloor?: number; playthroughName?: string; replay?: boolean }) {
     const s = this.idle(p);
     const count = p.fromFloor === undefined ? 0 : inRange(p.fromFloor, 0, s.floors.length, '分支楼层');
     const original = count && s.helperChatLorebookId && this.data.lorebooks.find(b => b.id === s.helperChatLorebookId);
@@ -2040,6 +2121,11 @@ export class Studio {
       }
     }
     const branch = this.newPlaythrough(s, count, p.playthroughName, s.greetingIndex, clone);
+    if (p.replay === true && count === 0) {
+      branch.initState = structuredClone(s.initState);
+      if (s.helperMessageVars?.opening) branch.helperMessageVars = { opening: structuredClone(s.helperMessageVars.opening) };
+      this.checkInitialView(branch, this.data);
+    }
     const previous = this.data.lorebooks;
     if (clone) this.updateLibrary({ lorebooks: [...previous, clone] });
     try {
@@ -2226,6 +2312,9 @@ export class Studio {
     await this.ensureEjsForStory(s);
     // A pending plan belongs to the next action, including when a reroll repeats its text.
     const memory = this.memory(s, retry ? undefined : input);
+    // Only rewind the private copy used to compose. A cancelled retry leaves the active reply intact.
+    if (retry && memory.tableDbState)
+      addons.tableForPrefix(memory.tableDbState, addons.currentStoryOrdinal(s, this.opening(s)) - 1);
     const composed = composePrompt(s, input, this.data, {
       ...memory, ...budget, historyFloors, baseState: historyFloors.at(-1)?.state ?? s.initState,
     });
@@ -2816,6 +2905,7 @@ export class Studio {
   editTable(p: Revision & addons.RowEdit, op: Parameters<typeof addons.editTable>[1]) {
     const s = this.idle(p), db = this.table(s);
     const rowId = addons.editTable(db, op, p, s.tableDbConfig.specialIndexLockEnabled);
+    addons.captureManualEdit(db, addons.currentStoryOrdinal(s, this.opening(s)), !!s.floors.length);
     return { rowId, ...this.saveTable({ ...s, revision: s.revision + 1 }, db) };
   }
   exportTemplate(p: Ref & { includeDataRows?: boolean }) {
@@ -2841,6 +2931,7 @@ export class Studio {
   rollbackTable(p: Revision & { ordinal: number }) {
     const s = this.idle(p), db = this.table(s);
     const result = addons.rollbackTable(db, inRange(p.ordinal, 0, addons.currentStoryOrdinal(s, this.opening(s)), '楼层'));
+    addons.dropReplySnapshots(db, p.ordinal);
     return { ...result, ...this.saveTable({ ...s, revision: s.revision + 1 }, db) };
   }
 
@@ -3118,7 +3209,7 @@ export class Studio {
     let saved: Story;
     try {
       const floors = completedFloors(current, mode, { ...turn, startedAt }, rawText);
-      saved = this.saveFloors({ ...next, floors }, mode === 'regenerate' ? floors.length - 1 : undefined);
+      saved = this.saveFloors({ ...next, floors }, mode === 'regenerate' ? floors.length - 1 : undefined, mode === 'regenerate');
     } catch (error) {
       if (!(error instanceof FloorError) || !/<\/?update(?:variable)?\b/i.test(rawText)) throw error;
       // Direct Studio callers can still retry a rejected read-only write on the same turn.
@@ -3144,7 +3235,7 @@ export class Studio {
     const floors = completedFloors(story, mode, turn, p.text, p.ignoreUpdate === true);
     const next = { ...story, floors, draft: undefined, pendingPlotPlan: undefined, revision: story.revision + 1 };
     checkedResponse(this.view(next));
-    return this.saveFloors(next, mode === 'regenerate' ? floors.length - 1 : undefined);
+    return this.saveFloors(next, mode === 'regenerate' ? floors.length - 1 : undefined, mode === 'regenerate');
   }
   discardDraft(p: Revision) {
     const { story, draft } = this.currentDraft(p);
@@ -3251,13 +3342,14 @@ export class Studio {
       if (floor.state !== state) s.floors[i] = { ...floor, state };
     }
   }
-  private saveFloors(next: Story, unchangedCount?: number) {
+  private saveFloors(next: Story, unchangedCount?: number, switching = false) {
     if (unchangedCount !== undefined) this.syncPlayerStates(next, unchangedCount);
     const saved = { ...next, pendingPlotPlan: undefined,
       ...(next.helperMessageVars && { helperMessageVars: retainedMessageVars(next, next.floors) }) };
     if (unchangedCount === undefined) return this.save(saved);
     const prefix = { ...saved, floors: saved.floors.slice(0, unchangedCount) };
-    addons.syncAddonsAfterFloorChange(this.dir, prefix, this.opening(prefix), () => this.save(saved));
+    const change = switching ? { before: this.get(next), after: saved } : undefined;
+    addons.syncAddonsAfterFloorChange(this.dir, prefix, this.opening(prefix), () => this.save(saved), change);
     return saved;
   }
   undo(p:Selection) {
@@ -3298,7 +3390,10 @@ export class Studio {
     if (floor.userOnly) throw Error('独立玩家消息没有候选。');
     const candidates = candidatesOf(floor);
     const index = inRange(p.candidateIndex, 0, candidates.length - 1, '候选序号');
-    return this.replaceFloor(s, i, activateCandidate(floor, candidates, index));
+    if (index === (floor.activeCandidate ?? 0)) return s;
+    const floors = s.floors.slice();
+    floors[i] = activateCandidate(floor, candidates, index);
+    return this.saveFloors({ ...s, revision: s.revision + 1, floors, bindings: {} }, i, true);
   }
   patchState(p: Revision & { state: Story['initState'] }) {
     const s = this.idle(p);
@@ -3555,6 +3650,11 @@ export function activate(ctx: Context) {
       async result => detailResponse(await result));
 
   const uploads = new editors.Uploads();
+  register('card.replacePreview', ({ id, uploadId }: { id: string; uploadId: string }) => {
+    const { kind, data } = uploads.take(uploadId);
+    return studio.previewReplacement(id, kind, data);
+  });
+  register('card.replace', studio.applyReplacement);
   register('upload.begin', uploads.begin.bind(uploads));
   register('upload.chunk', uploads.chunk.bind(uploads));
   register('upload.abort', uploads.abort.bind(uploads));

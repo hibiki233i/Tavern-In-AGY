@@ -14,7 +14,7 @@ import type {
 } from './table-db-types.js';
 
 const MAX_DB_LOGS = 50;
-const MAX_SNAPSHOTS = 120;
+export const MAX_SNAPSHOTS = 120;
 
 export function isChronicleSheetName(name: string): boolean {
   const n = String(name || '').trim();
@@ -1015,24 +1015,26 @@ export function applyTableEditCommands(
   return { appliedCount, blockedByLockCount, warnings };
 }
 
+export function snapshotTableData(state: StoryTableDatabaseState) {
+  const sheets: Record<string, string[][]> = {};
+  for (const [uid, sheet] of Object.entries(state.sheets)) sheets[uid] = cloneSheetContent(sheet.content);
+  return { sheets, lastProcessedOrdinalBySheet: { ...state.lastProcessedOrdinalBySheet },
+    lockedRowsBySheet: Object.fromEntries(Object.entries(state.lockedRowsBySheet).map(([uid, ids]) => [uid, [...ids]])) };
+}
+
 export function captureTableFloorSnapshot(
   state: StoryTableDatabaseState,
   ordinal: number,
+  data = snapshotTableData(state),
 ): void {
   if (!Number.isFinite(ordinal) || ordinal <= 0) return;
-  const sheetsCopy: Record<string, string[][]> = {};
-  for (const [uid, sheet] of Object.entries(state.sheets)) {
-    sheetsCopy[uid] = cloneSheetContent(sheet.content);
-  }
   const snap: TableFloorSnapshot = {
-    ordinal,
-    capturedAt: new Date().toISOString(),
-    sheets: sheetsCopy,
-    lastProcessedOrdinalBySheet: { ...state.lastProcessedOrdinalBySheet },
+    ordinal, capturedAt: new Date().toISOString(),
+    sheets: data.sheets, lastProcessedOrdinalBySheet: data.lastProcessedOrdinalBySheet, lockedRowsBySheet: data.lockedRowsBySheet,
   };
   state.floorSnapshots[ordinal] = snap;
 
-  // Prune oldest snapshots beyond cap while keeping ordinal 1 & latest entries
+  // Prune the oldest snapshots beyond the cap.
   const keys = Object.keys(state.floorSnapshots)
     .map((k) => Number(k))
     .filter(Number.isFinite)

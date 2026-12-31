@@ -10,6 +10,7 @@ import { isHostEjsLoaded, renderDisplayText } from '../src/codexhost/composer.js
 import { loreEntryFrom, storeLibraryVariables } from '../src/codexhost/helper-host.js';
 import { ExternalRuns, maskApiKey, type ProxyFn } from '../src/codexhost/external-api.js';
 import { activate, Studio, SETUP, cli, type Runner } from '../src/codexhost/backend.js';
+import { newTableDb, applyTableFillOutput, tableForPrefix } from '../src/codexhost/memory-addons.js';
 import { parseLorebookJson } from '../src/core/lorebook-engine.js';
 import { nativeWorldInfo } from '../src/core/world-info.js';
 import { DIRECTOR_SETUP, MANAGED_ROLE_SLUGS, readRoleInstructions, SUBAGENT_TIERS } from '../src/codexhost/roles.js';
@@ -619,12 +620,12 @@ function ordered(text: string, parts: string[]) {
   }
 }
 
-it('exposes all 121 Host RPCs and initializes private JSON files', async () => {
+it('exposes all 123 Host RPCs and initializes private JSON files', async () => {
   const { dir } = fixture();
   const { names, call } = api(dir);
-  expect(names).toHaveLength(121);
+  expect(names).toHaveLength(123);
   expect(names.sort()).toEqual([
-    'card.page', 'card.cover', 'card.favorite', 'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
+    'card.page', 'card.cover', 'card.favorite', 'card.replacePreview', 'card.replace', 'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
     'catalog', 'previewDetail', 'story.configure', 'preset.import', 'preset.get', 'preset.togglePrompt',
     'preset.delete', 'lorebook.import', 'lorebook.get', 'lorebook.toggleEntry', 'lorebook.delete', 'lorebook.setGlobal',
     'persona.save', 'persona.activate', 'persona.delete', 'regex.import', 'regex.toggle', 'regex.delete',
@@ -5116,4 +5117,283 @@ it('limits QRF to six distinct additions, then invalidates the whole plan on a g
   const alternate = studio.preview({ ...params, revision: changed.revision });
   expect(alternate).toContain('【已选行动】返程');
   expect(alternate).not.toMatch(/补充-|出港计划/);
+});
+
+it('restores per-candidate TableDB rows, manual changes, locks and progress after regeneration and restart', async () => {
+  const f = directorFixture(), { studio, cc, selection, dir } = f;
+  await f.setup();
+  studio.configure({ ...selection, directorMode: 'subagent', tableDbConfig: { enabled: true } });
+  const current = () => studio.get(cc);
+  const fill = async (text: string) => {
+    const job = (await studio.fillStart(current())).backgroundJob!;
+    nativeResult(f, job.key, tableInsert.replace('雨夜', text));
+    await studio.syncBackground(cc);
+  };
+  await fill('开场');
+  // Give both identical replies the same timestamp, as a fast provider or import can do.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  await studio.bind({ ...cc, revision: current().revision });
+  await studio.start({ ...cc, revision: current().revision });
+  f.finish(cc.thread, '出发');
+  await studio.sync(cc);
+  const firstStart = current().floors[0].startedAt;
+  await fill('甲');
+  const db = () => studio.getTableDb(cc);
+  const rowId = db().state.sheets[sheetUid].content.at(-1)![0];
+  studio.editTable({ ...current(), sheetUid, rowId, colIndex: 1, value: '甲手改' }, 'updateCell');
+  studio.editTable({ ...current(), sheetUid, rowId }, 'toggleRowLock');
+  expect(studio.preview({ ...cc, revision: current().revision })).toContain('甲手改');
+  await studio.regenerate({ ...cc, revision: current().revision });
+  expect(f.sent.at(-1)).not.toContain('甲手改');
+  expect(f.sent.at(-1)).toContain('开场');
+  expect(db().stats.lockedRows).toBe(1);
+  f.finish(cc.thread, '出发');
+  await studio.sync(cc);
+  expect(current().floors[0].startedAt).toBe(firstStart);
+  expect(db().stats).toMatchObject({ totalRows: 1, lockedRows: 0, boundaryOrdinal: 1 });
+  await fill('乙');
+  const next = new Studio(dir, f.run, f.host);
+  const select = (id: string, candidateIndex: number) => next.selectCandidate({ ...next.get({ id }), floorIndex: 1, candidateIndex });
+  const a = select(cc.id, 0);
+  const restored = next.getTableDb(a);
+  expect(restored.stats).toMatchObject({ totalRows: 2, lockedRows: 1, boundaryOrdinal: 2 });
+  expect(restored.state.sheets[sheetUid].content.at(-1)![1]).toBe('甲手改');
+  expect(next.view(a).dueBackground.tableDbDue).toBe(false);
+  expect(JSON.stringify(restored)).not.toContain('乙');
+  expect(readFileSync(join(dir, 'stories-v1.json'), 'utf8')).not.toContain('甲手改');
+  const branch = next.branch({ ...a, fromFloor: 1 }).story;
+  const b = select(branch.id, 1);
+  expect(next.getTableDb(b).state.sheets[sheetUid].content.at(-1)![1]).toBe('乙');
+  expect(next.getTableDb(b).stats.lockedRows).toBe(0);
+  expect(next.getTableDb(a).stats.lockedRows).toBe(1);
+  next.editFloor({ ...b, floorIndex: 1, input: '换行动', text: '出发' });
+  expect(next.getTableDb(select(branch.id, 0)).stats.totalRows).toBe(1);
+  next.deleteStory(branch);
+  expect(readdirSync(join(dir, 'table-db'))).not.toContain(branch.id + '.json');
+  expect(next.getTableDb(select(cc.id, 1)).state.sheets[sheetUid].content.at(-1)![1]).toBe('乙');
+});
+
+async function previewUpdate(call: ReturnType<typeof api>['call'], id: string, data: string | Buffer) {
+  const binary = Buffer.isBuffer(data);
+  const { uploadId } = await call('upload.begin', { kind: binary ? 'card_png' : 'card_json', totalBytes: Buffer.byteLength(data) });
+  await call('upload.chunk', { uploadId, index: 0, data: binary ? data.toString('base64') : data });
+  return call('card.replacePreview', { id, uploadId });
+}
+
+it('previews a card replacement without writes and applies selected fields per playthrough, revoking script access', async () => {
+  const { studio, dir, cc } = fixture(), story = studio.get(cc);
+  const s = studio.configure({ ...story, richDisplayEnabled: true, richBridgeEnabled: true, helperAccess: { directWrite: true } });
+  const b = studio.branch({ id: s.id, revision: s.revision }).story;
+  const { call } = api(dir);
+  const file = join(dir, 'stories-v1.json'), before = readFileSync(file, 'utf8');
+  const json = JSON.stringify({ data: { ...card.data, name: '新名字', description: '夜幕', first_mes: '新开场',
+    extensions: { tavern_helper: { scripts: [{ name: '新脚本', content: 'void 0', enabled: true }] } } } });
+  const preview = await previewUpdate(call, s.id, json);
+  expect(readFileSync(file, 'utf8')).toBe(before);
+  expect(preview.runs).toHaveLength(2);
+  expect(preview.runs[0].changes.map((c: any) => c.field).sort()).toEqual(['description', 'name', 'opening', 'tavernHelperScripts']);
+  const update = { token: preview.token, targets: [{ id: s.id, fields: ['description', 'tavernHelperScripts'] }] };
+  await expect(call('card.replace', { ...update, targets: [{ id: s.id, fields: ['avatarImage'] }] })).rejects.toThrow();
+  await expect(call('card.replace', update)).rejects.toThrow(/脚本/);
+  const result = await call('card.replace', { ...update, confirmScripts: true });
+  expect(result.updated).toEqual([s.id]);
+  await expect(call('card.replace', update)).rejects.toThrow(/预览/);
+  const reload = new Studio(dir);
+  expect(reload.get(s)).toMatchObject({ id: s.id, cardId: story.cardId, richDisplayEnabled: false, richBridgeEnabled: false,
+    helperAccess: { directWrite: false, openHttps: false }, card: { name: '青禾', description: '夜幕',
+      firstMessage: card.data.first_mes, importedAt: story.card.importedAt, tavernHelperScripts: [{ name: '新脚本' }] } });
+  expect(reload.get(b)).toMatchObject({ revision: b.revision, richBridgeEnabled: true, card: { description: card.data.description } });
+});
+
+it('rejects stale multi-run card replacements atomically and shares a PNG avatar only on request', async () => {
+  const { studio, dir, cc } = fixture(), story = studio.get(cc);
+  const b = studio.branch(story).story;
+  const { call } = api(dir);
+  const json = JSON.stringify({ data: { ...card.data, description: '新描述' } });
+  const png = tinyPng(Buffer.from('chara\0' + Buffer.from(json).toString('base64')));
+  const preview = await previewUpdate(call, story.id, png);
+  expect(preview.avatar).toBe(true);
+  await call('story.configure', { id: b.id, revision: b.revision, player: '来客' });
+  const targets = [story, b].map(({ id }) => ({ id, fields: ['description'] }));
+  await expect(call('card.replace', { token: preview.token, targets, avatar: true })).rejects.toThrow(/更新|预览/);
+  expect(new Studio(dir).get(story).card.description).toBe(card.data.description);
+  const fresh = await previewUpdate(call, story.id, png);
+  await call('card.replace', { token: fresh.token, targets: targets.slice(0, 1), avatar: true });
+  const reload = new Studio(dir), image = reload.get(b).card.avatarImage;
+  expect(image).toBeTruthy();
+  expect(reload.get(story).card).toMatchObject({ description: '新描述', avatarImage: image });
+  expect(reload.get(b).card.description).toBe(card.data.description);
+  const last = await previewUpdate(call, b.id, json);
+  await call('card.replace', { token: last.token, targets: targets.slice(1) });
+  expect(new Studio(dir).get(b).card.avatarImage).toBe(image);
+});
+
+it('keeps manual-only TableDB rows isolated with TableDB off and treats repeated helper swipes as no-ops', async () => {
+  const { studio, cc, dir } = fixture();
+  const enabled = studio.configure({ ...cc, richDisplayEnabled: true, richBridgeEnabled: true, helperAccess: { directWrite: true } });
+  const jsonl = [{chat_metadata:{}},{is_user:true,mes:'走'},{mes:'甲',swipe_id:0,swipes:['甲','乙']}]
+    .map(row => JSON.stringify(row)).join('\n');
+  const { story } = studio.importChat({ ...enabled, jsonl });
+  const first = studio.editTable({ ...story, sheetUid, values: ['甲手填'] }, 'addRow').view;
+  const same = studio.helperMessages({ ...first, change: { op: 'set', id: 2, swipeId: 0 } });
+  expect(same.revision).toBe(first.revision);
+  expect(studio.getTableDb(same).stats.totalRows).toBe(1);
+  const b = studio.helperMessages({ ...same, change: { op: 'set', id: 2, swipeId: 1 } });
+  expect(studio.getTableDb(b).stats.totalRows).toBe(0);
+  studio.editTable({ ...b, sheetUid, values: ['乙手填'] }, 'addRow');
+  const reload = new Studio(dir);
+  const on = reload.configure({ id:b.id, revision:reload.get(b).revision, tableDbConfig: { enabled: true } });
+  const a = reload.selectCandidate({ ...on, floorIndex: 1, candidateIndex: 0 });
+  expect(reload.getTableDb(a).state.sheets[sheetUid].content[1][1]).toBe('甲手填');
+  expect(reload.getTableDb(a).stats.boundaryOrdinal).toBe(0);
+});
+
+it('restores the locks and rows at the selected floor without later edits or prefix lock leakage', async () => {
+  const { studio, cc, finish } = fixture();
+  const s = studio.configure({ ...cc, tableDbConfig: {enabled:true} });
+  const { rowId } = studio.editTable({ ...s, sheetUid, values: ['开场行'] }, 'addRow');
+  const now = () => studio.get(cc);
+  const params = () => ({ ...cc, revision: now().revision });
+  const row = () => ({ ...now(), sheetUid, rowId, colIndex: 1 });
+  await studio.bind(params());
+  await studio.start(params());
+  finish(cc.thread, '甲');
+  await studio.sync(cc);
+  studio.editTable({ ...row(), value: '甲手改' }, 'updateCell');
+  studio.editTable(row(), 'toggleRowLock');
+  await studio.regenerate(params());
+  finish(cc.thread, '乙');
+  await studio.sync(cc);
+  expect(studio.getTableDb(cc).stats.lockedRows).toBe(0);
+  expect(studio.getTableDb(cc).state.sheets[sheetUid].content[1][1]).toBe('开场行');
+  const select = (candidateIndex: number) => studio.selectCandidate({ ...now(), floorIndex:1, candidateIndex });
+  select(0);
+  expect(studio.getTableDb(cc).stats.lockedRows).toBe(1);
+  await studio.bind({ ...params(), thread: 'cc2' });
+  await studio.start({ ...params(), thread: 'cc2' });
+  finish('cc2', '下一楼');
+  await studio.sync(cc);
+  studio.editTable(row(), 'toggleRowLock');
+  studio.editTable({ ...row(), value: '未来记录' }, 'updateCell');
+  select(1);
+  expect(studio.getTableDb(cc).stats.lockedRows).toBe(0);
+  select(0);
+  expect(studio.getTableDb(cc).state.sheets[sheetUid].content[1][1]).toBe('甲手改');
+  expect(studio.getTableDb(cc).stats.lockedRows).toBe(1);
+});
+
+it('keeps edited opening state and chat variables through card replacement and a first-action replay', async () => {
+  const { studio, cc, dir } = fixture();
+  const changed = studio.patchState({ ...cc, state: { 票: 8 } });
+  studio.editVars({ ...changed, key: '方向', value: '西' }, 'set');
+  const { call } = api(dir);
+  const json = JSON.stringify({ data: { ...card.data, description: '新描述' } });
+  const preview = await previewUpdate(call, cc.id, json);
+  await call('card.replace', { token: preview.token, targets: [{ id:cc.id, fields:['description'] }] });
+  const reload = new Studio(dir), s = reload.get(cc);
+  expect(s).toMatchObject({ initState: { 票:8 }, chatVariables: { 方向:'西' } });
+  const fork = reload.branch({ ...s, fromFloor:0, replay:true });
+  expect(reload.get(fork.story)).toMatchObject({ initState: { 票:8 }, chatVariables: { 方向:'西' } });
+});
+
+it('rejects opening offset changes with existing TableDB data while allowing other preview fields', async () => {
+  const { studio, cc, dir } = fixture();
+  studio.editTable({ ...cc, sheetUid, values:['保留'] }, 'addRow');
+  const { call } = api(dir);
+  const json = JSON.stringify({ data: { ...card.data, first_mes:'', description:'新版' } });
+  const { token } = await previewUpdate(call, cc.id, json);
+  const update = (fields: string[]) => call('card.replace', { token, targets:[{id:cc.id, fields}] });
+  await expect(update(['opening'])).rejects.toThrow(/记忆数据/);
+  await update(['description']);
+  const reload = new Studio(dir);
+  expect(reload.get(cc).card).toMatchObject({ firstMessage:card.data.first_mes, description:'新版' });
+  expect(reload.getTableDb(cc).stats.totalRows).toBe(1);
+});
+
+it('keeps later rows out of an earlier TableDB catch-up snapshot for a different sheet', () => {
+  const { studio, cc } = fixture();
+  const db = newTableDb(studio.get(cc)), [a,b] = db.sheetOrder;
+  applyTableFillOutput(db, tableInsert.replace('雨夜','早期'), 1, [a], 'subagent');
+  applyTableFillOutput(db, tableInsert.replace('雨夜','未来'), 3, [a], 'subagent');
+  applyTableFillOutput(db, '<tableEdit></tableEdit>', 2, [b], 'subagent');
+  tableForPrefix(db,2);
+  expect(db.lastProcessedOrdinalBySheet).toMatchObject({[a]:1,[b]:2});
+  expect(JSON.stringify(db.sheets[a].content)).toContain('早期');
+  expect(JSON.stringify(db.sheets[a].content)).not.toContain('未来');
+});
+
+it('preserves inactive TableDB snapshots and all floors when a card update removes an alternate greeting', async () => {
+  const { studio, dir, cc, finish } = fixture();
+  const s = studio.create({ json: JSON.stringify({ name:'船长',first_mes:'晨',alternate_greetings:['夜'] }) });
+  studio.configure({ id:s.id,revision:s.revision,greetingIndex:1 });
+  const params = () => ({ ...cc, id:s.id, revision:studio.get(s).revision });
+  await studio.bind(params());
+  await studio.start(params());
+  finish(cc.thread,'起锚');
+  await studio.sync(s);
+  studio.editTable({ ...params(), sheetUid, values:['夜航'] },'addRow');
+  await studio.regenerate(params());
+  finish(cc.thread,'休息');
+  await studio.sync(s);
+  const before = studio.get(s), { call } = api(dir);
+  const { token } = await previewUpdate(call,s.id,JSON.stringify({name:'船长',first_mes:'午后'}));
+  await call('card.replace',{token,targets:[{id:s.id,fields:['opening']}]});
+  const reload = new Studio(dir), edited = reload.get(s);
+  expect(edited.greetingIndex).toBe(0);
+  expect(edited.floors).toEqual(JSON.parse(JSON.stringify(before.floors)));
+  const a = reload.selectCandidate({ ...edited, floorIndex:1,candidateIndex:0 });
+  expect(reload.getTableDb(a).state.sheets[sheetUid].content[1][1]).toBe('夜航');
+});
+
+it('keeps the active TableDB on cancelled rerolls, rejects busy card replacement and ignores a late fill after a swipe', async () => {
+  const { dir, cc, run } = fixture(), pending = gate();
+  const proxy = vi.fn<ProxyFn>(async () => { await pending.wait; return chatReply(tableInsert); });
+  const studio = new Studio(dir, run, undefined, proxy);
+  studio.saveExternalApi({ settings:externalSettings });
+  const s = studio.configure({ ...cc, backgroundExecutor:'external_api', tableDbConfig:{enabled:true} });
+  const jsonl = [{chat_metadata:{}},{is_user:true,mes:'敲门'},{mes:'甲',swipes:['甲','乙'],swipe_id:0}]
+    .map(row=>JSON.stringify(row)).join('\n');
+  const { story } = studio.importChat({ ...s,jsonl });
+  const { view } = studio.editTable({ ...story,sheetUid,values:['甲手改'] },'addRow');
+  const edit = studio.previewReplacement(view.id,'card_json',JSON.stringify({name:'新卡',description:'夜色'}));
+  const reroll = await studio.regenerate({ id:view.id,revision:view.revision,harness:'external-api' });
+  await expect(studio.applyReplacement({token:edit.token,targets:[{id:view.id,fields:['name']}]})).rejects.toThrow(/正在生成/);
+  await studio.stop({ id:view.id,key:reroll.pending!.key });
+  expect(studio.getTableDb(view).state.sheets[sheetUid].content[1][1]).toBe('甲手改');
+  const job = (await studio.fillStart(studio.get(view))).backgroundJob!;
+  await studio.stopBackground({id:view.id,key:job.key});
+  const b = studio.selectCandidate({ ...studio.get(view),floorIndex:1,candidateIndex:1 });
+  pending.release();
+  await new Promise(resolve=>setImmediate(resolve));
+  await studio.syncBackground(b);
+  expect(studio.getTableDb(b).stats.totalRows).toBe(0);
+  const a = studio.selectCandidate({ ...studio.get(view),floorIndex:1,candidateIndex:0 });
+  expect(studio.getTableDb(a).state.sheets[sheetUid].content.slice(1).map(row=>row[1])).toEqual(['甲手改']);
+});
+
+it('retains distinct run names, books, favorites and shared avatar if a multi-run card replacement cannot be saved', async () => {
+  const { studio, cc, dir } = fixture(), a = studio.get(cc);
+  const b = studio.branch(a).story;
+  await studio.editCard({ id:b.id,revision:b.revision,patch:{name:'手改名字'} });
+  studio.setCardFavorite({id:a.cardId,favorite:true});
+  const { call } = api(dir);
+  const json = JSON.stringify({ data:{...card.data,name:'新角色',description:'新版',
+    character_book:{entries:[{keys:['新词'],content:'新世界书'}]}} });
+  const png = tinyPng(Buffer.from('chara\0'+Buffer.from(json).toString('base64')));
+  const { token } = await previewUpdate(call,a.id,png);
+  const update = () => call('card.replace',{token,avatar:true,targets:[
+    {id:a.id,fields:['embeddedLorebook']},{id:b.id,fields:['description']}]});
+  const file = join(dir,'stories-v1.json'), before = readFileSync(file,'utf8');
+  vi.mocked(renameSync).mockImplementationOnce(()=>{ throw Error('rename failed'); });
+  await expect(update()).rejects.toThrow(/rename failed/);
+  expect(readFileSync(file,'utf8')).toBe(before);
+  expect(readdirSync(join(dir,'images'))).toEqual([]);
+  await update();
+  const reload = new Studio(dir);
+  expect(reload.get(a).card).toMatchObject({name:'青禾',description:card.data.description,
+    embeddedLorebook:{entries:[{content:'新世界书'}]}});
+  expect(reload.get(b).card).toMatchObject({name:'手改名字',description:'新版',
+    embeddedLorebook:{entries:[{content:'铜色船票只能用一次。'}]}});
+  expect(reload.get(b).card.avatarImage).toEqual(reload.get(a).card.avatarImage);
+  expect(reload.cardPage({favorites:true}).cards).toMatchObject([{id:a.cardId,favorite:true}]);
 });

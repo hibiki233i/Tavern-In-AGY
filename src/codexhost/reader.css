@@ -4658,3 +4658,14 @@ textarea.ts-helper-code {
 @media (hover: none) {
   .ts-helper-panel.is-float .ts-helper-corner { width: 28px; height: 28px; }
 }
+
+.ts-card-info .ts-mini { display: block; margin-top: 5px; }
+.ts-replace { display: grid; gap: 10px; overflow-wrap: anywhere; min-width: 0; }
+.ts-replace input[type="file"] { width: 100%; min-width: 0; }
+.ts-replace fieldset { min-width: 0; margin: 0; padding: 8px; border: 1px solid var(--ts-rule); }
+.ts-replace legend { color: var(--ts-gamboge); }
+.ts-replace-field { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 8px; padding: 8px 0; cursor: pointer; }
+.ts-replace-field + .ts-replace-field { border-top: 1px solid var(--ts-rule); }
+.ts-replace-field span { grid-column: 2; white-space: pre-wrap; font-size: 13px; }
+.ts-replace-field span:first-of-type { color: var(--ts-ink-muted); }
+.ts-replace-field span:last-child { color: var(--ts-malachite); }

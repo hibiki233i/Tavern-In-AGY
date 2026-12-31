@@ -10,10 +10,10 @@ import { checkKeywordScan, collectDueTasks, computeCycleLength, listAllEnabledTa
 import { formatSanitizeSummary, sanitizeAnalyzerOutput } from '../core/analyzer-sanitizer.js';
 import { buildPlotPlannerPrompt, LORE_INDEX_MAX_ENTRIES, parsePlotPlanOutput } from '../core/plot-planner.js';
 import { appendTableDbLog, applyTableEditCommands, buildTableUpdatePrompt, captureTableFloorSnapshot,
-  createStoryTableDatabaseState, getEffectiveDbBoundaryOrdinal, getOrderedSheets, isChronicleSheetName,
+  createStoryTableDatabaseState, MAX_SNAPSHOTS, snapshotTableData, getEffectiveDbBoundaryOrdinal, getOrderedSheets, isChronicleSheetName,
   parseTableEditResponse, planTableDatabaseUpdates, rollbackTableDatabaseStateToOrdinal } from '../core/table-db-engine.js';
 import { exportShujukuTemplateObject, parseShujukuTemplateJson } from '../core/table-db-template.js';
-import type { PendingPlotPlan, StoryTableDatabaseState, TableDbRunLogEntry } from '../core/table-db-types.js';
+import type { PendingPlotPlan, StoryTableDatabaseState, TableReplySnapshot, TableDbRunLogEntry } from '../core/table-db-types.js';
 import { buildShujukuSummaryFromDbState, buildTableDbOverviewForPlanner } from '../core/table-db-worldbook.js';
 import type { CharacterCard, Lorebook, StoryTurn } from '../core/types.js';
 import type { planningContext } from './composer.js';
@@ -21,6 +21,10 @@ import type { ExternalTask } from './external-api.js';
 import { readJson, THREAD_ID, writeJson, type BackgroundJob, type DirectorMode, type Story } from './store.js';
 
 type Database = StoryTableDatabaseState & {
+  // Only inactive replies live here. This stays in table-db/<story>.json, never in the story or IPC.
+  // An imported template or hand-entered rows before the first fill are the common base.
+  beforeReplies?: TableReplySnapshot;
+  replySnapshots?: Record<string, TableReplySnapshot & { ordinal: number }>;
   lastJob?: { key: string; result: { appliedOps: number; summary: string } };
   sequences?: Record<string, { row: number; code: number }>;
 };
@@ -83,7 +87,9 @@ export function parseTemplate(json: string) {
 }
 
 export function newTableDb(s: Story, json = s.tableDbConfig.customTemplateJson ?? '', name = s.tableDbConfig.customTemplateName) {
-  return createStoryTableDatabaseState(s.id, s.cardId, parseTemplate(json), name);
+  const db: Database = createStoryTableDatabaseState(s.id, s.cardId, parseTemplate(json), name);
+  if (tableDbStats(db).totalRows) db.beforeReplies = snapshotTableData(db);
+  return db;
 }
 
 export function readTableDbState(dir: string, s: Story, warnings: string[] = []): Database {
@@ -163,7 +169,7 @@ export function tableDbStats(db?: Database | null) {
 }
 export function hasTableDbDataToProtect(db: Database) {
   const stats = tableDbStats(db);
-  return !!(stats.totalRows || stats.lockedRows || stats.snapshotCount);
+  return !!(stats.totalRows || stats.lockedRows || stats.snapshotCount || Object.keys(db.replySnapshots ?? {}).length);
 }
 // The shared core calls both hosted execution modes 'subagent'. Preserve the actual mode for the reader.
 type Executor = DirectorMode | 'external_api';
@@ -175,7 +181,7 @@ function wireLogs<T extends { executor: string; directorMode?: DirectorMode }>(l
 }
 
 export function tableDbWirePayload(db: Database) {
-  const { lastJob, sequences, ...state } = db;
+  const { lastJob, sequences, replySnapshots, beforeReplies, ...state } = db;
   const snapshots = Object.values(db.floorSnapshots).map(({ ordinal, capturedAt, sheets }) => ({
     ordinal, capturedAt, totalRows: Object.values(sheets).reduce((n, rows) => n + rows.length - 1, 0),
   })).sort((a, b) => b.ordinal - a.ordinal);
@@ -240,8 +246,30 @@ export function editTable(db: Database, op: 'updateCell' | 'deleteRow' | 'addRow
   return row[0];
 }
 
-export function rollbackTable(db: Database, ordinal: number) {
+export function captureManualEdit(db: Database, ordinal: number, hasFloors: boolean) {
+  if (hasFloors || db.floorSnapshots[ordinal]) captureTableFloorSnapshot(db, ordinal);
+  else db.beforeReplies = snapshotTableData(db);
+}
+
+function hasLaterData(db: Database, ordinal: number) {
+  return Object.keys(db.floorSnapshots).some(k => Number(k) > ordinal) ||
+    Object.values(db.lastProcessedOrdinalBySheet).some(n => n > ordinal);
+}
+
+export function tableForPrefix(db: Database, ordinal: number) {
+  if (hasLaterData(db, ordinal)) rollbackTable(db, ordinal, true);
+}
+
+export function rollbackTable(db: Database, ordinal: number, prefix = false) {
   const result = rollbackTableDatabaseStateToOrdinal(db, ordinal);
+  const locks = db.floorSnapshots[result.restoredOrdinal]?.lockedRowsBySheet;
+  if (locks) db.lockedRowsBySheet = { ...locks };
+  if (result.clearedToEmpty && db.beforeReplies) {
+    if (prefix) {
+      for (const [uid, rows] of Object.entries(db.beforeReplies.sheets)) db.sheets[uid].content = rows;
+      db.lockedRowsBySheet = { ...db.beforeReplies.lockedRowsBySheet };
+    } else delete db.beforeReplies;
+  }
   for (const [uid, ids] of Object.entries(db.lockedRowsBySheet)) {
     const rows = new Set(db.sheets[uid].content.slice(1).map(r => r[0]));
     db.lockedRowsBySheet[uid] = ids.filter(id => rows.has(id));
@@ -291,7 +319,22 @@ export function applyTableFillOutput(db: Database, rawText: string, targetOrdina
     }
     db.lastProcessedOrdinalBySheet[uid] = targetOrdinal;
   });
-  captureTableFloorSnapshot(db, targetOrdinal);
+  const snapshot = snapshotTableData(db);
+  // Sheets can be filled on different schedules. A catch-up batch must not freeze another
+  // sheet's future rows into an earlier floor, even if its progress would be clamped later.
+  if (hasLaterData(db, targetOrdinal)) {
+    const prior = Object.values(db.floorSnapshots).filter(s => s.ordinal <= targetOrdinal)
+      .sort((a, b) => b.ordinal - a.ordinal)[0] ?? db.beforeReplies;
+    for (const uid of db.sheetOrder) {
+      if (sheetUids.includes(uid)) continue;
+      snapshot.sheets[uid] = prior?.sheets[uid] ?? [snapshot.sheets[uid][0]];
+      snapshot.lockedRowsBySheet[uid] = prior?.lockedRowsBySheet?.[uid] ?? [];
+      const progress = prior?.lastProcessedOrdinalBySheet[uid];
+      if (progress === undefined) delete snapshot.lastProcessedOrdinalBySheet[uid];
+      else snapshot.lastProcessedOrdinalBySheet[uid] = progress;
+    }
+  }
+  captureTableFloorSnapshot(db, targetOrdinal, snapshot);
   const log: TableDbRunLogEntry = {
     at: Date.now(), kind: 'table_db', label: '填表', ...logExecutor(executor), ok: true,
     floorsRead: '#' + targetOrdinal, appliedOps: result.appliedCount };
@@ -484,18 +527,66 @@ export function rollbackAnalyzer(s: Story, state: AnalyzerState, ordinal?: numbe
     preset ? computeCycleLength(preset.startupTask, preset.tasks) : 0);
 }
 
-export function syncAddonsAfterFloorChange(dir: string, s: Story, openingText: string, commit?: () => void) {
+type ReplyChange = { before: Story; after: Story };
+
+// The database file namespaces by story, so a branch can inherit matching snapshots without
+// referring back to its parent. Never use a timestamp or a provider's turn id as identity.
+function replyKey(s: Story, index: number) {
+  const hash = createHash('sha256').update(JSON.stringify([s.cardId, index]));
+  for (let i = 0; i <= index; i++) {
+    const f = s.floors[i];
+    hash.update(JSON.stringify([f.replyGroup ?? f.key, f.activeCandidate ?? 0, f.input, f.text]));
+  }
+  return hash.digest('hex');
+}
+
+export function dropReplySnapshots(db: Database, after: number) {
+  if (!db.replySnapshots) return;
+  for (const [key, snap] of Object.entries(db.replySnapshots)) {
+    if (snap.ordinal > after) delete db.replySnapshots[key];
+  }
+  if (!Object.keys(db.replySnapshots).length) delete db.replySnapshots;
+}
+
+function switchReply(db: Database, change: ReplyChange, index: number, ordinal: number) {
+  const outgoing = replyKey(change.before, index), incoming = replyKey(change.after, index);
+  const saved = db.replySnapshots?.[incoming];
+  const history = db.floorSnapshots[ordinal];
+  const beyond = hasLaterData(db, ordinal);
+  // Earlier replies must use the rows and locks from that point, never those of a later floor.
+  if (history || (!beyond && Object.values(db.lastProcessedOrdinalBySheet).some(n => n === ordinal))) {
+    const data = beyond && history ? history : snapshotTableData(db);
+    (db.replySnapshots ??= {})[outgoing] = { ordinal, sheets: data.sheets,
+      lastProcessedOrdinalBySheet: data.lastProcessedOrdinalBySheet,
+      lockedRowsBySheet: data.lockedRowsBySheet ?? db.lockedRowsBySheet };
+  }
+  // Trim the future first: otherwise the core's snapshot cap may evict the restored floor.
+  tableForPrefix(db, ordinal - 1);
+  if (saved && saved.ordinal === ordinal) {
+    captureTableFloorSnapshot(db, ordinal, saved);
+    rollbackTable(db, ordinal, true);
+    delete db.replySnapshots![incoming];
+  }
+  const keys = Object.keys(db.replySnapshots ?? {});
+  for (const key of keys.slice(0, Math.max(0, keys.length - MAX_SNAPSHOTS))) delete db.replySnapshots![key];
+}
+
+export function syncAddonsAfterFloorChange(dir: string, s: Story, openingText: string, commit?: () => void,
+  change?: ReplyChange) {
   // Restore earlier files if a later atomic rename fails. Snapshot bodies are immutable during rollback.
   const restore: Array<() => void> = [];
   try {
     const total = currentStoryOrdinal(s, openingText);
     if (stateFile(dir, 'table-db', s.id).exists) {
       const db = readTableDbState(dir, s);
-      if (Object.keys(db.floorSnapshots).some(k => Number(k) > total) ||
-          Object.values(db.lastProcessedOrdinalBySheet).some(n => n > total)) {
+      const swap = !!change;
+      if (swap || Object.values(db.replySnapshots ?? {}).some(snap => snap.ordinal > total) ||
+          hasLaterData(db, total)) {
         const previous = { ...db, sheets: structuredClone(db.sheets), lockedRowsBySheet: { ...db.lockedRowsBySheet },
-          floorSnapshots: { ...db.floorSnapshots } };
-        rollbackTable(db, total);
+          replySnapshots: { ...db.replySnapshots }, floorSnapshots: { ...db.floorSnapshots } };
+        dropReplySnapshots(db, swap ? total + 1 : total);
+        if (swap) switchReply(db, change, s.floors.length, total + 1);
+        else tableForPrefix(db, total);
         writeTableDbState(dir, db);
         restore.push(() => writeTableDbState(dir, previous));
       }

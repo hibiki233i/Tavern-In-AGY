@@ -82,11 +82,17 @@ export interface TableTemplateDocument {
 }
 
 export interface TableFloorSnapshot {
+  /** Absent in snapshots produced before per-reply locks. */
+  lockedRowsBySheet?: Record<string, string[]>;
   ordinal: number;
   capturedAt: string;
   sheets: Record<string, string[][]>;
   lastProcessedOrdinalBySheet: Record<string, number>;
 }
+
+export type TableReplySnapshot = Pick<TableFloorSnapshot, 'sheets' | 'lastProcessedOrdinalBySheet'> & {
+  lockedRowsBySheet: Record<string, string[]>;
+};
 
 export interface TableDbRunLogEntry {
   at: number;

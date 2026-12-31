@@ -10,7 +10,7 @@ export { sandboxRelay };
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
-export const READER_VERSION = '0.12.1';
+export const READER_VERSION = '0.13.0';
 export function versionWarning(versions) {
   if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
   if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
@@ -2423,6 +2423,8 @@ export function mount(container, api, context) {
     if (Array.isArray(result.stories) && 'setup' in result) {
       lib.versionWarning = versionWarning(result.versions);
       lib.cardLibrary = Boolean(result.versions?.runtime);
+      lib.cardReplacement = result.cardReplacement === true;
+      lib.branchReplay = result.branchReplay === true;
     }
     if (Array.isArray(result.presets)) lib.presets = result.presets;
     if (Array.isArray(result.lorebooks)) lib.lorebooks = result.lorebooks;
@@ -3875,7 +3877,7 @@ export function mount(container, api, context) {
 
   // upload.begin → upload.chunk… → upload.commit; commit answers like the import RPC itself.
   // Any failure after begin asks the backend to drop the half-received file.
-  async function chunkedUpload(kind, source, params, onProgress) {
+  async function chunkedUpload(kind, source, params, onProgress, previewFor) {
     const binary = kind === 'card_png' || kind === 'avatar';
     const bytes = binary ? source.bytes : utf8.encode(source.text);
     let begun;
@@ -3901,6 +3903,7 @@ export function mount(container, api, context) {
         await invoke('upload.chunk', { uploadId, index, data: pieces[index]() });
       }
       onProgress({ sent: pieces.length, total: pieces.length, committing: true });
+      if (previewFor) return await invoke('card.replacePreview', { uploadId, id: previewFor });
       return await invoke('upload.commit', { uploadId, ...(Object.keys(params).length ? { params } : {}) });
     } catch (error) {
       invoke('upload.abort', { uploadId }).catch(() => { /* the backend lets it expire */ });
@@ -4364,14 +4367,14 @@ export function mount(container, api, context) {
     }, { refresh: true });
   }
 
-  function openEdit(floor) {
+  function openEdit(floor, replay = false) {
     const story = state.story;
     if (!story || held(story) || state.busy) return;
     const input = typeof floor.input === 'string' ? floor.input : '';
     const text = typeof floor.text === 'string' ? floor.text : '';
     state.floorAsk = null;
-    state.edit = { id: story.id, index: floor.index, input, text, baseInput: input, baseText: text, userOnly: !!floor.userOnly };
-    focusNext = floor.userOnly ? `floor-input-${floor.index}` : `floor-text-${floor.index}`;
+    state.edit = { id: story.id, index: floor.index, input, text, baseInput: input, baseText: text, userOnly: !!floor.userOnly || replay, replay, revision: story.revision };
+    focusNext = state.edit.userOnly ? `floor-input-${floor.index}` : `floor-text-${floor.index}`;
     revealFocus = true;
     render();
   }
@@ -4397,6 +4400,7 @@ export function mount(container, api, context) {
       render();
       return;
     }
+    if (edit.replay) return replayAction(story, edit);
     const wasBound = boundDirect(story);
     void act(async () => {
       const { view, seq } = await call('floor.edit', {
@@ -4407,6 +4411,29 @@ export function mount(container, api, context) {
       info(`第 ${edit.index} 楼已修改。${wasBound ? '各后端的专用会话已解除绑定，接着写之前要换一个新会话。' : ''}`);
       focusNext = `floor-edit-${edit.index}`;
     }, { refresh: true });
+  }
+
+  async function replayAction(story, edit) {
+    const text = edit.input.trim(), hand = currentHand();
+    let branch;
+    await act(async () => {
+      const { view: result, seq } = await call('story.branch', {
+        id: story.id, revision: edit.revision, fromFloor: edit.index - 1, replay: true,
+      });
+      if (!result?.story) throw Error('没有收到新周目，请刷新后再试。');
+      const id = result.story.id;
+      if (!str(id) || id === story.id || lastIndex(result.story) !== edit.index - 1)
+        throw Error('返回的分支与重演位置不符，未发送行动。请刷新后检查周目。');
+      adoptStories(result.stories);
+      state.drafts.set(id, text);
+      if (!applyView(result.story, seq)) return;
+      branch = id;
+      state.view = 'reader';
+      info('已分出新周目，原周目和输入框草稿保留。若写手尚未就绪，可在这里选择写手后发送。');
+      focusNext = dockFocus();
+    }, { refresh: true });
+    if (branch && !disposed && state.story?.id === branch && draftBox.value === text &&
+        currentHand() === hand && canDispatch(state.story, hand)) return send();
   }
 
   function branchFrom(floor) {
@@ -7124,7 +7151,9 @@ export function mount(container, api, context) {
     shelf.query = search.value;
     requestCards(0, 120);
   }
+  let replacing = null;
   function cancelCards() {
+    replacing = null;
     win.clearTimeout(shelf.timer);
     shelf.seq++;
   }
@@ -7217,7 +7246,14 @@ export function mount(container, api, context) {
         h('strong', { title: card.name, text: card.name }),
         card.active ? h('span', { class: 'ts-card-here', text: '当前' }) : null,
         h('small', { text: card.scenario || (card.embedded ? '内嵌世界书 ' + card.embedded + ' 条' : '无内嵌世界书') }),
-        runs.length > 1 ? chooser : null),
+        runs.length > 1 ? chooser : null,
+        state.lib.cardReplacement ? h('button', { type: 'button', class: 'ts-mini', text: '更新角色卡',
+          'aria-label': '更新角色卡 ' + card.name, onclick: () => {
+            if (state.busy || shelf.writing) return;
+            replacing = { id: chooser.value || card.storyId, name: card.name, selections: new Map() };
+            deskBody.scrollTop = 0;
+            paintCards();
+          } }) : null),
       h('button', { type: 'button', class: 'ts-btn ts-card-star', disabled: shelf.writing,
         'data-focus': 'star-' + card.id, 'aria-label': (card.favorite ? '取消收藏 ' : '收藏 ') + card.name,
         'aria-pressed': String(card.favorite), text: card.favorite ? '★' : '☆', onclick: () => starCard(card) }),
@@ -7229,8 +7265,121 @@ export function mount(container, api, context) {
         } }));
   }
 
+  function previewReplacement(file, update) {
+    if (!file || state.busy || update !== replacing) return;
+    update.preview = null;
+    update.selections.clear();
+    update.avatar = update.confirmScripts = false;
+    update.filename = file.name;
+    paintCards();
+    shelfResults.querySelector('input[type="file"]').disabled = true;
+    void act(async () => {
+      const png = file.type === 'image/png' || /[.]png$/i.test(file.name);
+      const kind = png ? 'card_png' : 'card_json';
+      if (file.size > uploadMax(kind)) throw Error('文件超过 ' + sizeText(uploadMax(kind)) + ' 的上限。');
+      const source = png ? { bytes: new Uint8Array(await file.arrayBuffer()) }
+        : await readJsonFile(file, '角色卡', uploadMax(kind));
+      if (update !== replacing) return;
+      const preview = await chunkedUpload(kind, source, {}, ({ sent, total, committing }) => {
+        if (update === replacing) update.status.textContent = committing ? '正在对比各周目…' : '正在上传 ' + sent + ' / ' + total;
+      }, update.id);
+      if (update !== replacing || !shelfOpen()) return;
+      update.preview = preview;
+      update.selections = new Map(preview.runs.map(run => [run.id, new Set()]));
+      update.avatar = update.confirmScripts = false;
+    }, { scope: 'desk' }).finally(() => { if (update === replacing) paintCards(); });
+  }
+
+  function commitReplacement(update) {
+    if (state.busy || update !== replacing || !update.preview) return;
+    const targets = Array.from(update.selections, ([id, fields]) => ({ id, fields: [...fields] })).filter(t => t.fields.length);
+    void act(async () => {
+      const desk = state.desk, active = state.story?.id;
+      const editing = targets.some(t => t.id === active);
+      if (editing && (cardDirty(desk.card) || (desk.loreForm?.scope === 'card' && draftDirty(desk.loreForm))))
+        throw Error('请先保存或取消当前角色卡和内嵌世界书的修改。');
+      const result = await invoke('card.replace', { token: update.preview.token, targets,
+        avatar: update.avatar, confirmScripts: update.confirmScripts });
+      adoptStories(result.stories);
+      if (editing) {
+        desk.card = desk.cardBook = null;
+        if (desk.loreForm?.scope === 'card') desk.loreForm = null;
+        state.preview = null;
+        state.qrfFor.delete(active);
+        if (state.story?.id === active) {
+          stopAssistant();
+          state.story = { ...state.story, richBridgeEnabled: false, richDisplayEnabled: false,
+            helperAccess: {}, imageHosts: [], ejsEnabled: false, activeHelperScripts: [] };
+          render();
+        }
+      }
+      if (shelfOpen() && update === replacing) requestCards();
+      if (result.updated.includes(active) && state.story?.id === active) {
+        try {
+          const { view, seq } = await call('get', { id: active });
+          if (state.story?.id === active) applyView(view, seq);
+        } catch {
+          throw Error('角色卡已保存，重新读取失败。请刷新页面以载入新内容。');
+        }
+      }
+      if (shelfOpen()) desk.notice = { tone: 'info', text: '已更新 ' + result.updated.length + ' 个周目，已写楼层保留。' };
+    }, { scope: 'desk', savingPermissions: true });
+  }
+
+  function replacementPanel(update) {
+    const preview = update.preview;
+    const cancel = h('button', { class: 'ts-btn', type: 'button', text: '返回卡库',
+      onclick: () => { if (!state.busy) { replacing = null; paintCards(); } } });
+    const file = h('input', { type: 'file', accept: '.json,.png', 'aria-label': '选择新版角色卡',
+      onchange: () => previewReplacement(file.files?.[0], update) });
+    update.status = h('span', { role: 'status', class: 'ts-hint',
+      text: preview ? '当前预览文件　' + update.filename : '选择 JSON 或 PNG，先对比再保存。' });
+    const panel = h('section', { class: 'ts-replace' },
+      h('div', { class: 'ts-row' }, cancel, h('strong', { text: '更新「' + update.name + '」' })),
+      file, update.status);
+    if (!preview) return panel;
+    const apply = h('button', { type: 'button', class: 'ts-btn', onclick: () => commitReplacement(update) });
+    const scriptCheck = h('input', { type: 'checkbox', checked: update.confirmScripts,
+      onchange: () => { update.confirmScripts = scriptCheck.checked; sync(); } });
+    const warning = h('label', {}, scriptCheck, ' 我已核对来源，确认替换助手脚本');
+    function sync() {
+      const chosen = [...update.selections.values()].filter(set => set.size);
+      const scripts = chosen.some(set => set.has('tavernHelperScripts'));
+      warning.hidden = !scripts;
+      if (!scripts) update.confirmScripts = scriptCheck.checked = false;
+      apply.disabled = (!chosen.length && !update.avatar) || (scripts && !update.confirmScripts);
+      apply.textContent = '确认更新 ' + (update.avatar ? preview.runs.length : chosen.length) + ' 个周目';
+    }
+    panel.append(h('p', { class: 'ts-hint', text: '下方仅显示首处差异附近的节选。勾选各周目要替换的字段，未勾选的保留。已写楼层和聊天变量保留。更新卡片内容会清除待用提纲，关闭该周目的美化、助手、EJS 和网络授权，信任新版后可重新开启。预览 5 分钟内有效。' }));
+    if (preview.avatar) panel.append(h('label', {},
+      h('input', { type: 'checkbox', checked: update.avatar, onchange: e => { update.avatar = e.target.checked; sync(); } }),
+      ' 用 PNG 更新同卡全部周目的共享头像'));
+    if (preview.oversizedAvatar) panel.append(h('p', { class: 'ts-hint', text: 'PNG 超过头像上限，将保留原头像。' }));
+    const runs = [...preview.runs].sort((a, b) => Number(b.id === update.id) - Number(a.id === update.id));
+    for (const run of runs) {
+      const selected = update.selections.get(run.id);
+      const box = h('fieldset', {}, h('legend', { text: (run.name || '初始周目') + ' · ' + run.count + ' 楼' +
+        (run.id === state.story?.id ? ' · 当前' : '') }));
+      if (!run.changes.length) box.append('卡片内容相同');
+      for (const change of run.changes) {
+        const check = h('input', { type: 'checkbox', checked: selected.has(change.field), 'aria-label': change.label,
+          onchange: () => { if (check.checked) selected.add(change.field); else selected.delete(change.field); sync(); } });
+        box.append(h('label', { class: 'ts-replace-field' }, check, h('strong', { text: change.label }),
+          h('span', { text: '原　' + change.before }), h('span', { text: '新　' + change.after })));
+      }
+      panel.append(box);
+    }
+    panel.append(warning, apply);
+    sync();
+    return panel;
+  }
+
   function paintCards() {
     if (!shelfOpen()) return;
+    if (replacing) {
+      shelfResults.replaceChildren(replacementPanel(replacing));
+      return;
+    }
     const data = shelf.result;
     const button = (text, onclick, attrs = {}) => h('button', { type: 'button', class: 'ts-btn', text, onclick, ...attrs });
     if (!data) {
@@ -7492,6 +7641,9 @@ export function mount(container, api, context) {
           class: 'ts-mini', type: 'button', 'data-focus': `floor-edit-${n}`, disabled: locked,
           'aria-label': `编辑第 ${n} 楼`, onclick: () => openEdit(floor), text: '编辑',
         }),
+        state.lib.branchReplay ? h('button', { class: 'ts-mini', type: 'button', disabled: locked, 'data-focus': 'floor-replay-' + n,
+          'aria-label': '重演第 ' + n + ' 楼', title: '修改这一楼的行动，从上一楼分出新周目再写',
+          onclick: () => openEdit(floor, true), text: '重演' }) : null,
         h('button', {
           class: 'ts-mini', type: 'button', 'data-focus': `floor-branch-${n}`, disabled: locked,
           'aria-label': `从第 ${n} 楼分叉出新周目`, title: '以这一楼为结尾另开一个周目，原来的周目不变',
@@ -7574,19 +7726,20 @@ export function mount(container, api, context) {
     const textId = `ts-ftx-${uid}-${n}`;
     const save = h('button', {
       class: 'ts-ghost', type: 'button', 'data-focus': `floor-save-${n}`, onclick: saveEdit,
-      text: state.busy ? '正在保存…' : '保存修改',
+      text: state.busy ? '正在保存…' : edit.replay ? '新建分支并重演' : '保存修改',
     });
     const sync = () => {
       save.disabled = state.busy || held(story) || !(edit.userOnly ? edit.input : edit.text).trim() || !editDirty(edit);
     };
     const onkeydown = (event) => {
-      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+      if (!event.isComposing && event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
         event.preventDefault();
         saveEdit();
       }
     };
     const lines = edit.text.split('\n').length + Math.ceil(edit.text.length / 36);
-    const hint = story.pending ? '等这一轮写完，才能保存修改。'
+    const hint = edit.replay ? '修改行动后，从这楼之前分出新周目。确认后将提交给就绪的写手，直连会话需要重新绑定。原周目和草稿保留。'
+      : story.pending ? '等这一轮写完，才能保存修改。'
       : draftOf(story) ? '先处理正文末尾的草稿，才能保存修改。'
       : jobOf(story) ? `等${jobInfo(jobOf(story)).name}结束，才能保存修改。`
       : boundDirect(story) ? '保存后，各后端的专用会话都会解除绑定，接着写之前要换一个新会话。'
@@ -8891,6 +9044,12 @@ export function mount(container, api, context) {
     else if (setup) panel = directorSetupPanel();
     else if (!directed && !isWriterOnly(hand) && !story.bindings?.[hand]) panel = bindPanel(hand);
     else panel = writePanel(story, hand);
+    // A fork has no bound thread. Keep the edited action visible until a writer is ready.
+    if (draftBox.value && !held(story) && !panel.contains(draftBox)) {
+      draftBox.disabled = state.busy;
+      draftBox.placeholder = '待发送的行动';
+      panel.append(h('label', { class: 'ts-label' }, '待发送的行动', draftBox));
+    }
     dock.dataset.hand = setup ? state.defaultDirector.harness : hand;
     const job = jobOf(story);
     // The body scrolls inside a dock set shorter than its content; the grip stays on the top edge.
