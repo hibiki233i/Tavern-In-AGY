@@ -10,7 +10,7 @@ export { sandboxRelay };
 // defensively: a stage-two backend (no playthrough fields) keeps the stage-two
 // reader, and a stage-one backend still renders the plain reader.
 
-export const READER_VERSION = '0.13.0';
+export const READER_VERSION = '0.13.1';
 export function versionWarning(versions) {
   if (!versions?.runtime) return '后端版本未知。请更新酒馆书房并重新加载页面。';
   if (versions.runtime === READER_VERSION && (!versions.manifest || versions.manifest === READER_VERSION)) return '';
@@ -74,7 +74,7 @@ const PLATE_MIN_W = 200;
 const PLATE_KEEP = 300; // remembered plate sizes, oldest dropped first
 const READING_LIMITS = { size: [12, 24], leading: [1.4, 2.4], zoom: [80, 130] };
 const READING_WIDTHS = [['', '默认（约 38 字宽）'], ['30rem', '窄'], ['46rem', '宽'], ['56rem', '更宽'], ['none', '铺满']];
-const READING_DEFAULT = { size: null, leading: null, width: '', zoom: 100 };
+const READING_DEFAULT = { size: null, leading: null, width: '', zoom: 100, replyStart: false, rememberPosition: true };
 function readingOf(raw) {
   const v = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const within = (x, [min, max]) => (typeof x === 'number' && Number.isFinite(x) && x >= min && x <= max ? x : null);
@@ -83,6 +83,8 @@ function readingOf(raw) {
     leading: within(v.leading, READING_LIMITS.leading),
     width: READING_WIDTHS.some(([key]) => key === v.width) ? v.width : '',
     zoom: within(v.zoom, READING_LIMITS.zoom) ?? 100,
+    replyStart: v.replyStart === true,
+    rememberPosition: v.rememberPosition !== false,
   };
 }
 // Unset values fall back to the stylesheet's own sizes, which differ between a sidebar and a wide page.
@@ -1509,8 +1511,6 @@ export function mount(container, api, context) {
     loading: true,
     // Older floors fetched on request, valid only for the revision they came from: { id, revision, floors }.
     earlier: null,
-    // Bumped when a picture finishes loading, so the manuscript that shows it is drawn again.
-    pictureEpoch: 0,
     stories: [],
     setup: '',
     available: null, // harness ids reported by the Host; null while unknown
@@ -1620,6 +1620,7 @@ export function mount(container, api, context) {
   let appliedSeq = 0;
   let bodyKey = '';
   let pendingScroll = null;
+  let settling = null; // A short placeholder can grow past the bottom after its first height report.
   let focusNext = null;
   let revealFocus = false;
   let deskScrollReset = false;
@@ -2089,10 +2090,15 @@ export function mount(container, api, context) {
   const dockObserver = typeof win.ResizeObserver === 'function' ? new win.ResizeObserver(() => {
     if (dockHeight !== null) applyDock();
     if (!dock.hidden) keepDockEnd();
+    if (!disposed && pendingScroll && scroller.clientHeight) placeScroll(false, false, scroller.scrollTop);
   }) : null;
   dockObserver?.observe(root);
 
+  let composingAction = false;
   const draftBox = h('textarea', {
+    oncompositionstart: () => { composingAction = true; },
+    oncompositionend: () => { composingAction = false; },
+    onblur: () => { composingAction = false; },
     class: 'ts-draft', rows: '3', 'aria-label': '你的行动', 'data-focus': 'draft',
     oninput: () => {
       if (state.story) state.drafts.set(state.story.id, draftBox.value);
@@ -2101,6 +2107,7 @@ export function mount(container, api, context) {
       if (planBtn) planBtn.disabled = sendHeld(state.story) || empty;
     },
     onkeydown: (event) => {
+      if (composingAction || event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
         event.preventDefault();
         void send();
@@ -2351,13 +2358,16 @@ export function mount(container, api, context) {
       helperGens.clear();
       shelf.page = 0;
       chosenRuns.clear();
-      if (previous) state.drafts.set(previous.id, draftBox.value);
+      if (previous) {
+        savePosition();
+        state.drafts.set(previous.id, draftBox.value);
+      }
       draftBox.value = state.drafts.get(view.id) ?? '';
       state.confirmUndo = false;
       state.preview = null;
       state.syncError = null;
       state.threadDraft = '';
-      pendingScroll = 'bottom';
+      pendingScroll = storedPosition(view) ?? 'bottom';
       remember(view.id);
       // Background intents belong to the story they started on; the action stays in its draft.
       state.bgError = null;
@@ -2590,17 +2600,21 @@ export function mount(container, api, context) {
         // Nothing in the view changes while Gemini writes, so its long-wait hint is a render of its own.
         || geminiSlow(view.pending) !== slowShown;
       slowShown = geminiSlow(view.pending);
+      if (!view.pending && !atReaderEnd()) {
+        await restorePages(view, seq, visibleFloor());
+        if (disposed || state.story?.id !== before.id) return;
+      }
       if (applyView(view, seq) && !view.pending) {
         const last = view.floors?.at(-1);
         const draft = draftOf(view);
         if (draft && draftKey(draft) !== draftKey(draftOf(before))) {
-          pendingScroll = 'bottom';
+          if (atReaderEnd()) pendingScroll = 'bottom';
           announce(`${handName(draft.harness)} 的回复没能直接写进剧情，已经存成草稿，请在正文末尾处理。`);
         } else if (isRedraft(before.pending) && last && candidateTotal(last) > candidateTotal(before.floors?.at(-1))) {
-          pendingScroll = 'bottom';
+          if (atReaderEnd()) pendingScroll = 'bottom';
           announce(`第 ${last.index} 楼的新候选写好了，现在显示第 ${candidateAt(last) + 1} / ${candidateTotal(last)} 稿`);
         } else if (lastIndex(view) > lastIndex(before)) {
-          pendingScroll = 'bottom';
+          if (atReaderEnd()) pendingScroll = reading.replyStart && !last?.userOnly ? 'reply' : 'bottom';
           announce(`第 ${lastIndex(view)} 楼写好了`);
           // A new floor may leave tables or archive tasks due: start them quietly, a moment later.
           armUpkeep(view.id);
@@ -2863,7 +2877,12 @@ export function mount(container, api, context) {
       if (sandboxHeights.size > 400) sandboxHeights.clear();
       sandboxHeights.set(key, px);
     }
-    if (atEnd) scroller.scrollTop = scroller.scrollHeight;
+    if (settling && scroller.contains(settling.node) && Math.abs(settling.top - scroller.scrollTop) < 2) {
+      alignReader(settling.node, settling.offset);
+    } else {
+      settling = null;
+      if (atEnd) scroller.scrollTop = scroller.scrollHeight;
+    }
   }
   win.addEventListener('message', onSandboxMessage);
 
@@ -3800,6 +3819,7 @@ export function mount(container, api, context) {
     if (target) {
       try {
         const { view, seq } = await call('get', { id: target.id });
+        await restorePages(view, seq, storedPosition(view));
         // Reopening on a turn held for approval usually means the reader just approved it.
         if (applyView(view, seq) && isAsking(view.pending)) schedulePoll(200);
       } catch (error) {
@@ -3859,9 +3879,10 @@ export function mount(container, api, context) {
     if (id === state.story?.id && state.view === 'reader') return;
     void act(async () => {
       const { view, seq } = await call('get', { id });
-      applyView(view, seq);
+      await restorePages(view, seq, storedPosition(view));
+      if (disposed || !applyView(view, seq)) return;
       state.view = 'reader';
-      pendingScroll = 'bottom';
+      pendingScroll ??= storedPosition(view) ?? 'bottom';
     });
   }
 
@@ -4002,8 +4023,8 @@ export function mount(container, api, context) {
       adoptStories(result?.stories);
       state.importFile = null;
       state.importPlayer = '';
-      state.view = 'reader';
       applyView(view, seq);
+      state.view = 'reader';
       focusNext = 'draft';
       announce(`已开始新故事《${view.name}》`);
     });
@@ -4297,8 +4318,9 @@ export function mount(container, api, context) {
       }
       params = await hookedParams(story, params, true);
       const { view, seq } = await call('regenerate', params);
-      applyView(view, seq);
-      pendingScroll = 'bottom';
+      if (!atReaderEnd()) await restorePages(view, seq, visibleFloor());
+      if (disposed || !applyView(view, seq)) return;
+      if (atReaderEnd()) pendingScroll = 'bottom';
       announce(sentText(story, hand, `重抽第 ${last.index} 楼`));
     }, { refresh: true });
   }
@@ -4331,7 +4353,8 @@ export function mount(container, api, context) {
       const total = candidateTotal(floor);
       info(`第 ${index} 楼换成了第 ${to + 1} 稿（${writerName(floor)}${str(floor?.model) ? `，${shortModel(floor.model)}` : ''}${floor?.imported === true ? '' : ' 执笔'}）。`
         + (wasBound ? '各后端的专用会话已解除绑定，接着写之前要换一个新会话。' : ''));
-      focusNext = to <= 0 ? `cand-next-${index}` : to >= total - 1 ? `cand-prev-${index}` : back;
+      focusNext = back === 'draft' && wasBound && dockFocus() !== 'draft' ? 'manuscript'
+        : back === 'draft' || back === 'manuscript' ? back : to <= 0 ? `cand-next-${index}` : to >= total - 1 ? `cand-prev-${index}` : back;
     }, { refresh: true });
   }
 
@@ -4489,7 +4512,7 @@ export function mount(container, api, context) {
       state.draftEdit.delete(story.id);
       state.draftAsk = null;
       applyView(view, seq);
-      pendingScroll = 'bottom';
+      pendingScroll = !redraft && reading.replyStart ? 'reply' : 'bottom';
       const last = list(view.floors).at(-1);
       const kept = ignoreUpdate ? '当前状态保持不变。' : '状态已按 <update> 更新。';
       info(redraft && last
@@ -4627,7 +4650,7 @@ export function mount(container, api, context) {
     render();
   }
 
-  function switchGreeting(step) {
+  function switchGreeting(step, back) {
     const story = state.story;
     if (!story || held(story) || story.floors.length) return;
     const count = greetingTotal(story);
@@ -4637,7 +4660,7 @@ export function mount(container, api, context) {
       const { view, seq } = await call('story.configure', { id: story.id, revision: story.revision, greetingIndex: next });
       applyView(view, seq);
       announce(`已换成第 ${next + 1} 版开场白`);
-      focusNext = next === 0 ? 'greet-next' : next === count - 1 ? 'greet-prev' : step < 0 ? 'greet-prev' : 'greet-next';
+      focusNext = back ?? (next === 0 ? 'greet-next' : next === count - 1 ? 'greet-prev' : step < 0 ? 'greet-prev' : 'greet-next');
     }, { refresh: true });
   }
 
@@ -5164,6 +5187,7 @@ export function mount(container, api, context) {
       state.stateEdit = null;
       adoptStories(result?.stories);
       state.stories = state.stories.filter((x) => x.id !== deletedId);
+      storePositions(positions().filter(p => p?.id !== story.id));
       state.story = null;
       state.view = 'import';
       draftBox.value = '';
@@ -6864,7 +6888,37 @@ export function mount(container, api, context) {
     return true;
   }
 
+  // Handle only keys originating in this reader. Other Host tabs, overlays, selections and
+  // IME composition retain the arrows. Reaching the last saved candidate never calls regenerate.
+  function readerArrow(event) {
+    const story = state.story;
+    if (!story || state.view !== 'reader' || state.loading || state.preview || state.desk.open || helperMode === 'full' ||
+        state.edit || state.stateEdit || state.confirmUndo || state.floorAsk || state.draftAsk ||
+        state.qrfAsk || state.autoSend || proposal || confirmations.length || sendHeld(story)) return;
+    if (!event.isTrusted || event.defaultPrevented || event.repeat || composingAction ||
+        event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey ||
+        event.shiftKey || draftBox.value || doc.getSelection()?.isCollapsed === false ||
+        container.getSelection?.()?.isCollapsed === false) return;
+    const modal = 'dialog[open], [aria-modal="true"]';
+    if ([...doc.querySelectorAll(modal)].some(node => !node.contains(root) && node.getClientRects().length)) return;
+    const back = event.target === draftBox ? 'draft' : event.target === scroller ? 'manuscript' : null;
+    if (!back) return;
+    const step = event.key === 'ArrowLeft' ? -1 : 1;
+    const last = story.floors.at(-1);
+    if (!last && greetingTotal(story) > 1) {
+      event.preventDefault();
+      const next = (greetingAt(story) + greetingTotal(story) + step) % greetingTotal(story);
+      switchGreeting(next - greetingAt(story), back);
+    } else if (last && !last.userOnly && candidateTotal(last) > 1) {
+      const next = candidateAt(last) + step;
+      if (next < 0 || next >= candidateTotal(last)) return;
+      event.preventDefault();
+      pickCandidate(last, next, back);
+    }
+  }
+
   root.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') return readerArrow(event);
     if (event.key !== 'Escape') return;
     if (state.preview) {
       event.stopPropagation();
@@ -6956,8 +7010,33 @@ export function mount(container, api, context) {
     }));
   }
 
-  // One plate tipped into the manuscript. Switching to the source redraws only this plate,
-  // so the other panels keep whatever state their own scripts were holding.
+  // Delay srcdoc construction too. Native loading="lazy" still constructs both sandbox documents.
+  // Observe only after the initial jump to the end, never while the manuscript is being assembled.
+  const deferredPlates = new Map();
+  const plateObserver = typeof win.IntersectionObserver === 'function' ? new win.IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (disposed || !entry.isIntersecting || !scroller.contains(entry.target)) continue;
+      deferredPlates.get(entry.target)?.();
+    }
+  }, { root: scroller, rootMargin: '400px 0px' }) : null;
+  let plateFrame = 0;
+  function resetDeferredPlates() {
+    if (plateFrame) win.cancelAnimationFrame(plateFrame);
+    plateFrame = 0;
+    plateObserver?.disconnect();
+    deferredPlates.clear();
+  }
+  function observePlates() {
+    if (!deferredPlates.size) return;
+    const attach = () => {
+      plateFrame = 0;
+      for (const plate of deferredPlates.keys()) plateObserver.observe(plate);
+    };
+    if (!win.requestAnimationFrame) return attach();
+    plateFrame = win.requestAnimationFrame(() => { plateFrame = win.requestAnimationFrame(attach); });
+  }
+
+  // Switching to source redraws only this plate so other panels retain their script state.
   function sandboxPlate(story, place, index, seg) {
     const widget = seg.kind === 'widget';
     // Only a panel whose scripts already run gets the bridge; a static plate stays script-free.
@@ -6986,7 +7065,8 @@ export function mount(container, api, context) {
       findFocus(focus)?.focus({ preventScroll: true });
     };
 
-    function draw() {
+    function draw(defer = false, reservedHeight = '') {
+      if (deferredPlates.delete(plate)) plateObserver.unobserve(plate);
       if (token) {
         sandboxFrames.delete(token);
         forgetFrame(token);
@@ -6996,6 +7076,10 @@ export function mount(container, api, context) {
       let body;
       if (source) {
         body = h('pre', { class: 'ts-sandbox-src', tabindex: '0', 'aria-label': `${title}的源码`, text: seg.html });
+      } else if (defer) {
+        body = h('div', { class: 'ts-sandbox-stage ts-plate-wait', 'aria-hidden': 'true' });
+        body.style.height = (plateSizesNow().get(handKey)?.height ?? sandboxHeights.get(sizeKey) ?? SANDBOX_START) + 'px';
+        deferredPlates.set(plate, () => draw(false, body.style.height));
       } else {
         token = randomToken();
         // A plate redrawn alone after a quiet revision bakes in the story as it is now.
@@ -7004,6 +7088,7 @@ export function mount(container, api, context) {
         const frame = sandboxFrame(token, seg.html, widget, `${title}（${seal}）`, sizeKey, bridged ? { story: now, place } : null, now.imageHosts,
           bridgeOn(now) && accessOf(now).openHttps !== false, Boolean(size));
         body = plateStage(frame, token, sizeKey, handKey, size, title);
+        if (reservedHeight && !size) frame.style.height = reservedHeight;
       }
       plate.replaceChildren(
         h('figcaption', { class: 'ts-sandbox-head' },
@@ -7017,7 +7102,10 @@ export function mount(container, api, context) {
         body);
     }
 
-    draw();
+    const floor = place === 'open' ? 0 : Number(String(place).replace(/^input-/, ''));
+    // Several panels in one long reply must not bypass lazy loading as a group.
+    const eager = floor >= lastIndex(story) - 1 && index === 0 && pendingScroll?.floor == null;
+    draw(Boolean(plateObserver) && !eager);
     return plate;
   }
 
@@ -7157,7 +7245,7 @@ export function mount(container, api, context) {
     win.clearTimeout(shelf.timer);
     shelf.seq++;
   }
-  function requestCards(page = shelf.page, delay = 0) {
+  function requestCards(page = shelf.page, delay = 0, focusPage = false) {
     cancelCards();
     shelf.page = page;
     shelf.error = '';
@@ -7169,12 +7257,14 @@ export function mount(container, api, context) {
       if (!shelfOpen() || seq !== shelf.seq) return;
       try {
         const data = await invoke('card.page', {
-          query: shelf.query, page, favorites: shelf.favorites, storyId: state.story?.id,
+          query: shelf.query, page, favorites: shelf.favorites, ...(state.story && { storyId: state.story.id }),
         });
         if (!shelfOpen() || seq !== shelf.seq) return;
         shelf.result = data;
         shelf.page = data.page;
         paintCards();
+        if (focusPage && !activeElement() && (!doc.activeElement || doc.activeElement === doc.body || doc.activeElement === hostEl))
+          shelfResults.querySelector('.ts-page-number')?.focus({ preventScroll: true });
         void loadCovers(data.cards, seq);
       } catch (err) {
         if (!shelfOpen() || seq !== shelf.seq) return;
@@ -7389,6 +7479,34 @@ export function mount(container, api, context) {
       return;
     }
     const { page, pageCount, cards, count, total, favoriteCount } = data;
+    const pagination = (where) => {
+      if (pageCount <= 1) return null;
+      const jump = () => {
+        const raw = input.value.normalize('NFKC').trim();
+        if (!/^[0-9]+$/.test(raw)) {
+          input.setAttribute('aria-invalid', 'true');
+          input.focus();
+          input.select();
+          return;
+        }
+        const number = Math.max(1, Math.min(pageCount, Number(raw)));
+        input.value = String(number);
+        input.removeAttribute('aria-invalid');
+        if (number !== page + 1) requestCards(number - 1, 0, true);
+      };
+      const input = h('input', { class: 'ts-field ts-page-number', inputmode: 'numeric', type: 'text',
+        value: String(page + 1), maxlength: '8', 'aria-label': '跳转页码', title: '输入 1 至 ' + pageCount + ' 的页码，回车跳转',
+        oninput: e => e.target.removeAttribute('aria-invalid'),
+        onkeydown: e => {
+          if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+          e.preventDefault();
+          jump();
+        } });
+      return h('nav', { class: 'ts-card-nav ts-pager', 'aria-label': '角色卡分页' + where },
+        button('上一页', () => requestCards(page - 1), { disabled: page === 0 }),
+        h('span', { class: 'ts-jump' }, input, ' / ' + pageCount, button('跳转', jump)),
+        button('下一页', () => requestCards(page + 1), { disabled: page + 1 === pageCount }));
+    };
     const tab = (label, favorites) => button(label, () => {
       shelf.favorites = favorites;
       requestCards(0);
@@ -7397,13 +7515,11 @@ export function mount(container, api, context) {
       h('div', { class: 'ts-card-nav' }, tab('全部 · ' + total, false), tab('收藏 · ' + favoriteCount, true),
         h('span', { role: 'status', text: shelf.query.trim() ? '找到 ' + count + ' 张' : '共 ' + count + ' 张' })),
       ...(shelf.error ? [h('p', { role: 'alert', text: shelf.error })] : []),
-      ...(pageCount > 1 ? [h('nav', { class: 'ts-card-nav', 'aria-label': '角色卡分页' },
-        button('上一页', () => requestCards(page - 1), { disabled: page === 0 }),
-        h('span', { text: '第 ' + (page + 1) + ' / ' + pageCount + ' 页' }),
-        button('下一页', () => requestCards(page + 1), { disabled: page + 1 === pageCount }))] : []),
+      ...[pagination('顶部')].filter(Boolean),
       cards.length ? h('ul', { class: 'ts-card-list', 'aria-label': '角色卡列表' }, cards.map(cardRow))
         : h('p', { class: 'ts-hint', text: !total ? '从「新故事」导入角色卡。'
-          : shelf.favorites && !shelf.query.trim() ? '在「全部」中点 ☆ 收藏角色卡。' : '没有匹配的角色卡。' }));
+          : shelf.favorites && !shelf.query.trim() ? '在「全部」中点 ☆ 收藏角色卡。' : '没有匹配的角色卡。' }),
+      ...[pagination('底部')].filter(Boolean));
   }
 
   const cardPanel = h('section', { class: 'ts-card-library' },
@@ -7459,7 +7575,7 @@ export function mount(container, api, context) {
     if (state.view === 'reader') {
       tools.append(h('button', {
         class: 'ts-btn', type: 'button', disabled: state.busy, 'data-focus': 'new',
-        onclick: () => { state.view = 'import'; state.notice = null; focusNext = 'file'; render(); },
+        onclick: () => { savePosition(); state.view = 'import'; state.notice = null; focusNext = 'file'; render(); },
         text: '新故事',
       }));
     }
@@ -7552,7 +7668,13 @@ export function mount(container, api, context) {
       h('div', { class: 'ts-row ts-row-end' },
         first ? null : h('button', {
           class: 'ts-btn', type: 'button', disabled: state.busy || !state.story, 'data-focus': 'cancel',
-          onclick: () => { state.view = 'reader'; state.notice = null; focusNext = 'new'; render(); },
+          onclick: () => {
+            state.view = 'reader';
+            pendingScroll = storedPosition(state.story) ?? 'bottom';
+            state.notice = null;
+            focusNext = 'new';
+            render();
+          },
           text: '返回当前故事',
         }),
         h('button', {
@@ -7588,7 +7710,7 @@ export function mount(container, api, context) {
     if (Number(floor.durationMs) > 0) notes.push(formatDuration(Number(floor.durationMs)));
     return h('article', {
       class: `ts-floor${editing ? ' is-editing' : ''}`, 'data-hand': writerOf(floor),
-      'aria-label': `第 ${floor.index} 楼，${writerName(floor)}${floor.imported === true ? '' : ' 执笔'}`,
+      'data-floor': floor.index, 'aria-label': `第 ${floor.index} 楼，${writerName(floor)}${floor.imported === true ? '' : ' 执笔'}`,
     },
     editing ? floorEditor(story, floor) : [
       floor.input || floor.userOnly ? h(action ? 'div' : 'p', { class: 'ts-action' },
@@ -7770,7 +7892,7 @@ export function mount(container, api, context) {
     const at = greetingAt(story);
     const canSwitch = count > 1 && !story.floors.length && !held(story);
     const segments = richOn(story) ? richSegments(story.openingSegments) : null;
-    return h('article', { class: 'ts-floor ts-opening', 'data-hand': 'card', 'aria-label': '开场白' },
+    return h('article', { class: 'ts-floor ts-opening', 'data-floor': '0', 'data-hand': 'card', 'aria-label': '开场白' },
       segments ? segmentsView(story, 'open', segments) : prose(story.opening),
       h('div', { class: 'ts-colophon' },
         face(story.avatarImage, story.name, 'is-mini'),
@@ -8090,14 +8212,25 @@ export function mount(container, api, context) {
         pictures.set(id, { url: null, failed: true });
       }
       if (disposed) return;
-      state.pictureEpoch++;
-      render();
+      // Pictures can finish long after the story changed. Patch only matching placeholders:
+      // rebuilding the manuscript would restart unrelated scripts and wipe their forms.
+      const { url } = pictures.get(id);
+      for (const slot of scroller.querySelectorAll('[data-picture]')) {
+        if (slot.dataset.picture !== id) continue;
+        if (url) slot.replaceWith(h('img', { src: url, alt: slot.dataset.alt,
+          class: slot.classList.contains('ts-face') ? 'ts-face is-mini' : null }));
+        else if (slot.classList.contains('ts-face')) slot.remove();
+        else slot.textContent = '这张配图读不出来，可能已被移除。';
+      }
+      if (state.desk.open) renderDesk();
     })();
     return null;
   }
 
   function face(id, name, extra = '') {
     const src = pictureSrc(id);
+    if (id && !src && extra === 'is-mini' && !pictures.get(id)?.failed)
+      return h('span', { class: 'ts-face is-mini', 'aria-hidden': 'true', 'data-picture': id, 'data-alt': name + '的头像' });
     return src ? h('img', { class: `ts-face ${extra}`.trim(), src, alt: `${name}的头像` }) : null;
   }
 
@@ -8107,7 +8240,8 @@ export function mount(container, api, context) {
     const failed = pictures.get(floor.image)?.failed;
     return h('figure', { class: 'ts-plate-image' },
       src ? h('img', { src, alt: `第 ${n} 楼的配图` })
-        : h('p', { class: 'ts-hint', text: failed ? '这张配图读不出来，可能已被移除。' : '正在取出配图…' }),
+        : h('p', { class: 'ts-hint', 'data-picture': floor.image, 'data-alt': '第 ' + n + ' 楼的配图',
+          text: failed ? '这张配图读不出来，可能已被移除。' : '正在取出配图…' }),
       held(story) ? null : h('figcaption', null,
         h('button', {
           class: 'ts-mini', type: 'button', 'data-focus': `floor-image-clear-${n}`, disabled: state.busy,
@@ -8249,6 +8383,27 @@ export function mount(container, api, context) {
       h('div', { class: 'ts-row ts-row-end' }, save));
   }
 
+  // The initial IPC window may no longer include the saved floor. Request only the missing
+  // pages, and never splice rows from a different story or revision into this response.
+  async function restorePages(view, seq, pos) {
+    if (!pos || !view?.floors?.length) return;
+    let before = view.floors[0].index;
+    const first = Math.max(1, pos.floor);
+    if (first >= before || earlierOf(view)[0]?.index <= first) return;
+    const pages = [];
+    try {
+      while (first < before) {
+        const page = await invoke('floors.page', { id: view.id, before });
+        if (disposed || seq < appliedSeq || page?.id !== view.id || page.revision !== view.revision ||
+            !Array.isArray(page.floors) || !page.floors.length || page.floors.length >= before ||
+            !page.floors.every((f, i) => f.index === before - page.floors.length + i)) return;
+        pages.push(page.floors);
+        before = page.floors[0].index;
+      }
+      state.earlier = { id: view.id, revision: view.revision, floors: pages.reverse().flat() };
+    } catch { /* An older backend or missing page still allows reading the latest window. */ }
+  }
+
   function loadEarlier(story, before) {
     if (state.busy) return;
     void act(async () => {
@@ -8294,7 +8449,7 @@ export function mount(container, api, context) {
 
   // The manuscript is rebuilt only when this changes. Floor tools and inline editors
   // depend on busy; a stage-two story only needs it for the greeting switcher.
-  function bodySignature(ignoreJob = false) {
+  function bodySignature(ignoreJob = false, ignoreBusy = false) {
     if (state.loading) return 'loading';
     const warn = showWarnings() ? warnSignature() : '';
     if (state.view === 'import' || !state.story) {
@@ -8311,7 +8466,7 @@ export function mount(container, api, context) {
     // With a draft open, its notices and busy labels are drawn inside the draft card.
     const earlier = earlierOf(s);
     return JSON.stringify([s.id, quiet ? quietRevision.from : s.revision, lastIndex(s), s.floors.length,
-      earlier.length ? earlier[0].index : null, state.pictureEpoch, s.avatarImage ?? null, s.personaAvatar ?? null,
+      earlier.length ? earlier[0].index : null, s.avatarImage ?? null, s.personaAvatar ?? null,
       s.pending?.key, s.pending?.turnId,
       s.pending?.mode ?? null, Boolean(s.pending?.stopping), s.pending?.blockedReason ?? null,
       // Director turns change stage and writer without a new revision; the mode rewords the confirmations.
@@ -8321,7 +8476,7 @@ export function mount(container, api, context) {
       !ignoreJob && Boolean(jobOf(s)),
       state.writerRoles.length,
       Boolean(state.syncError), greetingAt(s), greetingTotal(s),
-      isStage3(s) || !s.floors.length || draft ? state.busy : false, hasBindings(s),
+      isStage3(s) || !s.floors.length || draft ? !ignoreBusy && state.busy : false, hasBindings(s),
       state.edit ? [state.edit.id, state.edit.index] : null,
       ask ? [ask.id, ask.kind, ask.index, ask.to ?? null] : null,
       state.stateEdit?.id ?? null,
@@ -8349,11 +8504,12 @@ export function mount(container, api, context) {
 
   // Returns true when the manuscript was rebuilt.
   const heldControls = new Set();
-  function renderBody() {
+  function renderBody(key = bodySignature()) {
     // Rebuilding just to lock the tools would destroy a floor's pending generate() promise.
     const job = jobOf(state.story);
     const caller = job && helperGens.get(job.key)?.slot;
-    if (caller && !caller.resident && currentHelper(caller) && bodySignature(true) === bodyKey) {
+    if ((caller && !caller.resident && currentHelper(caller) && bodySignature(true) === bodyKey) ||
+        (state.busy && key !== bodyKey && bodySignature(false, true) === bodyKey)) {
       for (const control of scroller.querySelectorAll('button, input, select, textarea')) {
         if (!control.disabled) {
           heldControls.add(control);
@@ -8364,12 +8520,12 @@ export function mount(container, api, context) {
     }
     for (const control of heldControls) control.disabled = false;
     heldControls.clear();
-    const key = bodySignature();
     if (key === bodyKey) {
       refreshLedger();
       return false;
     }
     bodyKey = key;
+    resetDeferredPlates();
     for (const token of sandboxFrames.keys()) {
       if (token === resident?.token) continue;
       sandboxFrames.delete(token);
@@ -8381,19 +8537,95 @@ export function mount(container, api, context) {
     else if (state.view === 'import' || !state.story) content = importView();
     else content = readerView(state.story);
     scroller.replaceChildren(content);
+    observePlates();
     return true;
   }
 
-  // Runs after the dock renders, because the dock height decides how much of the manuscript is visible.
-  function placeScroll(rebuilt, wasAtBottom, previousTop) {
-    const reading = !state.loading && state.view === 'reader' && Boolean(state.story);
-    if (reading && (pendingScroll === 'bottom' || wasAtBottom)) {
-      if (scroller.scrollHeight > scroller.clientHeight) scroller.scrollTop = scroller.scrollHeight;
-      else if (pendingScroll === 'bottom') scroller.firstElementChild?.lastElementChild?.scrollIntoView?.({ block: 'end' });
-    } else if (rebuilt) {
-      scroller.scrollTop = reading ? previousTop : 0;
+  // Store only the story identity and layout measurements. A different revision may have
+  // replaced the text at the same index, so never reuse its position.
+  const positionsKey = 'tavern-studio:positions:' + (api.rightSidebar ? 'sidebar' : 'page');
+  const atReaderEnd = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40;
+  scroller.addEventListener('scroll', () => {
+    if (settling && Math.abs(settling.top - scroller.scrollTop) >= 2) settling = null;
+  });
+  function positions() {
+    try {
+      const entries = JSON.parse(win.sessionStorage?.getItem(positionsKey) ?? '[]');
+      return Array.isArray(entries) ? entries.slice(-32) : [];
+    } catch { return []; }
+  }
+  function storePositions(entries) {
+    try { win.sessionStorage?.setItem(positionsKey, JSON.stringify(entries.slice(-32))); } catch { /* storage blocked */ }
+  }
+  function storedPosition(story) {
+    if (!reading.rememberPosition || story.pending || draftOf(story)) return null;
+    const saved = positions().find(p => p?.id === story.id && p.revision === story.revision);
+    return Number.isSafeInteger(saved?.floor) && saved.floor >= 0 && Number.isFinite(saved.offset) ? saved : null;
+  }
+  function visibleFloor() {
+    if (!scroller.clientHeight) return null;
+    const top = scroller.getBoundingClientRect().top;
+    const scale = scroller.getBoundingClientRect().height / scroller.offsetHeight || 1;
+    for (const node of scroller.querySelectorAll('[data-floor]')) {
+      const rect = node.getBoundingClientRect();
+      if (rect.bottom < top) continue;
+      // A placeholder may be shorter than the distance already read inside this floor.
+      // Reserve that height before scrolling so the panel itself enters the observer's range.
+      const heights = Array.from(node.querySelectorAll('.ts-sandbox-stage')).slice(0, 32).map(stage => stage.clientHeight);
+      return { floor: Number(node.dataset.floor), offset: (rect.top - top) / scale, heights };
     }
+    return null;
+  }
+  function savePosition() {
+    const story = state.story;
+    if (!reading.rememberPosition || !story || state.view !== 'reader' || !scroller.clientHeight) return;
+    const entries = positions().filter(p => p?.id !== story.id);
+    const pos = !atReaderEnd() && visibleFloor();
+    if (pos) entries.push({ id: story.id, revision: story.revision, ...pos });
+    storePositions(entries);
+  }
+  win.addEventListener('pagehide', savePosition);
+  function alignReader(node, offset) {
+    const box = scroller.getBoundingClientRect();
+    const scale = box.height / scroller.offsetHeight || 1;
+    const desired = scroller.scrollTop + (node.getBoundingClientRect().top - box.top) / scale - offset;
+    scroller.scrollTop = desired;
+    settling = desired > scroller.scrollTop + 1 ? { node, offset, top: scroller.scrollTop } : null;
+  }
+
+  // Scroll this pane only. In the sidebar scrollIntoView could also move the enclosing Host.
+  function placeScroll(rebuilt, wasAtBottom, previousTop, anchor) {
+    if (state.view === 'reader' && !state.loading && !scroller.clientHeight) return;
+    const request = pendingScroll;
     pendingScroll = null;
+    if (request || rebuilt) settling = null;
+    if (state.loading || state.view !== 'reader' || !state.story) {
+      if (rebuilt) scroller.scrollTop = 0;
+      return;
+    }
+    if (request === 'reply') {
+      const last = scroller.querySelector('[data-floor="' + lastIndex(state.story) + '"]');
+      const body = last?.querySelector(':scope > .ts-prose, :scope > .ts-segments');
+      if (body) return alignReader(body, 16);
+    }
+    const pos = request?.floor != null ? request : rebuilt && anchor;
+    if (pos) {
+      const node = scroller.querySelector('[data-floor="' + pos.floor + '"]');
+      if (node) {
+        if (Array.isArray(pos.heights)) {
+          const stages = node.querySelectorAll('.ts-sandbox-stage');
+          pos.heights.slice(0, 32).forEach((height, index) => {
+            const stage = stages[index];
+            if (!stage || !Number.isInteger(height) || height < SANDBOX_MIN || height > SANDBOX_MAX) return;
+            const target = stage.classList.contains('ts-plate-wait') ? stage : stage.querySelector('iframe:not([data-fit="fixed"])');
+            if (target) target.style.height = height + 'px';
+          });
+        }
+        return alignReader(node, pos.offset);
+      }
+    }
+    if (request || wasAtBottom) scroller.scrollTop = scroller.scrollHeight;
+    else if (rebuilt) scroller.scrollTop = previousTop;
   }
 
   function handPicker(story, hand, locked) {
@@ -9712,6 +9944,16 @@ export function mount(container, api, context) {
         number('reading-leading', '行距', reading.leading, leadMin, leadMax, '0.05', 'leading', ' 倍'),
         number('reading-zoom', '页面缩放', reading.zoom, zoomMin, zoomMax, '5', 'zoom', '%')),
       fieldRow('版心宽度', `ts-measure-${uid}`, width),
+      h('p', { class: 'ts-hint', text: '行动框为空时，在输入框或正文按 ← / → 可循环切换开场白，或切换末楼已有候选。到最后一稿时不会重抽。' }),
+      toggleRow({ focus: 'reading-reply-start', title: '从新回复首行开始阅读', checked: reading.replyStart,
+        meta: '收到长回复时定位到正文开头。回看前文时保持原位。',
+        onchange: replyStart => change({ replyStart }, replyStart ? '新回复从首行开始。' : '新回复跟随文末。') }),
+      toggleRow({ focus: 'reading-position', title: '记住各周目的阅读位置', checked: reading.rememberPosition,
+        meta: '在本标签页内切换周目或刷新时，回到上次读到的楼层。存档有改动时打开文末。',
+        onchange: rememberPosition => {
+          if (!rememberPosition) storePositions([]);
+          change({ rememberPosition }, rememberPosition ? '已开启位置记忆。' : '已清除本页的位置记忆。');
+        } }),
       h('p', { class: 'ts-hint', text: `字号 ${sizeMin}–${sizeMax}，行距 ${leadMin}–${leadMax}，缩放 ${zoomMin}%–${zoomMax}%。留空用默认值。只保存在这台电脑的这个浏览器里，所有故事共用。` }),
       changed ? h('div', { class: 'ts-row ts-row-end' }, h('button', {
         class: 'ts-ghost', type: 'button', 'data-focus': 'reading-reset',
@@ -12315,10 +12557,12 @@ export function mount(container, api, context) {
     const reveal = revealFocus;
     focusNext = null;
     revealFocus = false;
-    const wasAtBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 96;
+    const wasAtBottom = atReaderEnd();
+    const nextBody = bodySignature();
+    const anchor = !wasAtBottom && !pendingScroll && bodyKey !== nextBody ? visibleFloor() : null;
     const previousTop = scroller.scrollTop;
     renderHeader();
-    const rebuilt = renderBody();
+    const rebuilt = renderBody(nextBody);
     syncAssistant();
     syncBridges(rebuilt);
     renderDock();
@@ -12326,7 +12570,7 @@ export function mount(container, api, context) {
     renderDesk();
     const overlay = Boolean(state.preview) || state.desk.open;
     for (const region of [header, scroller, helperPanel, dock]) region.inert = overlay;
-    placeScroll(rebuilt, wasAtBottom, previousTop);
+    placeScroll(rebuilt, wasAtBottom, previousTop, anchor);
     if (keep) {
       const target = findFocus(keep);
       if (target && target !== active && !target.matches(':disabled')) {
@@ -12352,6 +12596,9 @@ export function mount(container, api, context) {
 
   function dispose() {
     if (disposed) return;
+    savePosition();
+    win.removeEventListener('pagehide', savePosition);
+    resetDeferredPlates();
     disposed = true;
     cancelCards();
     covers.clear();

@@ -47,7 +47,7 @@ async function jobReply(method, params) {
   if (method === 'bg.stop' && key === jobs.get(id)?.key) jobs.delete(id);
   return {...story,backgroundJob:jobs.get(id) ?? null};
 }
-const allowed = new Set(['card.page','card.replacePreview','card.replace','upload.begin','upload.chunk','upload.abort','story.branch','library','get','story.configure','floor.edit','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
+const allowed = new Set(['image.open','export.chunk','export.abort','floor.selectCandidate','floors.page','card.favorite','card.page','card.replacePreview','card.replace','upload.begin','upload.chunk','upload.abort','story.branch','library','get','story.configure','floor.edit','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
 const server = createServer(async (req, res) => {
   if (req.headers.host === new URL(origin).host) {
     if (req.url === '/' || req.url === '/?sidebar') return res.end(html);
@@ -161,7 +161,7 @@ async function reader(t, story, sidebar=false, intercept) {
   page.on('pageerror', error=>errors.push(error.message));
   await page.route('**/*', route => route.request().url().startsWith(origin+'/') ? route.continue() : route.abort());
   if(intercept) await page.route('https://assets.example/**',intercept);
-  await page.addInitScript(id=>{if(window===top)localStorage.setItem('tavern-studio:last-story',id)},story.id);
+  await page.addInitScript(id=>{if(window===top&&!localStorage.getItem('tavern-studio:last-story'))localStorage.setItem('tavern-studio:last-story',id)},story.id);
   await page.goto(origin+(sidebar?'/?sidebar':'/'));
   const panel = page.locator('.ts-helper-panel');
   const outer = panel.frameLocator('iframe');
@@ -791,4 +791,346 @@ test('card replacement drops an old preview after a failed file change and revok
   await page.getByText(/角色卡已保存，重新读取失败/).waitFor();
   assert.equal(await assistant.locator('iframe').count(),0);
   assert.equal((await rpc.get({id:a.id})).richBridgeEnabled,false);
+});
+
+async function readerHistory(count, panel=false) {
+  const base = await rpc.create({json:JSON.stringify({name:'旅人',first_mes:'渡口'})});
+  const rows = [{chat_metadata:{}}];
+  for (let n=1;n<=count;n++) {
+    rows.push({is_user:true,mes:'行动'+n},{mes:panel
+      ? '<div style="height:'+(typeof panel==='number'?panel:144)+'px">第'+n+'张地图</div><script>document.body.dataset.loaded="yes"</script>'
+      : ('窗外的雨落在青石板上。\n').repeat(6)+'第'+n+'段'});
+  }
+  const {story} = await rpc['story.importChat']({...base,jsonl:rows.map(row=>JSON.stringify(row)).join('\n')});
+  return rpc['story.configure']({id:story.id,revision:story.revision,richDisplayEnabled:true});
+}
+
+const settleReader = page => page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(()=>done())))));
+const scrollReader = (page,top) => page.locator('.ts-scroll').evaluate((el,y)=>{el.scrollTop=y??el.scrollHeight},top);
+const readerGeometry = page => page.locator('.ts-scroll').evaluate(el=>({
+  top:el.scrollTop, left:el.scrollHeight-el.scrollTop-el.clientHeight,
+  reply:el.querySelectorAll('.ts-floor > .ts-prose').item(el.querySelectorAll('.ts-floor > .ts-prose').length-1)?.getBoundingClientRect().top-el.getBoundingClientRect().top,
+}));
+
+test('reader performance mounts nearby plates once, including when scrolling back and resizing',async t=>{
+  const story = await readerHistory(24,true);
+  const {page} = await reader(t,story,true);
+  const plates = page.locator('.ts-floor .ts-sandbox');
+  await plates.last().locator('iframe').waitFor({state:'attached'});
+  await settleReader(page);
+  const mounted = await plates.locator('iframe').count();
+  console.log('initial frames',mounted,'/',await plates.count());
+  assert.equal(await plates.count(),24);
+  assert.ok(mounted>=2 && mounted<10);
+  assert.equal(await plates.first().locator('iframe').count(),0);
+  await scrollReader(page,0);
+  const first = plates.first().locator('iframe');
+  await first.waitFor({state:'attached'});
+  const handle = await first.elementHandle();
+  await first.contentFrame().frameLocator('iframe').getByText('第1张地图').waitFor();
+  await scrollReader(page,null);
+  await page.setViewportSize({width:390,height:720});
+  await settleReader(page);
+  await scrollReader(page,0);
+  await settleReader(page);
+  assert.equal(await first.evaluate((el,before)=>el===before,handle),true);
+  assert.equal(await first.getAttribute('sandbox'),'allow-scripts');
+});
+
+async function simulateNewReply(page,story,extra={}) {
+  const text = '回信第一行\n'+'远处的灯又亮了。\n'.repeat(65)+'回信末行';
+  const next = {index:story.floors.at(-1).index+1,harness:'external-api',input:'回信',text,candidateCount:1,candidateIndex:0,...extra};
+  await page.route(origin+'/rpc',route=>{
+    const {method}=route.request().postDataJSON();
+    if(method==='start')return route.fulfill({json:{value:{...story,pending:{key:'test',turnId:'turn',
+      mode:'start',input:'回信',harness:'external-api',dispatchKind:'external',startedAt:Date.now()}}}});
+    if(method==='sync')return route.fulfill({json:{value:{...story,revision:story.revision+1,floors:[...story.floors,next]}}});
+    return route.continue();
+  });
+  await page.locator('.ts-draft').fill('回信');
+  await page.locator('[data-focus="send"]').click();
+  await page.locator('.ts-floor.is-pending').waitFor({state:'attached'});
+}
+
+test('reader performance positions the first line of a long reply only once',async t=>{
+  const story = await readerHistory(6);
+  await rpc['externalApi.save']({settings:{enabled:true,url:'https://models.example.org/v1',model:'fake'}});
+  const {page}=await reader(t,story);
+  await page.evaluate(()=>localStorage.setItem('tavern-studio:reading',JSON.stringify({replyStart:true})));
+  await page.reload();
+  await page.locator('.ts-draft').waitFor();
+  assert.ok((await readerGeometry(page)).left<5);
+  await simulateNewReply(page,story);
+  await page.getByText('回信第一行',{exact:true}).waitFor({state:'attached'});
+  const geo=await readerGeometry(page);
+  console.log('first line offset',Math.round(geo.reply));
+  assert.ok(geo.reply>=-1 && geo.reply<46 && geo.left>500);
+  await scrollReader(page,geo.top+210);
+  await page.setViewportSize({width:990,height:800});
+  await settleReader(page);
+  assert.ok((await readerGeometry(page)).reply < -90);
+});
+
+test('reader controls navigate only existing replies from an empty composer, respecting IME and selection',async t=>{
+  const base=await rpc.create({json:JSON.stringify({name:'舟',first_mes:'起风了'})});
+  const jsonl = [{chat_metadata:{}},{is_user:true,mes:'转向'},{mes:'东边',swipes:['东边','南边','北边'],swipe_id:0}]
+    .map(row=>JSON.stringify(row)).join('\n');
+  const {story}=await rpc['story.importChat']({...base,jsonl});
+  await rpc['externalApi.save']({settings:{enabled:true,url:'https://models.example.org/v1',model:'fake'}});
+  const {page}=await reader(t,story,true);
+  const draft=page.locator('.ts-draft');
+  const moves=()=>calls.filter(c=>c.method==='floor.selectCandidate');
+  await draft.fill('还没写完');
+  await draft.press('ArrowRight');
+  await draft.fill('');
+  await draft.dispatchEvent('compositionstart');
+  await draft.press('ArrowRight');
+  await draft.dispatchEvent('compositionend');
+  await draft.press('Shift+ArrowRight');
+  await draft.evaluate(el=>el.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true})));
+  const pane=page.locator('.ts-scroll');
+  await pane.focus();
+  await pane.evaluate(el=>{
+    const range=document.createRange();
+    range.selectNodeContents(el.querySelector('.ts-floor .ts-prose p'));
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+  });
+  await page.keyboard.press('ArrowRight');
+  await page.evaluate(()=>getSelection().removeAllRanges());
+  await draft.focus();
+  await page.evaluate(()=>document.body.append(Object.assign(document.createElement('dialog'),{open:true})));
+  await page.keyboard.press('ArrowRight');
+  await page.evaluate(()=>document.querySelector('dialog').remove());
+  await settleReader(page);
+  assert.equal(moves().length,0);
+  await draft.press('ArrowRight');
+  await page.getByText('南边',{exact:true}).waitFor();
+  assert.equal(await draft.evaluate(el=>el===document.activeElement),true);
+  await page.keyboard.press('ArrowRight');
+  await page.getByText('北边',{exact:true}).waitFor();
+  await page.keyboard.press('ArrowRight');
+  await settleReader(page);
+  assert.equal(moves().length,2);
+  assert.equal(calls.some(c=>c.method==='regenerate'||c.method==='start'),false);
+  await page.keyboard.press('ArrowLeft');
+  await page.getByText('南边',{exact:true}).waitFor();
+  assert.equal(moves().length,3);
+});
+
+test('reader controls cycle openings in the manuscript and ignore keys in the settings dialog',async t=>{
+  const story=await rpc.create({json:JSON.stringify({name:'船长',first_mes:'晨光',alternate_greetings:['夜色']})});
+  await rpc['externalApi.save']({settings:{enabled:true,url:'https://models.example.org/v1',model:'fake'}});
+  const {page}=await reader(t,story);
+  await page.getByText('晨光',{exact:true}).waitFor();
+  await page.locator('.ts-scroll').press('ArrowLeft');
+  await page.getByText('夜色',{exact:true}).waitFor();
+  await page.keyboard.press('ArrowRight');
+  await page.getByText('晨光',{exact:true}).waitFor();
+  await page.locator('[data-focus="desk-open"]').click();
+  await page.getByRole('tab',{name:'阅读显示'}).click();
+  await page.locator('[data-focus="reading-size"]').press('ArrowLeft');
+  await page.locator('[data-focus="reading-reply-start"]').check();
+  await page.locator('[data-focus="reading-size"]').fill('19');
+  await page.locator('[data-focus="reading-size"]').blur();
+  await page.locator('[data-focus="desk-close"]').click();
+  assert.equal(calls.filter(c=>c.method==='story.configure').length,2);
+  assert.equal(await page.locator('.ts-opening .ts-prose').evaluate(el=>getComputedStyle(el).fontSize),'19px');
+  assert.equal(await page.locator('.ts-draft').evaluate(el=>getComputedStyle(el).fontSize),'19px');
+  await page.reload();
+  await page.locator('[data-focus="desk-open"]').click();
+  await page.getByRole('tab',{name:'阅读显示'}).click();
+  assert.equal(await page.locator('[data-focus="reading-reply-start"]').isChecked(),true);
+});
+
+test('reader controls jump at either end of the card library and clamp full-width page numbers',async t=>{
+  const stories=[];
+  for(let i=1;i<=26;i++)stories.push(await rpc.create({json:JSON.stringify({name:'船票'+i,first_mes:'船票'})}));
+  const {page}=await reader(t,stories[0],true);
+  await page.setViewportSize({width:340,height:860});
+  await page.locator('[data-focus="card-library"]').click();
+  const top=page.getByRole('navigation',{name:'角色卡分页顶部'});
+  const bottom=page.getByRole('navigation',{name:'角色卡分页底部'});
+  const number=nav=>nav.getByLabel('跳转页码');
+  await number(top).fill('９９');
+  await number(top).press('Enter');
+  await bottom.getByRole('button',{name:'下一页',disabled:true}).waitFor();
+  assert.equal(await number(bottom).inputValue(),'3');
+  assert.equal(await page.locator('.ts-card-row').count(),2);
+  await number(bottom).fill('0');
+  await bottom.getByRole('button',{name:'跳转'}).click();
+  await top.getByRole('button',{name:'上一页',disabled:true}).waitFor();
+  assert.equal(await number(top).inputValue(),'1');
+  assert.equal(await page.locator('.ts-card-row').count(),12);
+  assert.ok(await top.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await number(top).fill('二');
+  await number(top).press('Enter');
+  assert.equal(await number(top).getAttribute('aria-invalid'),'true');
+  await number(top).fill('２');
+  await number(top).press('Enter');
+  await page.locator('.ts-card-row').first().waitFor();
+  assert.equal(await number(top).inputValue(),'2');
+  // A late page response must not replace the result of a new search.
+  let release;
+  const gate=new Promise(done=>{release=done});
+  const requested=page.waitForRequest(req=>req.url()===origin+'/rpc'&&req.postDataJSON().method==='card.page');
+  await page.route(origin+'/rpc',async route=>{
+    if(route.request().postDataJSON().method==='card.page'){
+      await page.unroute(origin+'/rpc');
+      await gate;
+    }
+    return route.continue();
+  });
+  await number(top).fill('３');
+  await number(top).press('Enter');
+  await requested;
+  await page.getByLabel('搜索角色卡').fill('船票２６');
+  await page.getByText('找到 1 张',{exact:true}).waitFor();
+  const late=page.waitForResponse(res=>res.url()===origin+'/rpc'&&res.request().postDataJSON().method==='card.page');
+  release();
+  await late;
+  await settleReader(page);
+  assert.equal(await page.locator('.ts-card-row').count(),1);
+  assert.equal(await top.count(),0);
+});
+
+test('reader positioning remembers each playthrough and respects scrolling back during a new turn',async t=>{
+  const story=await readerHistory(11);
+  const other=(await rpc['story.branch']({...story,fromFloor:8})).story;
+  await rpc['externalApi.save']({settings:{enabled:true,url:'https://models.example.org/v1',model:'fake'}});
+  const {page}=await reader(t,story);
+  await page.locator('.ts-draft').waitFor();
+  await scrollReader(page,550);
+  await page.locator('.ts-switch').selectOption(other.id);
+  await page.getByText('第11段',{exact:true}).waitFor({state:'detached'});
+  assert.ok((await readerGeometry(page)).left<5);
+  await scrollReader(page,320);
+  await page.locator('.ts-switch').selectOption(story.id);
+  await page.getByText('第11段',{exact:true}).waitFor({state:'attached'});
+  assert.ok(Math.abs((await readerGeometry(page)).top-550)<5);
+  await page.reload();
+  await page.locator('.ts-draft').waitFor();
+  assert.ok(Math.abs((await readerGeometry(page)).top-550)<5);
+  await simulateNewReply(page,story);
+  await scrollReader(page,340);
+  await page.getByText('回信第一行',{exact:true}).waitFor({state:'attached'});
+  assert.ok(Math.abs((await readerGeometry(page)).top-340)<5);
+});
+
+test('reader positioning restores earlier IPC pages after import cancellation and a reload',async t=>{
+  const base=await rpc.create({json:JSON.stringify({name:'长篇',first_mes:'开场'})});
+  const rows=[{chat_metadata:{}}];
+  for(let n=1;n<=14;n++)rows.push({is_user:true,mes:'行动'+n},
+    {mes:'第'+n+'话\n'+'平静的江面。\n'.repeat(6),extra:{reasoning:'潮'.repeat(22000)}});
+  const {story}=await rpc['story.importChat']({...base,jsonl:rows.map(row=>JSON.stringify(row)).join('\n')});
+  assert.ok(story.floors[0].index>1);
+  const {page}=await reader(t,story,true);
+  await page.locator('[data-focus="load-earlier"]').click();
+  await page.getByText('第1话',{exact:true}).waitFor({state:'attached'});
+  await scrollReader(page,320);
+  await page.locator('[data-focus="new"]').click();
+  await page.getByText('返回当前故事',{exact:true}).click();
+  assert.ok(Math.abs((await readerGeometry(page)).top-320)<5);
+  await page.reload();
+  await page.getByText('第1话',{exact:true}).waitFor({state:'attached'});
+  assert.ok(Math.abs((await readerGeometry(page)).top-320)<5);
+  assert.equal(calls.filter(c=>c.method==='floors.page').length,2);
+});
+
+test('reader positioning settles a tall widget at its first line as the sandbox grows',async t=>{
+  const story=await readerHistory(5);
+  await rpc['externalApi.save']({settings:{enabled:true,url:'https://models.example.org/v1',model:'fake'}});
+  const {page}=await reader(t,story);
+  await page.evaluate(()=>localStorage.setItem('tavern-studio:reading',JSON.stringify({replyStart:true})));
+  await page.reload();
+  await simulateNewReply(page,story,{displaySegments:[{kind:'widget',title:'来信',html:'<div style="height:1800px">巨幅地图</div>'}]});
+  const frame=page.locator('.ts-sandbox iframe');
+  await frame.waitFor({state:'attached'});
+  await page.waitForFunction(()=>document.querySelector('.ts-sandbox iframe')?.clientHeight>1400);
+  const offset=await page.locator('.ts-floor > .ts-segments').evaluate(el=>el.getBoundingClientRect().top-el.closest('.ts-scroll').getBoundingClientRect().top);
+  assert.ok(offset>=-1 && offset<48,'unexpected offset '+offset);
+  assert.ok((await readerGeometry(page)).left>500);
+});
+
+test('reader performance keeps a widget alive while its avatar loads and falls back without observers',async t=>{
+  const base=await readerHistory(6,true);
+  const story=await rpc['image.attach']({id:base.id,revision:base.revision,target:'card',
+    data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='});
+  const {page}=await reader(t,story,true);
+  await page.locator('img.ts-face').first().waitFor({state:'attached'});
+  let release;
+  const gate=new Promise(done=>{release=done});
+  await page.route(origin+'/rpc',async route=>{
+    if(route.request().postDataJSON().method==='image.open')await gate;
+    return route.continue();
+  });
+  await page.addInitScript(()=>{window.IntersectionObserver=undefined});
+  await page.reload();
+  const frames=page.locator('.ts-sandbox iframe');
+  const handle=await frames.last().elementHandle();
+  assert.equal(await frames.count(),6);
+  release();
+  await page.locator('img.ts-face').last().waitFor({state:'attached'});
+  await settleReader(page);
+  assert.equal(await frames.last().evaluate((el,before)=>el===before,handle),true);
+});
+
+test('reader positioning waits for a hidden sidebar to be shown before jumping to the end',async t=>{
+  const story=await readerHistory(15);
+  const {page}=await reader(t,story,true);
+  await page.locator('.ts-opening').waitFor();
+  await page.addInitScript(()=>{
+    if(window===top)document.addEventListener('DOMContentLoaded',()=>{document.querySelector('body > main').hidden=true});
+  });
+  await page.reload();
+  await page.locator('.ts-opening').waitFor({state:'attached'});
+  await settleReader(page);
+  await page.evaluate(()=>{document.querySelector('body > main').hidden=false});
+  await settleReader(page);
+  assert.ok((await readerGeometry(page)).left<5);
+});
+
+test('reader positioning restores the middle of a tall historical panel after refresh',async t=>{
+  const story=await readerHistory(14,1800);
+  const {page}=await reader(t,story,true);
+  const first=page.locator('[data-floor="1"] .ts-sandbox iframe');
+  await page.locator('.ts-opening').waitFor();
+  await scrollReader(page,0);
+  const tall=()=>page.waitForFunction(()=>document.querySelector('[data-floor="1"] .ts-sandbox iframe')?.clientHeight>1400);
+  await tall();
+  await first.evaluate(el=>{
+    const scroller=el.closest('.ts-scroll');
+    scroller.scrollTop+=el.getBoundingClientRect().top-scroller.getBoundingClientRect().top+1100;
+  });
+  await settleReader(page);
+  await page.reload();
+  await tall();
+  await settleReader(page);
+  const offset=await first.evaluate(el=>el.closest('.ts-scroll').getBoundingClientRect().top-el.getBoundingClientRect().top);
+  assert.ok(Math.abs(offset-1100)<5,'unexpected panel offset '+offset);
+});
+
+test('reader positioning keeps the old floor in view when a redraft starts and finishes',async t=>{
+  const story=await readerHistory(12);
+  await rpc['externalApi.save']({settings:{enabled:true,url:'https://models.example.org/v1',model:'fake'}});
+  const {page}=await reader(t,story);
+  await page.evaluate(()=>localStorage.setItem('tavern-studio:reading',JSON.stringify({replyStart:true})));
+  await page.reload();
+  await page.locator('[data-focus="redraft"]').waitFor();
+  const last=story.floors.at(-1);
+  const next={index:last.index,input:last.input,harness:'external-api',text:'新候选首行\n'+'远处的灯又亮了。\n'.repeat(65),
+    candidateCount:2,candidateIndex:1};
+  await page.route(origin+'/rpc',route=>{
+    const {method}=route.request().postDataJSON();
+    if(method==='regenerate')return route.fulfill({json:{value:{...story,pending:{key:'redo',turnId:'redo',
+      mode:'regenerate',input:last.input,harness:'external-api',dispatchKind:'external',startedAt:Date.now()}}}});
+    if(method==='sync')return route.fulfill({json:{value:{...story,revision:story.revision+1,floors:[...story.floors.slice(0,-1),next]}}});
+    return route.continue();
+  });
+  await scrollReader(page,340);
+  await page.locator('[data-focus="redraft"]').click();
+  await page.locator('.ts-floor.is-pending').waitFor({state:'attached'});
+  assert.ok(Math.abs((await readerGeometry(page)).top-340)<5);
+  await page.getByText('新候选首行',{exact:true}).waitFor({state:'attached'});
+  assert.ok(Math.abs((await readerGeometry(page)).top-340)<5);
 });

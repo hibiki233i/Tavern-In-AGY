@@ -4669,3 +4669,24 @@ textarea.ts-helper-code {
 .ts-replace-field span { grid-column: 2; white-space: pre-wrap; font-size: 13px; }
 .ts-replace-field span:first-of-type { color: var(--ts-ink-muted); }
 .ts-replace-field span:last-child { color: var(--ts-malachite); }
+
+/* Only a height reservation until the plate approaches the manuscript viewport. */
+.ts-plate-wait { background: var(--ts-rule); border-radius: 4px; }
+.ts-root .ts-tools { flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
+.ts-root .ts-pager { flex-wrap: wrap; gap: 5px; }
+.ts-pager .ts-jump { display: inline-flex; gap: 6px; align-items: center; white-space: nowrap; }
+.ts-pager .ts-field.ts-page-number { width: 4.2em; min-width: 0; padding: 5px 3px; text-align: center; }
+.ts-pager .ts-page-number[aria-invalid="true"] { border-color: var(--ts-cinnabar); }
+.ts-card-list + .ts-pager { border-top: 1px solid var(--ts-rule); padding-top: 10px; }
+@container ts (max-width: 420px) {
+  .ts-pager .ts-btn { padding-inline: 5px; }
+  .ts-pager .ts-jump { gap: 4px; }
+}
+@container ts (min-width: 720px) {
+  .ts-root .ts-draft { font-size: var(--ts-prose-size, 16.5px); }
+  .ts-head .ts-head-tools { gap: 3px; margin-right: 0; }
+  .ts-head-tools .ts-btn { padding: 4px 8px; font-size: 13px; }
+  .ts-floor .ts-tools { gap: 0; }
+  .ts-floor .ts-mini { padding: 2px 5px; }
+  .ts-scroll, .ts-dock-body, .ts-desk-body { scrollbar-color: var(--ts-ink-muted) var(--ts-paper); scrollbar-width: thin; }
+}
