@@ -315,6 +315,8 @@ const geminiSlow = (pending) => viaGemini(pending) && pending.stage === 'writing
   && Number.isFinite(pending.startedAt) && Date.now() - pending.startedAt > GEMINI_SLOW_MS;
 // Bindings only matter to the direct flow; a director never asks for a session to be rebound.
 const boundDirect = (story) => !isDirectorMode(story) && hasBindings(story);
+// Only a backend that reports the count can hide floors.
+const canHide = (story) => typeof story?.hiddenFloorCount === 'number';
 // Catalog ids may carry the harness ("codex/…"); the bare name is what a reader recognises.
 const bareModel = (id) => str(id).replace(/^.*\//, '');
 // Native-subagent turns record "subagent:<tier>"; the reader sees the tier in words, never the prefix.
@@ -3201,9 +3203,10 @@ export function mount(container, api, context) {
       const messages = [{ message_id: 0, role: 'assistant', name: story.name, message: story.opening,
         floor: 0, swipe: greetingAt(story) }];
       for (const f of floors) {
-        if (f.input || f.userOnly) messages.push({ message_id: id++, role: 'user', name: floorPlayer(story, f), message: f.input, floor: f.index });
+        const hidden = f.hidden === true && { hidden: true };
+        if (f.input || f.userOnly) messages.push({ message_id: id++, role: 'user', name: floorPlayer(story, f), message: f.input, floor: f.index, ...hidden });
         if (!f.userOnly) messages.push({ message_id: id++, role: 'assistant', name: story.name,
-          message: f.displayText ?? f.text, floor: f.index, swipe: candidateAt(f), swipeCount: candidateTotal(f) });
+          message: f.displayText ?? f.text, floor: f.index, swipe: candidateAt(f), swipeCount: candidateTotal(f), ...hidden });
       }
       const base = {
         messages, storyId: story.id, cardId: story.cardId, personaId: story.personaId, revision: story.revision,
@@ -4407,6 +4410,29 @@ export function mount(container, api, context) {
       focusNext = back === 'draft' && wasBound && dockFocus() !== 'draft' ? 'manuscript'
         : back === 'draft' || back === 'manuscript' ? back : to <= 0 ? `cand-next-${index}` : to >= total - 1 ? `cand-prev-${index}` : back;
     }, { refresh: true });
+  }
+
+  // A hidden floor stays on the page; it only leaves what writers and planners are told. `floors`
+  // is a number or a range like 1-10，12, so floors not loaded here can be reached too.
+  function setFloorsHidden(floors, hidden, scope = 'main') {
+    const story = state.story;
+    if (!story || held(story) || state.busy || !canHide(story)) return;
+    void act(async () => {
+      const oldest = earlierOf(story)[0]?.index;
+      const { view, seq } = await call('floors.setHidden', { id: story.id, revision: story.revision, floors, hidden });
+      // Keep the older pages already opened, so nothing above the reader moves away.
+      if (oldest) await restorePages(view, seq, { floor: oldest });
+      if (!applyView(view, seq)) return;
+      const changed = Math.abs(view.hiddenFloorCount - story.hiddenFloorCount);
+      const done = !changed ? '没有变化，这些楼层本来就是这样。'
+        : (scope === 'desk' ? `已${hidden ? '隐藏' : '恢复'} ${changed} 楼` : `第 ${floors} 楼已${hidden ? '隐藏' : '恢复'}`)
+          + (hidden ? '，之后的续写和规划不再带入。' : '，重新进入上下文。')
+          + (hidden && hasBindings(story) ? '直连会话要换绑新会话才会彻底忘掉。' : '');
+      if (scope === 'desk') {
+        state.desk.hideRange = null;
+        say(done);
+      } else info(done);
+    }, { refresh: true, scope });
   }
 
   function askRollback(floor) {
@@ -7891,9 +7917,10 @@ export function mount(container, api, context) {
     const notes = [];
     if (Number(floor.matchedLoreCount) > 0) notes.push(`世界书 ${floor.matchedLoreCount} 条`);
     if (Number(floor.durationMs) > 0) notes.push(formatDuration(Number(floor.durationMs)));
+    const hidden = floor.hidden === true;
     return h('article', {
-      class: `ts-floor${editing ? ' is-editing' : ''}`, 'data-hand': writerOf(floor),
-      'data-floor': floor.index, 'aria-label': `第 ${floor.index} 楼，${writerName(floor)}${floor.imported === true ? '' : ' 执笔'}`,
+      class: `ts-floor${editing ? ' is-editing' : ''}${hidden ? ' is-hidden' : ''}`, 'data-hand': writerOf(floor),
+      'data-floor': floor.index, 'aria-label': `第 ${floor.index} 楼，${writerName(floor)}${floor.imported === true ? '' : ' 执笔'}${hidden ? '，不进上下文' : ''}`,
     },
     editing ? floorEditor(story, floor) : [
       floor.input || floor.userOnly ? h(action ? 'div' : 'p', { class: 'ts-action' },
@@ -7908,6 +7935,7 @@ export function mount(container, api, context) {
     h('div', { class: 'ts-colophon' },
       floor.userOnly ? null : face(story.avatarImage, story.name, 'is-mini'),
       h('span', { class: 'ts-floor-no', text: `第 ${floor.index} 楼` }),
+      hidden ? h('span', { class: 'ts-tag', text: '不进上下文' }) : null,
       h('span', { class: 'ts-hand-tag', text: writerName(floor) }),
       modelNote(floor),
       notes.map((note) => h('span', { class: 'ts-floor-note', text: note })),
@@ -7946,6 +7974,13 @@ export function mount(container, api, context) {
           class: 'ts-mini', type: 'button', 'data-focus': `floor-edit-${n}`, disabled: locked,
           'aria-label': `编辑第 ${n} 楼`, onclick: () => openEdit(floor), text: '编辑',
         }),
+        canHide(story) ? h('button', {
+          class: 'ts-mini', type: 'button', 'data-focus': `floor-hide-${n}`, disabled: locked,
+          'aria-label': `${floor.hidden ? '恢复' : '隐藏'}第 ${n} 楼`,
+          title: floor.hidden ? '让这一楼重新进入续写和规划的上下文'
+            : '这一楼不再进入续写和规划的上下文，正文和状态照常保留',
+          onclick: () => setFloorsHidden(String(n), floor.hidden !== true), text: floor.hidden ? '恢复' : '隐藏',
+        }) : null,
         state.lib.branchReplay ? h('button', { class: 'ts-mini', type: 'button', disabled: locked, 'data-focus': 'floor-replay-' + n,
           'aria-label': '重演第 ' + n + ' 楼', title: '修改这一楼的行动，从上一楼分出新周目再写',
           onclick: () => openEdit(floor, true), text: '重演' }) : null,
@@ -10042,6 +10077,41 @@ export function mount(container, api, context) {
       }));
   }
 
+  // Hiding by range: long stories are trimmed a stretch at a time.
+  function hiddenRangePart(story) {
+    if (!canHide(story)) return null;
+    let draft = state.desk.hideRange;
+    if (!draft || draft.id !== story.id) draft = state.desk.hideRange = { id: story.id, text: '' };
+    const locked = () => state.busy || held(story) || !draft.text.trim();
+    const apply = (hidden) => {
+      if (!locked()) setFloorsHidden(draft.text.trim(), hidden, 'desk');
+    };
+    const buttons = [true, false].map((hidden) => h('button', {
+      class: 'ts-ghost', type: 'button', 'data-focus': hidden ? 'hide-range-apply' : 'hide-range-restore',
+      disabled: locked(), onclick: () => apply(hidden), text: hidden ? '隐藏' : '恢复',
+    }));
+    const id = `ts-hide-range-${uid}`;
+    return h('div', { class: 'ts-slip-field' },
+      h('label', { class: 'ts-label', for: id, text: '按楼层隐藏或恢复' }),
+      h('div', { class: 'ts-range-row' },
+        h('input', {
+          id, class: 'ts-field', type: 'text', maxlength: '256', value: draft.text, placeholder: '例如 1-10，12',
+          'data-focus': 'hide-range', autocomplete: 'off',
+          oninput: (event) => {
+            draft.text = event.target.value;
+            for (const button of buttons) button.disabled = locked();
+          },
+          onkeydown: (event) => {
+            if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+            event.preventDefault();
+            apply(true);
+          },
+        }),
+        buttons),
+      h('p', { class: 'ts-hint', text: `当前隐藏 ${story.hiddenFloorCount} 楼。隐藏的楼层不进入续写和规划的上下文，正文、状态和存档照常保留，随时可以恢复。`
+        + '表格和档案仍读取全部楼层，已经写进去的内容不会回退。直连会话要换绑新会话才会彻底忘掉。' }));
+  }
+
   // v0.9.2: history depth, summaries, world info scanning and leftover tags used to be fixed.
   // Only a backend that reports them gets their controls, so an older one never receives them.
   function contextPart(story) {
@@ -10069,6 +10139,7 @@ export function mount(container, api, context) {
       h('p', { class: 'ts-hint', text: memory
         ? '开着记忆摘要时，最近几楼用上面「保留全文的最近楼数」，再往前按摘要条数带入。上下文超过 256 KiB 时仍会先去掉最早的楼层。'
         : '摘要条数和长度在开启记忆摘要后生效。上下文超过 256 KiB 时仍会先去掉最早的楼层。' }),
+      hiddenRangePart(story),
       h('label', { class: 'ts-label', for: `ts-summary-ask-${uid}`, text: '摘要的额外要求（可留空）' }),
       h('textarea', {
         id: `ts-summary-ask-${uid}`, class: 'ts-field ts-note-box', rows: '3', value: ask.text,

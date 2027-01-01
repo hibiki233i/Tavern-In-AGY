@@ -280,11 +280,19 @@ it('restores floors 柏宝书 hid and still refuses notices, omitted rows and st
     changed[3] = { ...changed[3], extra: { ...changed[3].extra, ...extra } };
     return imported(chat({ rows: changed }));
   };
-  for (const extra of [{ bbs_omit: true }, { bbs_internal_notice: true }, { tavern_hidden_turn: true },
+  for (const extra of [{ bbs_omit: true }, { bbs_internal_notice: true },
     { bbs_leaf: { ...leaf(2), swipe: 1 } }, { bbs_leaf: { ...leaf(2), seed: true } }]) {
     const g = withFloor2(extra);
     expect(history(prompt(g.studio, g.id))).toBe(expected([...perFloor(1, 4), chapter(5, 8, TWO), ...perFloor(9, 18)]));
   }
+
+  // A floor hidden by hand comes in hidden: neither it nor its chapter is told until it is restored.
+  const marked = withFloor2({ tavern_hidden_turn: true });
+  expect(history(prompt(marked.studio, marked.id)))
+    .toBe(expected([...perFloor(1, 1), ...perFloor(3, 4), chapter(5, 8, TWO), ...perFloor(9, 18)]));
+  marked.studio.setHidden({ ...rev(marked.studio, marked.id), floors: '2', hidden: false });
+  expect(history(prompt(marked.studio, marked.id)))
+    .toBe(expected([chapter(1, 4, ONE), chapter(5, 8, TWO), ...perFloor(9, 18)]));
 
   // A player message on its own interrupts the run of floors a chapter may cover.
   const standalone = floorRows(20);

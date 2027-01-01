@@ -162,6 +162,8 @@ export interface LiveCharacterState {
 export interface StoryTurn {
   /** Imported player input not followed by an assistant message. */
   userOnly?: true;
+  /** Kept out of the context, only when an importer is asked for the mark. */
+  hidden?: true;
   turnId: string;
   index: number;
   userMessage?: string;
@@ -189,6 +191,7 @@ export interface StoryTurn {
 }
 
 export interface ImportedSwipe {
+  hidden?: true;
   narrative: string;
   memorySummary?: string;
   thought?: string;

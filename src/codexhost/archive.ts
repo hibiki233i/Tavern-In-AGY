@@ -25,6 +25,7 @@ const option = z.string().regex(MODEL_OPTION);
 const candidate = z.object({
   harness: z.enum(harnesses), text: z.string(), state: plainObject,
   memorySummary: z.string().optional(), reasoning: z.string().optional(), imported: z.literal(true).optional(),
+  hidden: z.literal(true).optional(),
   matchedLoreCount: z.number().int().min(0).optional(), durationMs: z.number().min(0).optional(),
   model: option.optional(), thinking: option.optional(), writerRole: z.string().regex(ROLE_SLUG).optional(),
 });
@@ -107,8 +108,10 @@ export function archiveJson(s: Story, extra: { opening: string; floors: unknown[
 // SillyTavern and MVU store them. Floor summaries ride in extra, which SillyTavern keeps untouched.
 export function stChatJsonl(s: Story, opening: string) {
   const time = (ms?: number) => new Date(ms !== undefined && Number.isFinite(ms) ? ms : Date.now()).toISOString();
-  const extra = (c: { reasoning?: string; memorySummary?: string }) => ({
-    ...(c.reasoning && { reasoning: c.reasoning }), ...(c.memorySummary && {
+  // Upstream's key for a floor kept out of the context.
+  const mark = (c: { hidden?: true }) => c.hidden && { tavern_hidden_turn: true };
+  const extra = (c: { reasoning?: string; memorySummary?: string; hidden?: true }) => ({
+    ...mark(c), ...(c.reasoning && { reasoning: c.reasoning }), ...(c.memorySummary && {
       memory_summary: c.memorySummary, tavern_memory_summary: c.memorySummary,
     }) });
   // Decode marked keys only. Strings that look like JSON must stay strings.
@@ -139,7 +142,7 @@ export function stChatJsonl(s: Story, opening: string) {
     const at = time(f.startedAt);
     if (f.input || f.userOnly) lines.push({ name: f.player ?? s.player, is_user: true, is_system: false,
       send_date: at, mes: f.input, ...(f.userState && { variables: [{ stat_data: f.state }] }),
-      extra: f.userOnly ? { tavern_user_only: true } : {} });
+      extra: f.userOnly ? { tavern_user_only: true, ...mark(f) } : {} });
     if (f.userOnly) continue;
     const candidates = candidatesOf(f);
     lines.push({ name: s.card.name, is_user: false, is_system: false, send_date: at, mes: f.text, extra: extra(f),

@@ -621,10 +621,10 @@ function ordered(text: string, parts: string[]) {
   }
 }
 
-it('exposes all 125 Host RPCs and initializes private JSON files', async () => {
+it('exposes all 126 Host RPCs and initializes private JSON files', async () => {
   const { dir } = fixture();
   const { names, call } = api(dir);
-  expect(names).toHaveLength(125);
+  expect(names).toHaveLength(126);
   expect(names.sort()).toEqual([
     'card.page', 'card.cover', 'card.favorite', 'card.replacePreview', 'card.replace', 'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
     'catalog', 'previewDetail', 'story.configure', 'preset.import', 'preset.get', 'preset.togglePrompt',
@@ -632,7 +632,7 @@ it('exposes all 125 Host RPCs and initializes private JSON files', async () => {
     'persona.save', 'persona.activate', 'persona.delete', 'regex.import', 'regex.toggle', 'regex.delete',
     'story.branch', 'story.delete', 'story.rollback', 'floor.edit', 'regenerate', 'floor.selectCandidate',
     'state.patch', 'story.importChat', 'story.importArchive', 'story.export',
-    'export.begin', 'export.chunk', 'export.abort', 'floors.page', 'draft.commit', 'draft.discard',
+    'export.begin', 'export.chunk', 'export.abort', 'floors.page', 'floors.setHidden', 'draft.commit', 'draft.discard',
     'imageGen.save', 'image.open', 'image.start', 'image.clear', 'image.attach',
     'director.status', 'director.setup', 'defaults.save',
     'tabledb.get', 'tabledb.addRow', 'tabledb.updateCell', 'tabledb.deleteRow', 'tabledb.toggleRowLock',

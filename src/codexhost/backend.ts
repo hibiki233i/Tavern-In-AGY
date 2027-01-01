@@ -36,7 +36,7 @@ import { initialVariables, templateBooks } from './prompt-template.js';
 import { composePrompt, planningContext, promptFromParts, ensureHostEjsLoaded, hasEjsInStory, macroContext, displayTemplates, renderDisplayText, renderPlayerInput, renderOpening, resolveInitState,
   isHostEjsLoaded, renderHostEjs, VIEW_LIMIT, viewError, type SummarySource } from './composer.js';
 import { activateCandidate, byId, candidatesOf, characterVariables, checkSize, floorMessages, floorParts, harnesses, readLibrary, readStories,
-  MODEL_OPTION, resources, storeCard, storyDefaults, THREAD_ID, writeJson, writerMetadata,
+  MODEL_OPTION, resources, storeCard, storyDefaults, THREAD_ID, writeJson, writerMetadata, withHidden,
   IMAGE_DEFAULTS, IMAGE_HARNESSES, normalizeImageSettings, type ImageTarget,
   type Card, type Candidate, type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig,
   CONTEXT_LIMITS, SUMMARY_PROMPT_BYTES, UNKNOWN_TAG_MODES, STORY_DEFAULT_KEYS, type NewStoryDefaults,
@@ -2038,7 +2038,7 @@ export class Studio {
     const lorebooks = s.embeddedLorebookEnabled && s.card.embeddedLorebook ? [s.card.embeddedLorebook, ...books] : books;
     return { text: await renderHostEjs(p.template, { statData: structuredClone(statData), vars, card: s.card, character: characterVariables(s, this.data), lorebooks, userName: s.player,
       extra, initial: initialVariables(templateBooks(lorebooks)), presets: preset?.prompts,
-      messages: s.floors.slice(-256).flatMap(floorParts),
+      messages: s.floors.filter(f => !f.hidden).slice(-256).flatMap(floorParts),
       jsonKeys: [...(s.helperJsonKeys ?? []), ...Object.keys(extra).filter(k => typeof extra[k] !== 'string')] }) };
   }
   /** generate() / generateRaw(): one request through the story's background executor. */
@@ -2185,6 +2185,7 @@ export class Studio {
       chat = parseSillyTavernChatJsonl(p.jsonl, {
         greetings: [s.card.firstMessage, ...(s.card.alternateGreetings ?? [])],
         fallbackUserName: s.player, maxBytes, includeSwipes: true, restoreBookHidden: true, includeSources: true,
+        includeHidden: true,
       });
     } catch {
       throw Error('无法解析聊天记录，请检查 SillyTavern JSONL 文件是否含有效消息。');
@@ -2206,6 +2207,7 @@ export class Studio {
       harness, imported: true, text: swipe.narrative, state: swipe.statData ?? base,
       ...(swipe.memorySummary && { memorySummary: swipe.memorySummary }),
       ...(swipe.thought && { reasoning: swipe.thought }),
+      ...(swipe.hidden && { hidden: true as const }),
     });
     for (const turn of chat.turns) {
       const base = state;
@@ -3444,6 +3446,24 @@ export class Studio {
     floors[i] = activateCandidate(floor, candidates, index);
     return this.saveFloors({ ...s, revision: s.revision + 1, floors, bindings: {} }, i, true);
   }
+  /**
+   * Keeps floors out of what writers and planners are told, or lets them back in. Only the mark changes:
+   * prose, state, tables and archives stay as they are. A bound thread still holds what it was sent.
+   */
+  setHidden(p: Revision & { floors: unknown; hidden: unknown }) {
+    const s = this.idle(p);
+    if (typeof p.hidden !== 'boolean') throw Error('隐藏状态无效。');
+    const selected = floorNumbers(p.floors, s.floors.length);
+    let changed = false;
+    const floors = s.floors.map((floor, i) => {
+      if (!selected.has(i + 1) || !!floor.hidden === p.hidden) return floor;
+      changed = true;
+      return withHidden(floor, p.hidden as boolean);
+    });
+    if (!changed) return s;
+    // A pending plan was made from floors that now read differently.
+    return this.save({ ...s, revision: s.revision + 1, floors, pendingPlotPlan: undefined });
+  }
   patchState(p: Revision & { state: Story['initState'] }) {
     const s = this.idle(p);
     const state = checkedState(p.state);
@@ -3459,6 +3479,23 @@ export class Studio {
     candidates[index] = { ...candidates[index], state };
     return this.replaceFloor(s, s.floors.length - 1, activateCandidate(floor, candidates, index), s.bindings);
   }
+}
+
+/** "3" or "1-10，12" as floor numbers, each one checked against the story before any range is walked. */
+function floorNumbers(raw: unknown, total: number): Set<number> {
+  const invalid = () => Error('请输入楼层或范围，例如 1-10，12。');
+  if (typeof raw !== 'string' || raw.length > 256) throw invalid();
+  // NFKC turns full-width digits, commas, spaces and tildes into their plain forms.
+  const text = raw.normalize('NFKC').trim().replace(/\s*[-~〜]\s*/g, '-');
+  const numbers = new Set<number>();
+  for (const part of text.split(/[,\s]+/)) {
+    const match = /^(\d+)(?:-(\d+))?$/.exec(part);
+    if (!match) throw invalid();
+    const ends = [Number(match[1]), Number(match[2] ?? match[1])].sort((a, b) => a - b);
+    if (ends[0] < 1 || ends[1] > total) throw Error(total ? `楼层超出范围，本周目共 ${total} 楼。` : '本周目还没有楼层。');
+    for (let n = ends[0]; n <= ends[1]; n++) numbers.add(n);
+  }
+  return numbers;
 }
 
 interface Context {
@@ -3492,6 +3529,7 @@ function floorItems(s: Story, scripts: RegexScript[], persona: string, books: Lo
     const item = { text, input, harness, index: i + 1, ...(floor.userOnly && { userOnly: true }), ...display, ...(thinking && { thinking }),
       ...(floor.image && { image: floor.image }),
       ...(floor.imported && { imported: true }), ...writerMetadata(floor),
+      ...(floor.hidden && { hidden: true }),
       ...(floor.player === undefined ? {} : { player: floor.player }),
       candidateIndex: floor.activeCandidate ?? 0, candidateCount: candidates.length, candidates,
       ...(memorySummary === undefined ? {} : { memorySummary }),
@@ -3561,7 +3599,8 @@ function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbS
     unknownTagMode: s.unknownTagMode,
     bindings: s.bindings, pending: s.pending ?? null, draft: s.draft ?? null,
     floors, state: s.floors.at(-1)?.state ?? s.initState,
-    totalFloors: s.floors.length, personaId: s.personaId, personaDescription: persona,
+    totalFloors: s.floors.length, hiddenFloorCount: s.floors.filter(f => f.hidden).length,
+    personaId: s.personaId, personaDescription: persona,
     greetingIndex: s.greetingIndex, greetingCount: 1 + (card.alternateGreetings?.length ?? 0),
     presetId: s.presetId, lorebookIds: s.lorebookIds, helperChatLorebookId: s.helperChatLorebookId ?? null, authorsNote: s.authorsNote,
     authorsNoteEnabled: s.authorsNoteEnabled, authorsNoteDepth: s.authorsNoteDepth,
@@ -3756,6 +3795,7 @@ export function activate(ctx: Context) {
   registerStory('story.rollback', studio.rollback, s => studio.view(s));
   registerStory('floor.edit', studio.editFloor, s => studio.view(s));
   registerStory('floor.selectCandidate', studio.selectCandidate, s => studio.view(s));
+  registerStory('floors.setHidden', studio.setHidden, s => studio.view(s));
   registerStory('state.patch', studio.patchState, s => studio.view(s));
   registerStory('story.importChat', studio.importChat);
   registerStory('story.importArchive', studio.importArchive);

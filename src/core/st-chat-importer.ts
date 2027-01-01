@@ -15,6 +15,8 @@ export interface StChatImportOptions {
   restoreBookHidden?: boolean;
   /** Also return the header metadata and the rows each turn was built from. */
   includeSources?: boolean;
+  /** Also return which replies were marked `extra.tavern_hidden_turn`, per swipe. */
+  includeHidden?: boolean;
 }
 
 export interface ImportedStChatResult {
@@ -165,7 +167,7 @@ function readState(msg: RawStMessage, index: number, extra?: Record<string, unkn
 }
 
 // An edited mes and its message-level metadata take precedence over the old selected swipe.
-function readReply(msg: RawStMessage, text: string, index: number, active: boolean): ImportedSwipe {
+function readReply(msg: RawStMessage, text: string, index: number, active: boolean, keepHidden?: boolean): ImportedSwipe {
   const extra = active ? record(msg.extra) : undefined;
   const slot = Array.isArray(msg.swipe_info) ? record(record(msg.swipe_info[index])?.extra) : undefined;
   const statData = readState(msg, index, extra, slot);
@@ -174,14 +176,16 @@ function readReply(msg: RawStMessage, text: string, index: number, active: boole
   const memorySummary = firstText(tagged && extracted.summary, extra?.memory_summary, extra?.tavern_memory_summary,
     slot?.memory_summary, slot?.tavern_memory_summary, extracted.summary);
   const thought = firstText(extra?.reasoning, slot?.reasoning);
+  const hidden = keepHidden && (active ? extra : slot)?.tavern_hidden_turn === true;
   return {
+    ...(hidden && { hidden: true as const }),
     narrative: tagged ? extracted.strippedText : text,
     ...(memorySummary && { memorySummary }), ...(thought && { thought }),
     ...(statData && { statData }),
   };
 }
 
-function extractSwipes(msg: RawStMessage, current: number, active: ImportedSwipe):
+function extractSwipes(msg: RawStMessage, current: number, active: ImportedSwipe, keepHidden?: boolean):
   Pick<StoryTurn, 'swipes' | 'swipeIndex'> {
   const raw = Array.isArray(msg.swipes) ? msg.swipes : [];
   if (raw.length < 2 || current < 0 || current >= raw.length) return {};
@@ -192,7 +196,7 @@ function extractSwipes(msg: RawStMessage, current: number, active: ImportedSwipe
       swipeIndex = swipes.length;
       swipes.push(active);
     } else if (typeof text === 'string') {
-      const reply = readReply(msg, text, i, false);
+      const reply = readReply(msg, text, i, false, keepHidden);
       // Drop interrupted placeholders, but keep saved empty replies with their own data.
       if (text.trim() || reply.memorySummary || reply.thought || reply.statData) swipes.push(reply);
     }
@@ -335,8 +339,11 @@ export function parseSillyTavernChatJsonl(
   const commitTurn = (userMessage: string | undefined, aiMsg: RawStMessage | null) => {
     const rawNarrative = aiMsg && typeof aiMsg.mes === 'string' ? aiMsg.mes : '';
     const selected = aiMsg ? activeIndex(aiMsg) : -1;
-    const reply = aiMsg ? readReply(aiMsg, rawNarrative, selected, true)
-      : { narrative: '', ...(pendingUserState && { statData: pendingUserState }) };
+    // A player-only floor has no reply to carry the mark, so its own rows do.
+    const reply = aiMsg ? readReply(aiMsg, rawNarrative, selected, true, options.includeHidden)
+      : { narrative: '', ...(pendingUserState && { statData: pendingUserState }),
+        ...(options.includeHidden && pendingUserRows.some(row => record(row.extra)?.tavern_hidden_turn === true)
+          && { hidden: true as const }) };
     const createdAt = parseIsoTimestamp(
       aiMsg?.send_date ?? pendingUserDate,
       fallbackBaseMs + turnIndex,
@@ -354,7 +361,8 @@ export function parseSillyTavernChatJsonl(
     };
 
     if (turn.statData) statDataTurnCount += 1;
-    if (aiMsg && options.includeSwipes) Object.assign(turn, extractSwipes(aiMsg, selected, reply));
+    if (aiMsg && options.includeSwipes)
+      Object.assign(turn, extractSwipes(aiMsg, selected, reply, options.includeHidden));
 
     turns.push(turn);
     turnIndex += 1;

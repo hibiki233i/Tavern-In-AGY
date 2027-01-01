@@ -263,6 +263,28 @@
   opacity: 0.55;
 }
 
+/* A floor kept out of the context stays readable, only dimmed. Its colophon stays at full ink. */
+.ts-floor.is-hidden:not(.is-editing) > :not(.ts-colophon, .ts-confirm) {
+  opacity: 0.55;
+}
+
+.ts-floor.is-hidden::before {
+  opacity: 0.35;
+}
+
+.ts-range-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ts-range-row .ts-field {
+  flex: 1 1 130px;
+  min-width: 0;
+  width: auto;
+}
+
 .ts-action {
   margin: 0 0 10px;
   color: var(--ts-ink-muted);

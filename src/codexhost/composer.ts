@@ -196,21 +196,31 @@ function prepareTurn(s: Story, input: string, library: Library, options: PromptO
   const character = characterVariables(s, library);
   const initial = openingResult(s, persona, books, character);
   const opening = cleanAssistantHistory(initial.opening);
-  const window = s.memoryEnabled ? s.recentFullFloors : options.fillHistory ? source.length : s.historyFloors;
-  const floors = source.slice();
+  // Hidden floors take no part in anything sent, nor a place in any window. floors[i] is the i-th one
+  // that stays and numbers[i] its floor number. Anything counting turns goes by source.length.
+  const numbers = source.flatMap((f, i) => f.hidden ? [] : [i + 1]);
+  const floors = numbers.map(n => source[n - 1]);
+  const window = s.memoryEnabled ? s.recentFullFloors : options.fillHistory ? floors.length : s.historyFloors;
   // Matched against the floors as saved, before the copies below are cleaned.
-  const spans = s.memoryEnabled && s.layeredSummary ? historySpans(s, source) : [];
+  const spans = s.memoryEnabled && s.layeredSummary ? visibleSpans(s, source, numbers) : [];
   // A chapter lets the summary limit reach further back than its number of floors.
   const start = spans.length ? 0
     : Math.max(0, floors.length - Math.max(256, window + (s.memoryEnabled ? s.summaryFloors : 0)));
+  // A number picks from the reply right before it. With that one hidden it stays as typed, rather
+  // than reaching back to an older menu.
+  const chosen = (action: string, previous?: Floor) =>
+    previous?.hidden ? action : withSelectedAction(action, previous?.text ?? initial.opening);
   for (let i = start; i < floors.length; i++) {
-    const f = source[i];
-    const choice = withSelectedAction(f.input, source[i - 1]?.text ?? initial.opening);
+    const f = floors[i];
+    const choice = chosen(f.input, source[numbers[i] - 2]);
     const text = cleanAssistantHistory(f.text);
     if (text !== f.text || choice !== f.input) floors[i] = { ...f, input: choice, text };
   }
-  input = withSelectedAction(input.trim(), source.at(-1)?.text ?? initial.opening);
+  input = chosen(input.trim(), source.at(-1));
+  // Message macros read the floors that stay; the state and the message count are the story's own.
   const ctx = macroContext({ ...s, floors }, persona, input);
+  ctx.statData = source.at(-1)?.state ?? s.initState;
+  ctx.lastMessageId = source.length + 1;
   if (!floors.length) ctx.lastCharMessage = opening;
   const active = activeBooks(s, books, options);
   const templates = s.ejsEnabled ? templateBooks(active) : active;
@@ -246,9 +256,11 @@ function prepareTurn(s: Story, input: string, library: Library, options: PromptO
   const summaryWeights: number[] = [];
   const summaryCounts: number[] = [];
   if (s.memoryEnabled) {
+    // The table covers floors by number.
     const covered = takeover ? getEffectiveDbBoundaryOrdinal(options.tableDbState) - Number(!!initial.opening.trim()) : 0;
-    for (const entry of selectSummaries({ spans, from: Math.max(0, covered), to: boundary,
-      maxEntries: s.summaryFloors, line: i => floorSummaryLine(floors[i], i, player) })) {
+    for (const entry of selectSummaries({ spans, from: numbers.filter(n => n <= covered).length, to: boundary,
+      maxEntries: s.summaryFloors, number: i => numbers[i],
+      line: i => floorSummaryLine(floors[i], numbers[i] - 1, player) })) {
       history.push([{ role: 'system', content: entry.text }]);
       summaryWeights.push(floors.slice(entry.start, entry.end).reduce((n, f) => n + floorMessages(f), 0));
       summaryCounts.push(entry.end - entry.start);
@@ -275,11 +287,11 @@ function prepareTurn(s: Story, input: string, library: Library, options: PromptO
   const scan = scanLorebooks(templates.map(b => ({ ...b, recursiveScanning: s.loreRecursion,
     entries: s.ejsEnabled ? b.entries.filter(promptEntry) : b.entries })), {
     recentMessages: [...(floors.length < LORE_SCAN_TURNS ? [opening] : []),
-      ...recentEntries.slice(-LORE_SCAN_TURNS).flat().map(p => p.content), action], currentTurn: floors.length + 1,
+      ...recentEntries.slice(-LORE_SCAN_TURNS).flat().map(p => p.content), action], currentTurn: source.length + 1,
     cooldownTurns: 0, injectedLorebookTurns: {}, matchWholeWords: s.loreWholeWords,
   });
   const hits = [...scan.constantBefore, ...scan.constantAfter, ...scan.triggered];
-  return { ctx, floors, opening, action, templates, hits, names, preset, persona, takeover, history,
+  return { ctx, floors, numbers, total: source.length, opening, action, templates, hits, names, preset, persona, takeover, history,
     summaryWeights, summaryCounts, summaries, limit, renderEjs, expand, evaluated: () => ejsEvaluated };
 }
 
@@ -289,16 +301,24 @@ function plannerLore(turn: ReturnType<typeof prepareTurn>) {
   const books = turn.templates.filter(b => b.id !== '__tavern_tabledb__' && b.id !== '__tavern_ruby__')
     .map(b => ({ ...b, entries: b.entries.filter(ordinaryLore) }));
   const index = buildPlannerLoreIndex(books);
-  const hash = createHash('sha256').update(JSON.stringify([turn.action, turn.floors.length]));
+  const hash = createHash('sha256').update(JSON.stringify([turn.action, turn.total]));
   for (const [id, item] of index.entries) hash.update(JSON.stringify([id, item.bookId, item.entry]));
   return { ...index, digest: hash.digest('hex') };
 }
 
+// Chapter spans renumbered to positions among the floors that stay. None of them covers a hidden floor.
+function visibleSpans(s: Story, source: Floor[], numbers: number[]) {
+  const position = new Map(numbers.map((n, i) => [n, i + 1]));
+  return historySpans(s, source).map(({ start, end, text }) =>
+    ({ start: position.get(start)!, end: position.get(end)!, text }));
+}
+
 // What happened before the planner's recent window, for goals that have to look further than this turn.
-function earlierStory(s: Story, floors: Floor[]) {
-  const spans = s.layeredSummary ? historySpans(s) : [];
+function earlierStory(s: Story, floors: Floor[], numbers: number[]) {
+  const spans = s.layeredSummary ? visibleSpans(s, s.floors, numbers) : [];
   return selectSummaries({ spans, from: 0, to: floors.length - s.plotPlannerConfig.contextTurns, protect: 0,
-    maxChars: 12_000, line: i => floorSummaryLine({ ...floors[i], text: cleanAssistantHistory(floors[i].text) }, i, s.player) })
+    maxChars: 12_000, number: i => numbers[i],
+    line: i => floorSummaryLine({ ...floors[i], text: cleanAssistantHistory(floors[i].text) }, numbers[i] - 1, s.player) })
     .map(entry => entry.text).join('\n');
 }
 
@@ -318,15 +338,15 @@ export function planningContext(s: Story, input: string, library: Library, optio
     blocks.push(block);
   }
   const matchedLoreText = blocks.join('\n\n');
-  return { floors: turn.floors, opening: turn.opening, input: turn.action, matchedLoreText,
+  return { floors: turn.floors, numbers: turn.numbers, opening: turn.opening, input: turn.action, matchedLoreText,
     loreIndexText: index.indexText, loreIndexDigest: index.digest,
-    ...(goalsActive(s) && { earlierText: earlierStory(s, turn.floors) }) };
+    ...(goalsActive(s) && { earlierText: earlierStory(s, turn.floors, turn.numbers) }) };
 }
 
 export function composePrompt(s: Story, input: string, library: Library, options: PromptOptions = {}) {
   const { card, player } = s;
   const turn = prepareTurn(s, input, library, options);
-  const { ctx, floors, opening, action, hits, names, preset, persona, history,
+  const { ctx, floors, total, opening, action, hits, names, preset, persona, history,
     summaryWeights, summaryCounts, limit, renderEjs, expand } = turn;
   let { summaries } = turn;
   const summary = summarySource(s, preset, options);
@@ -383,7 +403,7 @@ export function composePrompt(s: Story, input: string, library: Library, options
   // The author's note joins the World Info entries placed around it (positions 2 and 3), every
   // `interval` turns. With no depth set it keeps Host's own place, beside this turn's action.
   const interval = s.authorsNoteInterval;
-  const noteDue = interval > 0 && (floors.length + 1) % interval === 0;
+  const noteDue = interval > 0 && (total + 1) % interval === 0;
   const note = noteDue ? [expand(worldInfo('an_top')), s.authorsNoteEnabled ? expand(s.authorsNote) : '',
     expand(worldInfo('an_bottom'))].filter(text => text.trim()).join('\n') : '';
   const noteText = note ? '【作者注释】' + note : '';
@@ -462,7 +482,8 @@ export function composePrompt(s: Story, input: string, library: Library, options
     const bytes = Buffer.byteLength(prompt);
     if (bytes <= limit) {
       const told = history.length - summaries + summaryCounts.reduce((n, count) => n + count, 0);
-      return { prompt, parts, bytes, truncatedFloors: floors.length - told,
+      // Only floors that could have gone in count as truncated; hidden ones are reported apart.
+      return { prompt, parts, bytes, truncatedFloors: floors.length - told, hiddenFloors: total - floors.length,
         matchedLore, presetName: preset?.name ?? null, ejsEvaluated: turn.evaluated(), filteredHitCount, paddingApplied: !!padding,
         summarySource: summary };
     }

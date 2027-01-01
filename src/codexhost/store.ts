@@ -62,6 +62,8 @@ export type Candidate = WriterMetadata & {
   imported?: true;
   /** An illustration of this candidate's text (an image id). */
   image?: string;
+  /** Left out of everything writers and planners are told. Each draft of a floor has its own mark. */
+  hidden?: true;
 };
 // player: the name the input was written under. Older floors lack it and fall back to the story's.
 export type Floor = Pick<Pending, 'key' | 'thread' | 'input' | 'turnId' | 'startedAt'> & Candidate & {
@@ -91,9 +93,9 @@ export function writerMetadata({ model, thinking, writerRole, writerThread }: Wr
 }
 
 // Keep single-candidate floors compact on disk, including archives from earlier versions.
-function sourceOf({ reasoning, imported, image }: Candidate): Pick<Candidate, 'reasoning' | 'imported' | 'image'> {
+function sourceOf({ reasoning, imported, image, hidden }: Candidate): Pick<Candidate, 'reasoning' | 'imported' | 'image' | 'hidden'> {
   return { ...(reasoning === undefined ? {} : { reasoning }), ...(imported ? { imported } : {}),
-    ...(image === undefined ? {} : { image }) };
+    ...(image === undefined ? {} : { image }), ...(hidden ? { hidden } : {}) };
 }
 
 export function candidatesOf(floor: Floor): Candidate[] {
@@ -105,10 +107,19 @@ export function candidatesOf(floor: Floor): Candidate[] {
 }
 
 export function activateCandidate(floor: Floor, candidates: Candidate[], index: number): Floor {
-  const { model, thinking, writerRole, writerThread, reasoning, imported, image, ...base } = floor;
+  const { model, thinking, writerRole, writerThread, reasoning, imported, image, hidden, ...base } = floor;
   const { harness, text, state, memorySummary, matchedLoreCount, durationMs } = candidates[index];
   return { ...base, candidates, activeCandidate: index, harness, text, state,
     memorySummary, matchedLoreCount, durationMs, ...sourceOf(candidates[index]), ...writerMetadata(candidates[index]) };
+}
+
+/** Marks or clears the shown draft, or a player-only floor. Other drafts keep their own mark. */
+export function withHidden(floor: Floor, hidden: boolean): Floor {
+  const mark = <T extends { hidden?: true }>({ hidden: _, ...rest }: T) =>
+    (hidden ? { ...rest, hidden: true as const } : rest) as T;
+  if (floor.userOnly || !floor.candidates?.length) return mark(floor);
+  const index = floor.activeCandidate ?? 0;
+  return activateCandidate(floor, floor.candidates.map((c, i) => i === index ? mark(c) : c), index);
 }
 export type Role = 'system' | 'user' | 'assistant';
 export type DepthPrompt = { prompt: string; depth: number; role: Role };

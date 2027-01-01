@@ -200,6 +200,10 @@ const speaker = (value: unknown) => {
 
 export type MessageEdit = { floors: Floor[]; unchanged: number; greetingIndex?: number };
 
+// Every draft of a floor is sent with the same action.
+const hideDrafts = (floor: Floor): Floor => ({ ...floor, hidden: true,
+  ...(floor.candidates && { candidates: floor.candidates.map(c => ({ ...c, hidden: true as const })) }) });
+
 /**
  * Applies one message operation to the floors. A floor is one input and one reply, so a structural
  * change is re-grouped: a reply takes the input just before it, and the original floor is kept as
@@ -240,8 +244,10 @@ export function applyMessageOp(s: Pick<Story, 'floors' | 'initState' | 'preferre
         candidates = op.swipes.map((raw, n) => {
           const body = narrate(text(raw, TEXT_LIMIT, '候选正文'));
           const same = old.find(c => c.text === body.text);
+          // New text in an existing place is an edit of that draft, so it stays hidden; an added one is not.
           return same ?? { harness: floor.harness, imported: true, text: body.text, state: old[Math.min(n, old.length - 1)].state,
-            ...(body.memorySummary && { memorySummary: body.memorySummary }) };
+            ...(body.memorySummary && { memorySummary: body.memorySummary }),
+            ...(old[n]?.hidden && { hidden: true as const }) };
         });
         index = Math.min(index, candidates.length - 1);
       }
@@ -310,13 +316,16 @@ export function applyMessageOp(s: Pick<Story, 'floors' | 'initState' | 'preferre
     const source = row.from === undefined ? undefined : s.floors[row.from];
     const sameInput = input ? input.from === row.from && input.part === 'u' : !source?.input;
     if (op.op === 'rotate' && !sameInput) throw Error('只能移动完整楼层，不能拆开行动和回复。');
+    // A hidden floor's action stays out of the context wherever it is regrouped.
+    const carried = !sameInput && input?.from !== undefined && s.floors[input.from].hidden === true;
     if (source && sameInput) floors.push(source);
     else if (source) {
-      floors.push({ ...source, input: input?.text ?? '', ...(input?.name && { player: input.name }) });
+      const joined: Floor = { ...source, input: input?.text ?? '', ...(input?.name && { player: input.name }) };
+      floors.push(carried ? hideDrafts(joined) : joined);
     } else {
       const prev = floors.at(-1);
       floors.push({
-        key: randomUUID(), thread: '', input: input?.text ?? '', startedAt: Date.now(),
+        key: randomUUID(), thread: '', input: input?.text ?? '', startedAt: Date.now(), ...(carried && { hidden: true as const }),
         ...(input?.name && { player: input.name }),
         harness: prev?.harness ?? s.preferredHarness ?? 'claude-code', imported: true, text: row.text,
         state: structuredClone(prev?.state ?? s.initState ?? {}),

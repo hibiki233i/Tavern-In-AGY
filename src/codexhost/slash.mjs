@@ -177,7 +177,8 @@ async function step(name, named, unnamed, host) {
     case 'trim': return unnamed.trim();
     case 'messages': {
       const names = named.names !== 'off';
-      const rows = host.messages(unnamed || '0-{{lastMessageId}}');
+      // Its text usually goes on to /gen or /inject, so hidden floors stay out of it.
+      const rows = host.messages(unnamed || '0-{{lastMessageId}}').filter(m => !m.is_hidden);
       return rows.map(m => names ? `${m.name}: ${m.message}` : m.message).join('\n\n');
     }
     case 'send': await host.createMessage({ role: 'user', message: unnamed }); return '';

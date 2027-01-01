@@ -47,9 +47,11 @@ async function jobReply(method, params) {
   if (method === 'bg.stop' && key === jobs.get(id)?.key) jobs.delete(id);
   return {...story,backgroundJob:jobs.get(id) ?? null};
 }
-const allowed = new Set(['image.open','export.chunk','export.abort','floor.selectCandidate','floors.page','card.favorite','card.page','card.replacePreview','card.replace','defaults.save','upload.begin','upload.chunk','upload.abort','story.importChat','story.branch','library','get','story.configure','floor.edit','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
+const allowed = new Set(['image.open','export.chunk','export.abort','floor.selectCandidate','floors.page','card.favorite','card.page','card.replacePreview','card.replace','defaults.save','upload.begin','upload.chunk','upload.abort','story.importChat','story.branch','library','get','story.configure','floor.edit','floors.setHidden','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
 // A case that sets this runs planning and writing for real, with the external API pointed at this server.
 let live;
+// A case that sets this answers like a backend from before floors could be hidden.
+let beforeHiding = false;
 const liveMethods = new Set(['start','sync','qrf.planStart','bg.sync','bg.stop','bg.discard','goals.save','goals.clear']);
 const server = createServer(async (req, res) => {
   if (req.headers.host === new URL(origin).host) {
@@ -86,6 +88,7 @@ const server = createServer(async (req, res) => {
         let value = await rpc[method](params);
         // An older backend sends no plotGoals at all.
         if (live?.oldBackend) value = JSON.parse(JSON.stringify(value, (key, item) => key === 'plotGoals' ? undefined : item));
+        if (beforeHiding) value = JSON.parse(JSON.stringify(value, (key, item) => key === 'hiddenFloorCount' ? undefined : item));
         return res.end(JSON.stringify({value}));
       } catch (error) { return res.end(JSON.stringify({error:error.message})); }
     }
@@ -105,6 +108,7 @@ beforeEach(async () => {
   jobs.clear();
   calls.length = 0;
   live = undefined;
+  beforeHiding = false;
   await restartBackend();
 });
 
@@ -1352,4 +1356,109 @@ test('an older backend shows no goal controls and plans before every turn', asyn
   await r.page.locator('[data-focus="qrf-enabled"]').waitFor();
   assert.equal(await r.page.locator('[data-focus="goals-enabled"]').count(), 0);
   assert.equal(await r.page.getByText('跨轮目标').count(), 0);
+});
+
+const longStory = async (count, extra = n => ({})) => {
+  const base = await rpc.create({json:JSON.stringify({name:'长篇',first_mes:'开场'})});
+  const rows = [{chat_metadata:{}}];
+  for (let n=1;n<=count;n++) rows.push({is_user:true,mes:'行动'+n},
+    {mes:'第'+n+'话\n'+'平静的江面。\n'.repeat(6), ...extra(n)});
+  return (await rpc['story.importChat']({...base,jsonl:rows.map(row=>JSON.stringify(row)).join('\n')})).story;
+};
+const hiddenSaved = async id => (await rpc.get({id})).hiddenFloorCount;
+const setHiddenDone = page => page.waitForResponse(res=>
+  res.url()===origin+'/rpc' && res.request().postDataJSON().method==='floors.setHidden');
+
+test('reader hides and restores one floor on an older page without moving the text being read', async t => {
+  const story = await longStory(14, () => ({extra:{reasoning:'潮'.repeat(22000)}}));
+  assert.ok(story.floors[0].index > 2);
+  const {page} = await reader(t,story,true);
+  await page.locator('[data-focus="load-earlier"]').click();
+  await page.getByText('第1话',{exact:true}).waitFor({state:'attached'});
+  const floor = page.locator('.ts-floor[data-floor="2"]');
+  const button = page.locator('[data-focus="floor-hide-2"]');
+  await button.evaluate(el => el.scrollIntoView({block:'center'}));
+  const top = () => floor.evaluate(el => el.getBoundingClientRect().top);
+  assert.equal(await button.textContent(), '隐藏');
+  const before = await top();
+  let done = setHiddenDone(page);
+  await button.click();
+  await done;
+  await page.locator('.ts-floor.is-hidden[data-floor="2"]').waitFor();
+  assert.ok(Math.abs(await top() - before) < 5);
+  // The older pages stay, the text stays readable and only this floor is marked.
+  assert.equal(await page.getByText('第1话',{exact:true}).count(), 1);
+  assert.equal(await floor.getByText('第2话',{exact:true}).isVisible(), true);
+  assert.equal(await floor.getByText('不进上下文',{exact:true}).isVisible(), true);
+  assert.equal(await floor.locator('.ts-prose').evaluate(el => getComputedStyle(el).opacity), '0.55');
+  assert.equal(await page.locator('.ts-floor.is-hidden').count(), 1);
+  assert.equal(await button.textContent(), '恢复');
+  assert.equal(await hiddenSaved(story.id), 1);
+  done = setHiddenDone(page);
+  await button.click();
+  await done;
+  await page.locator('.ts-floor.is-hidden').waitFor({state:'detached'});
+  assert.ok(Math.abs(await top() - before) < 5);
+  assert.equal(await page.getByText('不进上下文',{exact:true}).count(), 0);
+  assert.equal(await hiddenSaved(story.id), 0);
+});
+
+test('a range of floors is hidden from a narrow sidebar and stays hidden after a restart', async t => {
+  const story = await longStory(5);
+  const {page} = await reader(t,story,true);
+  await page.setViewportSize({width:340,height:720});
+  const desk = () => page.locator('[data-focus="desk-open"]').click();
+  const field = page.locator('[data-focus="hide-range"]');
+  const apply = page.locator('[data-focus="hide-range-apply"]');
+  await desk();
+  await page.getByText('当前隐藏 0 楼。').waitFor();
+  assert.equal(await apply.isDisabled(), true);
+  await field.dispatchEvent('compositionstart');
+  await field.fill('2-3，5');
+  await field.dispatchEvent('keydown', {key:'Enter', isComposing:true});
+  await field.dispatchEvent('compositionend');
+  assert.equal(calls.filter(c => c.method === 'floors.setHidden').length, 0);
+  await field.fill('9');
+  let done = setHiddenDone(page);
+  await apply.click();
+  await done;
+  await page.getByText('楼层超出范围，本周目共 5 楼。').waitFor();
+  assert.equal(await field.inputValue(), '9');
+  await field.fill('2-3，5');
+  done = setHiddenDone(page);
+  await field.press('Enter');
+  await done;
+  await page.getByText('当前隐藏 3 楼。').waitFor();
+  await page.getByText('已隐藏 3 楼，之后的续写和规划不再带入。').first().waitFor();
+  assert.equal(await field.inputValue(), '');
+  // The tab strip above scrolls sideways by itself; the panel must fit.
+  assert.equal(await page.locator('.ts-desk .ts-panel').evaluate(el =>
+    [el, ...el.querySelectorAll('*')].every(x => x.getBoundingClientRect().right <= innerWidth + 1)), true);
+  await restartBackend();
+  await page.reload();
+  const marked = () => page.locator('.ts-floor.is-hidden').evaluateAll(nodes => nodes.map(n => n.dataset.floor));
+  await page.locator('.ts-floor.is-hidden').first().waitFor();
+  assert.deepEqual(await marked(), ['2','3','5']);
+  assert.equal(await page.locator('.ts-floor').evaluateAll(nodes =>
+    nodes.every(n => n.getBoundingClientRect().right <= innerWidth + 1)), true);
+  await desk();
+  await page.getByText('当前隐藏 3 楼。').waitFor();
+  await field.fill('1-5');
+  done = setHiddenDone(page);
+  await page.locator('[data-focus="hide-range-restore"]').click();
+  await done;
+  await page.getByText('当前隐藏 0 楼。').waitFor();
+  assert.deepEqual(await marked(), []);
+});
+
+test('an older backend shows no controls for hiding floors', async t => {
+  const story = await longStory(3);
+  beforeHiding = true;
+  const {page} = await reader(t,story,true);
+  await page.locator('[data-focus="floor-edit-2"]').waitFor({state:'attached'});
+  assert.equal(await page.locator('[data-focus^="floor-hide-"]').count(), 0);
+  await page.locator('[data-focus="desk-open"]').click();
+  await page.locator('[data-focus="ctx-history"]').waitFor({state:'attached'});
+  assert.equal(await page.locator('[data-focus="hide-range"]').count(), 0);
+  assert.equal(calls.filter(c => c.method === 'floors.setHidden').length, 0);
 });

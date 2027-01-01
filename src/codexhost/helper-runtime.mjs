@@ -345,15 +345,19 @@ export function startHelper(initial, resources, scripts, resident = true) {
   }
 
   const activeSwipe = m => m.swipe ?? (m.message_id === 0 ? s.greetingIndex : 0) ?? 0;
+  // Floors the reader hid from the context. Scripts can still read them, flagged; nothing built for a
+  // model here picks them up.
+  const unhidden = () => s.messages.filter(m => !m.hidden);
   function getChatMessages(range = '0-{{lastMessageId}}', options = {}) {
     const match = /^\s*(-?\d+)\s*(?:-\s*(-?\d+))?\s*$/.exec(String(range).replace(/{{lastMessageId}}/gi, String(last())));
-    if (!match || options.hide_state === 'hidden') return [];
+    if (!match) return [];
     const from = normalize(match[1]), to = normalize(match[2] ?? match[1]);
-    return s.messages.filter(m => m.message_id >= from && m.message_id <= to &&
+    const shown = m => options.hide_state === 'hidden' ? !!m.hidden : options.hide_state !== 'unhidden' || !m.hidden;
+    return s.messages.filter(m => m.message_id >= from && m.message_id <= to && shown(m) &&
       (!options.role || options.role === 'all' || m.role === options.role)).map(m => {
       const { message_id, role, name, message } = m;
       const data = readScope('message:' + message_id);
-      const base = { message_id, role, name, is_hidden: false };
+      const base = { message_id, role, name, is_hidden: !!m.hidden };
       if (!options.include_swipes) return { ...base, message, data, extra: {} };
       // The synchronous snapshot contains display text only. Never synthesize missing drafts.
       const opening = message_id === 0 && resources.character;
@@ -368,8 +372,16 @@ export function startHelper(initial, resources, scripts, resident = true) {
 
   // ---------- messages: each change becomes floors on the reader's side, reviewed unless direct writes are on
   const messageChange = change => trackChatSave(rpc('messages', { change }));
+  // Hiding is the reader's own control. Saying yes without doing it would leave a script believing
+  // something stays out of the context when it does not.
+  const noHiding = () => Error('脚本暂不能修改楼层的隐藏状态，请在书房里隐藏或恢复。');
   async function setChatMessages(rows) {
     if (!Array.isArray(rows) || !rows.length) throw TypeError('需要消息列表。');
+    if (rows.some(item => {
+      if (item?.is_hidden === undefined) return false;
+      const old = s.messages.find(m => m.message_id === normalize(item.message_id));
+      return old && !!item.is_hidden !== !!old.hidden;
+    })) throw noHiding();
     const row = rows[0];
     const currentRow = getChatMessages(-1)[0];
     // The old path, kept: a lone edit of the latest reply is a review of that text.
@@ -408,6 +420,7 @@ export function startHelper(initial, resources, scripts, resident = true) {
     ...(Number.isInteger(swipe_id) && { swipe_id }) }]);
   async function createChatMessages(rows, { insert_before = 'end' } = {}) {
     if (!Array.isArray(rows) || !rows.length) throw TypeError('需要消息列表。');
+    if (rows.some(r => r?.is_hidden)) throw noHiding();
     const messages = rows.map(r => ({ role: r?.role === 'user' ? 'user' : 'assistant', message: String(r?.message ?? ''),
       ...(typeof r?.name === 'string' && { name: r.name }) }));
     const before = insert_before === 'end' || insert_before == null ? null : normalize(insert_before);
@@ -480,8 +493,8 @@ export function startHelper(initial, resources, scripts, resident = true) {
   function macroContext() {
     return { char: s.charName, user: s.userName, persona: resources.persona, scenario: resources.character?.scenario,
       vars: readScope('chat'), globalVars: readScope('global'), statData: readScope('message:' + last()).stat_data,
-      lastUserMessage: s.messages.findLast(m => m.role === 'user')?.message,
-      lastCharMessage: s.messages.at(-1).message, lastMessage: s.messages.at(-1).message, lastMessageId: last() };
+      lastUserMessage: unhidden().findLast(m => m.role === 'user')?.message,
+      lastCharMessage: unhidden().at(-1)?.message ?? '', lastMessage: unhidden().at(-1)?.message ?? '', lastMessageId: last() };
   }
   // registerMacroLike(): a script's own {{…}}-style replacements, run after the built-in macros.
   const macroLikes = [];
@@ -1131,7 +1144,7 @@ export function startHelper(initial, resources, scripts, resident = true) {
     try {
       const options = { automatic_trigger: false, quiet_prompt: false };
       await events.emit(ST_EVENT_TYPES.GENERATION_AFTER_COMMANDS, 'normal', options, true);
-      const chat = context.chat.map(m => ({ role: m.role, content: m.mes }));
+      const chat = context.chat.filter(m => !m.is_hidden).map(m => ({ role: m.role, content: m.mes }));
       const inputMessage = chat.at(-1);
       const original = new Map(chat.map(m => [m, m.content]));
       const knownText = new Set(original.values());
@@ -1179,7 +1192,7 @@ export function startHelper(initial, resources, scripts, resident = true) {
   const generations = new Map();
   let generationSequence = 0;
   const history = max => {
-    const rows = s.messages.map(m => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.message }));
+    const rows = unhidden().map(m => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.message }));
     return Number.isInteger(max) && max >= 0 ? rows.slice(rows.length - max) : rows;
   };
   const builtin = {
@@ -1315,7 +1328,8 @@ export function startHelper(initial, resources, scripts, resident = true) {
     get name1() { return s.userName; }, get name2() { return s.charName; },
     get characters() { return { [s.cardId]: resource.getCharData() }; },
     get chat() {
-      const rows = getChatMessages().map(m => ({ ...m, mes: m.message, is_user: m.role === 'user', is_system: false }));
+      // SillyTavern marks a hidden message as a system one.
+      const rows = getChatMessages().map(m => ({ ...m, mes: m.message, is_user: m.role === 'user', is_system: m.is_hidden }));
       return draft ? [...rows, draft] : rows;
     },
     get chatMetadata() { return { variables: readScope('chat') }; },

@@ -351,7 +351,8 @@ export function buildQrfTask(s: Story, input: string, db: Database | null, rubyL
   context: ReturnType<typeof planningContext>) {
   const config = s.plotPlannerConfig;
   const overview = s.tableDbConfig.enabled && config.includeTableDbContext ? buildTableDbOverviewForPlanner(db) : null;
-  const turns = storyTurns({ ...s, floors: context.floors });
+  // Hidden floors are left out, so the rest keep their own numbers.
+  const turns = storyTurns({ ...s, floors: context.floors }).map((turn, i) => ({ ...turn, index: context.numbers[i] }));
   if (context.opening) turns.unshift({ turnId: 'opening', index: 0, narrative: context.opening, createdAt: '' });
   const director = goalsActive(s) ? directorPrompt(s, { earlier: context.earlierText,
     recall: !!overview?.hasChronicleCodes && config.enableChronicleRecall }) : undefined;

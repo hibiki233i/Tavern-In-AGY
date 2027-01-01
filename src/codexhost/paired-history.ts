@@ -13,7 +13,7 @@ export type PairedHistory = {
 };
 /** Floors are numbered from 1; both ends are included. */
 export type HistorySpan = { start: number; end: number; text: string };
-type PairedFloor = { input: string; text: string; memorySummary?: string; userOnly?: true };
+type PairedFloor = { input: string; text: string; memorySummary?: string; userOnly?: true; hidden?: true };
 type PairedCard = { firstMessage: string; alternateGreetings?: string[] };
 type PairedStory = { pairedHistory?: PairedHistory; greetingIndex: number; card: PairedCard; floors: PairedFloor[] };
 /** The chat rows behind an import: the header's metadata, the opening line and each floor's messages. */
@@ -88,8 +88,11 @@ export function parsePairedHistory(raw: unknown): PairedHistory | undefined {
   return bounded(greeting, openingDigest, openingId, read as HistoryLeaf[], readGroups(parents, false));
 }
 
-const omitted = (extra: Fields) => !!(extra.bbs_omit || extra.bbs_internal_notice || extra.tavern_hidden_turn);
-const omittedRow = (row: unknown) => omitted(record(record(row).extra));
+// A floor imported as hidden keeps its chapter: historySpans leaves it out until the floor is restored.
+// A mark on a row whose floor did not take it still keeps that row out of the record.
+const omitted = (extra: Fields, floorHidden?: boolean) =>
+  !!(extra.bbs_omit || extra.bbs_internal_notice || (extra.tavern_hidden_turn && !floorHidden));
+const omittedRow = (row: unknown, floorHidden?: boolean) => omitted(record(record(row).extra), floorHidden);
 
 function openingLeafId(extra: Fields, greeting: number) {
   const leaf = record(extra.bbs_leaf);
@@ -119,7 +122,8 @@ function portableLeaves(list: unknown[], rows: ChatRows, floors: PairedFloor[]):
     if (!leaf || seen.has(leaf.index)) return;
     seen.add(leaf.index);
     const floor = floors[leaf.index - 1], source = rows.turns[leaf.index - 1];
-    if (floor && !floor.userOnly && source?.reply && ![source.reply, ...source.users].some(omittedRow) &&
+    if (floor && !floor.userOnly && source?.reply &&
+        ![source.reply, ...source.users].some(row => omittedRow(row, floor.hidden)) &&
         leaf.stamp === historyStamp(floor, leaf.index)) leaves.push(leaf);
   }
   return leaves;
@@ -129,12 +133,12 @@ function nativeLeaves(rows: ChatRows, floors: PairedFloor[]): HistoryLeaf[] | un
   const leaves: HistoryLeaf[] = [];
   for (let i = 0; i < floors.length; i++) {
     const floor = floors[i], source = rows.turns[i];
-    if (floor.userOnly || !source?.reply || source.users.some(omittedRow)) continue;
+    if (floor.userOnly || !source?.reply || source.users.some(row => omittedRow(row, floor.hidden))) continue;
     const reply = record(source.reply);
     const extra = record(reply.extra), leaf = record(extra.bbs_leaf);
     const swipe = reply.swipe_id ?? 0;
     // The leaf describes one swipe. An edited mes or another selection is a different reply.
-    if (!isIndex(swipe, 0) || (leaf.swipe ?? 0) !== swipe || omitted(extra) ||
+    if (!isIndex(swipe, 0) || (leaf.swipe ?? 0) !== swipe || omitted(extra, floor.hidden) ||
         (Array.isArray(reply.swipes) && reply.swipes[swipe] !== reply.mes) ||
         !validId(leaf.id) || !validText(leaf.text) || leaf.seed ||
         (floor.memorySummary !== undefined && leaf.text.trim() !== floor.memorySummary.trim())) continue;
@@ -204,9 +208,14 @@ function resolve(book: PairedHistory, floors: PairedFloor[]) {
 const applies = (s: PairedStory, book: PairedHistory) =>
   book.greeting === s.greetingIndex && book.openingDigest === digest(openingTemplate(s.card, s.greetingIndex));
 
+/** The chapters that can stand in for these floors. One that tells of a hidden floor cannot. */
 export function historySpans(s: PairedStory, floors: PairedFloor[] = s.floors): HistorySpan[] {
   const book = s.pairedHistory;
-  return book && applies(s, book) ? resolve(book, floors).spans : [];
+  if (!book || !applies(s, book)) return [];
+  // hiddenBefore[n] counts the hidden floors among the first n.
+  const hiddenBefore = [0];
+  for (const floor of floors) hiddenBefore.push(hiddenBefore[hiddenBefore.length - 1] + Number(!!floor.hidden));
+  return resolve(book, floors).spans.filter(span => hiddenBefore[span.end] === hiddenBefore[span.start - 1]);
 }
 
 /** Whether a chat file brought chapter summaries at all, so the reader can say when none were taken. */
@@ -258,9 +267,12 @@ export type SummaryEntry = { start: number; end: number; text: string };
  * and shorter than its floor lines, otherwise floor by floor. The newest `protect` floors before `to`
  * always stay floor by floor. A chapter counts as one entry.
  */
-export function selectSummaries({ spans, from, to, line, protect = 8, maxEntries = Infinity, maxChars = Infinity }: {
+export function selectSummaries({ spans, from, to, line, protect = 8, maxEntries = Infinity, maxChars = Infinity,
+  number = (index: number) => index + 1 }: {
   spans: HistorySpan[]; from: number; to: number; line: (index: number) => string;
   protect?: number; maxEntries?: number; maxChars?: number;
+  /** The floor number at a position, when the positions skip hidden floors. */
+  number?: (index: number) => number;
 }): SummaryEntry[] {
   const endings = new Map<number, HistorySpan[]>();
   for (const span of spans) {
@@ -288,7 +300,7 @@ export function selectSummaries({ spans, from, to, line, protect = 8, maxEntries
       const start = span.start - 1;
       const body = cleanAssistantHistory(span.text);
       if (start < from || !body) continue;
-      const text = `[第 ${span.start}–${span.end} 楼章节总结] ${body}`;
+      const text = `[第 ${number(start)}–${number(span.end - 1)} 楼章节总结] ${body}`;
       if (!fits(text)) continue;
       const originals = Array.from({ length: span.end - start }, (_, n) => floorLine(start + n));
       if (Buffer.byteLength(text) >= Buffer.byteLength(originals.join('\n'))) continue;

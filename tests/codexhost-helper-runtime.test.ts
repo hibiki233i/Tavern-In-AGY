@@ -110,7 +110,7 @@ it('runs hooks on a draft copy, proposing changes without dispatching generation
 
 // ---------- parity: generation, request hook, persisted scopes, message/worldbook writes, cross-frame events
 
-function opened(access: Record<string, unknown>, extra: Record<string, unknown> = {}) {
+function opened(access: Record<string, unknown>, extra: Record<string, unknown> = {}, rows?: Record<string, unknown>[]) {
   const shell = { postMessage: vi.fn() };
   const child: any = { parent: shell, TavernBridge: { setInput: vi.fn(), triggerSlash: vi.fn() } };
   const handlers = new Map();
@@ -120,7 +120,7 @@ function opened(access: Record<string, unknown>, extra: Record<string, unknown> 
   const snapshot = { revision: 2, storyId: 'story', cardId: 'card', userName: 'A', charName: 'B', floorIndex: 1,
     statData: { score: 42 }, chatVariables: { weather: 'rain', bag: '["key"]' }, jsonKeys: ['bag'], presetName: 'P',
     helperAccess: access,
-    messages: [
+    messages: rows ?? [
       { message_id: 0, role: 'assistant', name: 'B', message: 'opening', floor: 0 },
       { message_id: 3, role: 'user', name: 'A', message: 'question', floor: 1 },
       { message_id: 4, role: 'assistant', name: 'B', message: 'answer', floor: 1, swipe: 0 },
@@ -698,4 +698,43 @@ it('runs slash commands through the helper APIs and reads other playthroughs onl
   granted.answer(2, { '周目 1': [] });
   expect(await detail).toEqual({ '周目 1': [] });
   expect(await granted.api.getChatHistoryDetail([], true)).toBeNull();
+});
+
+const hiddenRows = [
+  { message_id: 0, role: 'assistant', name: 'B', message: 'opening', floor: 0 },
+  { message_id: 1, role: 'user', name: 'A', message: 'kept question', floor: 1 },
+  { message_id: 2, role: 'assistant', name: 'B', message: 'kept answer', floor: 1 },
+  { message_id: 3, role: 'user', name: 'A', message: 'secret question', floor: 2, hidden: true },
+  { message_id: 4, role: 'assistant', name: 'B', message: 'secret answer', floor: 2, hidden: true },
+];
+
+it('reports hidden floors to scripts and keeps them out of what is built for a model', async () => {
+  const { api, child, rpcs } = opened({ generate: true }, {}, hiddenRows);
+  expect(api.getChatMessages().map((m: any) => m.is_hidden)).toEqual([false, false, false, true, true]);
+  expect(api.getChatMessages('0-4', { hide_state: 'all' })).toHaveLength(5);
+  expect(api.getChatMessages('0-4', { hide_state: 'hidden' }).map((m: any) => m.message_id)).toEqual([3, 4]);
+  expect(api.getChatMessages('0-4', { hide_state: 'unhidden' }).map((m: any) => m.message_id)).toEqual([0, 1, 2]);
+  expect(child.SillyTavern.getContext().chat.map((m: any) => m.is_system)).toEqual([false, false, false, true, true]);
+  // Message ids still count every message.
+  expect(await api.triggerSlash('/pass {{lastMessageId}}|{{lastMessage}}|{{lastUserMessage}}'.replaceAll('|', ' / ')))
+    .toBe('4 / kept answer / kept question');
+  expect(await api.triggerSlash('/messages names=off')).toBe('opening\n\nkept question\n\nkept answer');
+  api.generateRaw({ ordered_prompts: ['chat_history', { role: 'user', content: '{{lastCharMessage}}' }],
+    max_chat_history: 2, generation_id: 'g' }).catch(() => {});
+  await vi.waitFor(() => expect(rpcs()).toHaveLength(1));
+  expect(rpcs()[0].params.messages).toEqual([{ role: 'user', content: 'kept question' },
+    { role: 'assistant', content: 'kept answer' }, { role: 'user', content: 'kept answer' }]);
+});
+
+it('refuses a script write that would change whether a floor is hidden, instead of reporting success', async () => {
+  const { api, shell } = opened({ directWrite: true }, {}, hiddenRows);
+  await expect(api.setChatMessages([{ message_id: 2, is_hidden: true }])).rejects.toThrow(/隐藏/);
+  await expect(api.setChatMessages([{ message_id: 1, message: 'edit' }, { message_id: 4, is_hidden: false }]))
+    .rejects.toThrow(/隐藏/);
+  await expect(api.setChatMessage({ is_hidden: false }, 4)).rejects.toThrow(/隐藏/);
+  await expect(api.createChatMessages([{ role: 'user', message: 'x', is_hidden: true }])).rejects.toThrow(/隐藏/);
+  expect(shell.postMessage).not.toHaveBeenCalled();
+  // Rows read back and written unchanged are still accepted.
+  await api.setChatMessages(api.getChatMessages());
+  expect(shell.postMessage).not.toHaveBeenCalled();
 });
