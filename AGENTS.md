@@ -43,6 +43,10 @@ git log --left-right --oneline main...origin/main
 
 ## 同步记录
 
+2027-01-01 已复核开发分支 `476755b` 与上游 `9182bdc`。原 10 项进度、版本交付位置及后续批次见[移植计划与进度](docs/codexhost-porting-plan.md)。
+
+- Host v0.14.0（基于 9a03789，从 33ec2e6..9182bdc 选取 027dd40、07a8d19 的分层摘要，并对照 d394a8c、37680f7、c4f1469，均为 Host 独立实现）。presetSummary 按周目让预设单独提供摘要，来源只由 composer.ts 的 summarySource 判定，直连、导演两种模式、Gemini 和外部 API 共用，同时修复 Gemini 在表格接管时仍被要求写摘要。layeredSummary 复用导入聊天里的章节总结，见 paired-history.ts，按内容指纹核对楼层，切稿、编辑或回滚后自动失效或恢复，与上游 v0.16.1 的 tavern_paired_history 双向互通，记录上限 1 MB（上游导入端为 256 KB）。带 bbs_hidden 的楼不论开关都会恢复正文。plotGoalsConfig 为 QRF 增加跨轮目标，见 plot-goals.ts，账本绑定前文指纹，到期才自动规划，失败、停止或放弃后可直接续写。新 RPC 为 goals.save、goals.clear，共 125 个。三项默认关闭，关闭时提示词逐字不变。验证入口为 tests/codexhost.test.ts、tests/codexhost-paired-history.test.ts、tests/codexhost-plot-goals.test.ts 和 tests/host-browser.mjs，通过 859 项测试和 46 项 Chrome 用例。使用合成样本，没有真实柏宝书文件，未调用真实写手，未在真实宿主验证。AGY 保持 v0.10.0，未合并上游，本版未推送或安装。v0.13.1 连同浏览器用例的定位修正（9a03789）已推至 origin 开发分支，未安装。
+
 - Host v0.13.1（基于 edf9438，核对 e35629e..9182bdc，含 33ec2e6 之后的 37 个新提交）。移植阅读器首行定位、旧楼面板按需加载、方向键切换开场与末楼候选、卡库上下跳页和桌面字号适配。阅读位置按周目、版本和阅读区域保存在标签页，跨页恢复复用 floors.page。独立审核后补测高面板、隐藏侧栏、头像延迟、回看时重抽、中文组词和卡库请求乱序。合成 24 楼故事首次创建的美化 iframe 从 24 个降至 5 个，选择首行定位后长回复正文距阅读区顶部 16 像素。干净环境通过 727 项测试和 39 项 Chrome 用例、AGY 与 Host 构建、安装包检查，另用构建模块复测 5 项卡库用例。详见[移植与待办清单](docs/codexhost-upstream-9182bdc.md)。AGY 保持 v0.10.0，未合并上游。未调用真实写手，未在真实宿主验证本版，未推送或安装。
 
 - Host v0.13.0（基于 1b2193f，从 e35629e..33ec2e6 选取 2024ac1、573c172、426d33f、e00971c、23a5489 的相关功能）。TableDB 按周目、楼层、候选和前文隔离行、锁与进度，重抽只对请求副本回退。每周目最多保存 120 份非当前候选快照，旧档缺快照时使用共同前文。卡库通过 card.replacePreview 和 card.replace 分片上传 JSON 或 PNG，按周目和字段预览后一次写入，单独确认助手脚本和同卡共享头像，保留原档和开场状态。更新内容会关闭美化、助手、EJS 及网络授权。历史行动重演复用 story.branch，从上一楼新建周目，保留原档和本页草稿。独立审核后补测停用切稿、历史锁、同毫秒同文候选、分表进度、取消和迟到回调、开场偏移、权限撤销、预览失效与保存失败。验证入口为 tests/codexhost.test.ts、tests/codexhost-library.test.ts 和 tests/host-browser.mjs。干净环境通过 727 项测试、27 项 Chrome 用例、AGY 与 Host 构建及安装包检查。构建后的模块另通过 5 项卡库和 13 项移植相关用例。使用合成样本，未调用真实写手，未在真实宿主验证。AGY 仍为 v0.10.0，未合并 upstream/main。后续已将 edf9438 推至 origin 开发分支并经本机控制台安装，确认扩展已启用并运行。
