@@ -780,7 +780,9 @@ test('card replacement drops an old preview after a failed file change and revok
   await pick(good);
   await panel.getByRole('checkbox',{name:'开场及备选开场'}).check();
   await pick('{');
-  await page.getByText(/这个 JSON 文件无法解析/).waitFor();
+  // The same text is also announced to screen readers outside the dialog.
+  const error = page.getByRole('dialog',{name:'设定'}).locator('.ts-notice.is-error');
+  await error.filter({hasText:/这个 JSON 文件无法解析/}).waitFor();
   assert.equal(await panel.getByRole('button',{name:/确认更新/}).count(),0);
   assert.equal(calls.some(c=>c.method==='card.replace'),false);
   await pick(good);
@@ -788,7 +790,7 @@ test('card replacement drops an old preview after a failed file change and revok
   await page.route(origin+'/rpc', route=>route.request().postDataJSON().method==='get'
     ? route.fulfill({json:{error:'测试读取失败'}}) : route.continue());
   await panel.getByRole('button',{name:'确认更新 1 个周目'}).click();
-  await page.getByText(/角色卡已保存，重新读取失败/).waitFor();
+  await error.filter({hasText:/角色卡已保存，重新读取失败/}).waitFor();
   assert.equal(await assistant.locator('iframe').count(),0);
   assert.equal((await rpc.get({id:a.id})).richBridgeEnabled,false);
 });
