@@ -296,7 +296,7 @@ export function buildTableFillTask(s: Story, db: Database, openingText: string,
   const group = full ? { ...groups[0], startOrdinal: 1, endOrdinal: total,
     sheetKeys: [...new Set(groups.flatMap(g => g.sheetKeys))] } : groups[0];
   const bundle = buildTableUpdatePrompt({ state: db, group, openingGreeting: openingText, turns,
-    charName: s.card.name, userName: s.player, cardSummary: s.card.description });
+    charName: s.card.name, userName: s.player, cardSummary: s.card.description, turnUserNames: true });
   return { ...chatTask(bundle, s.tableDbConfig.externalModelOverride),
     targetOrdinal: group.endOrdinal, sheetUids: bundle.targetSheetKeys };
 }
@@ -445,7 +445,7 @@ function* rubyCandidates(s: Story, state: AnalyzerState, db: Database | null, op
     const incremental = buildIncrementalRead({ openingGreeting: openingText, turns,
       charName: config.charName || s.card.name, userName: s.player, bookmark: manual && bookmark >= total ? 0 : bookmark,
       customTags: config.customContentTags, task, useMemorySummary: !shujukuSummary && s.memoryEnabled,
-      unlimitedInputChars: config.unlimitedInputChars, shujukuSummary });
+      unlimitedInputChars: config.unlimitedInputChars, shujukuSummary, turnUserNames: true });
     if (!manual && (!incremental.rawText || !checkKeywordScan(task, incremental.rawText).run)) continue;
     yield { taskKey, task, incremental, total, config, preset };
   }

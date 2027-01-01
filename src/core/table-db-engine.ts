@@ -365,8 +365,10 @@ export function formatStoryFloorRangeText(params: {
   endOrdinal: number;
   charName: string;
   userName: string;
+  /** Label each player line with the name its turn was written under, where the turn has one. */
+  turnUserNames?: boolean;
 }): string {
-  const { openingGreeting, turns, startOrdinal, endOrdinal, charName, userName } = params;
+  const { openingGreeting, turns, startOrdinal, endOrdinal, charName, userName, turnUserNames } = params;
   const hasOpening = Boolean(openingGreeting && openingGreeting.trim().length > 0);
   const totalOrd = countStoryOrdinals(turns, openingGreeting);
   const clampedStart = Math.max(1, startOrdinal);
@@ -386,7 +388,7 @@ export function formatStoryFloorRangeText(params: {
     const parts: string[] = [];
     if (turn.userMessage?.trim()) {
       const u = cleanAnalyzerBodyText(turn.userMessage);
-      if (u) parts.push(`【${userName || 'User'}】${u}`);
+      if (u) parts.push(`【${(turnUserNames && turn.userName) || userName || 'User'}】${u}`);
     }
     const ai = cleanAnalyzerBodyText(extractAnalyzerBodyContent(turn.narrative || ''));
     if (ai) parts.push(`【${charName || '角色'}】${ai}`);
@@ -412,8 +414,9 @@ export function buildTableUpdatePrompt(params: {
   charName: string;
   userName: string;
   cardSummary?: string;
+  turnUserNames?: boolean;
 }): TableUpdatePromptBundle {
-  const { state, group, openingGreeting, turns, charName, userName, cardSummary } = params;
+  const { state, group, openingGreeting, turns, charName, userName, cardSummary, turnUserNames } = params;
   const targetSheets = group.sheetKeys
     .map((k) => state.sheets[k])
     .filter((s): s is TableSheet => Boolean(s));
@@ -433,6 +436,7 @@ export function buildTableUpdatePrompt(params: {
           endOrdinal: group.startOrdinal - 1,
           charName,
           userName,
+          turnUserNames,
         })
       : '';
 
@@ -443,6 +447,7 @@ export function buildTableUpdatePrompt(params: {
     endOrdinal: group.endOrdinal,
     charName,
     userName,
+    turnUserNames,
   });
 
   const systemPrompt = [

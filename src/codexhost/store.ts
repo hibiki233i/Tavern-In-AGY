@@ -67,7 +67,8 @@ export type Candidate = WriterMetadata & {
   /** Left out of everything writers and planners are told. Each draft of a floor has its own mark. */
   hidden?: true;
 };
-// player: the name the input was written under. Older floors lack it and fall back to the story's.
+// player: the name the input was written under. Older floors lack it and fall back to the story's,
+// so it is written into them (keepSignatures) before that name changes.
 export type Floor = Pick<Pending, 'key' | 'thread' | 'input' | 'turnId' | 'startedAt'> & Candidate & {
   /** A standalone player message. An empty assistant reply is a separate, valid case. */
   userOnly?: true;
@@ -101,6 +102,20 @@ export function writerMetadata({ model, thinking, writerRole, writerThread, mode
 function sourceOf({ reasoning, imported, image, hidden }: Candidate): Pick<Candidate, 'reasoning' | 'imported' | 'image' | 'hidden'> {
   return { ...(reasoning === undefined ? {} : { reasoning }), ...(imported ? { imported } : {}),
     ...(image === undefined ? {} : { image }), ...(hidden ? { hidden } : {}) };
+}
+
+export function signFloors(floors: Floor[], name: string): Floor[] {
+  return floors.map(f => (f.input || f.userOnly) && !f.player ? { ...f, player: name } : f);
+}
+
+/** When the story's name changes, what was written under the old one keeps it, in the same save. */
+export function keepSignatures(before: Story, next: Story): Story {
+  const name = before.player;
+  if (!name || next.player === name) return next;
+  // A turn or draft from before names were kept on them would commit under the new name.
+  return { ...next, floors: signFloors(next.floors, name),
+    ...(next.pending && !next.pending.player && { pending: { ...next.pending, player: name } }),
+    ...(next.draft && !next.draft.player && { draft: { ...next.draft, player: name } }) };
 }
 
 export function candidatesOf(floor: Floor): Candidate[] {
@@ -273,6 +288,8 @@ export type Library = {
   globalLorebookIds?: string[];
   personas: Persona[];
   activePersonaId: string;
+  /** cardId → the persona a new blank or imported playthrough of that card starts with. */
+  cardPersonas?: Record<string, string>;
   regexScripts: (RegexScript & { id: string })[];
   // v0.9.2: what a new story starts with, and the models used where a story has chosen none.
   newStoryDefaults: NewStoryDefaults;
@@ -358,6 +375,22 @@ export function normalizeDirectorDefault(raw: unknown): Library['directorDefault
   return config && isThreadHarness(harness) ? { harness, ...config } : undefined;
 }
 
+// A card id is data from a file, so the table is only ever read by own keys and rebuilt from entries.
+export function keptBindings(raw: unknown, keep: (cardId: string, personaId: string) => boolean): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const entries = Object.entries(raw).filter(([card, persona]) => typeof persona === 'string' && keep(card, persona));
+  return entries.length ? Object.fromEntries(entries) as Record<string, string> : undefined;
+}
+export function boundPersona(data: Library, cardId: string): Persona | undefined {
+  const map = data.cardPersonas;
+  return map && Object.hasOwn(map, cardId) ? data.personas.find(p => p.id === map[cardId]) : undefined;
+}
+export function withBinding(map: Library['cardPersonas'], cardId: string, personaId: string | null) {
+  const others = Object.entries(map ?? {}).filter(([card]) => card !== cardId);
+  const entries = personaId === null ? others : [...others, [cardId, personaId]];
+  return entries.length ? Object.fromEntries(entries) as Record<string, string> : undefined;
+}
+
 export function writeJson(file: string, data: unknown) {
   const tmp = file + '.' + randomUUID() + '.tmp';
   try {
@@ -430,6 +463,9 @@ export function readLibrary(file: string, warnings: string[] = []): Library {
     delete library.director;
   }
   if (!library.personas.some(p => p.id === library.activePersonaId)) library.activePersonaId = library.personas[0].id;
+  const personaIds = new Set(library.personas.map(p => p.id));
+  library.cardPersonas = keptBindings(library.cardPersonas, (_, persona) => personaIds.has(persona));
+  if (!library.cardPersonas) delete library.cardPersonas;
   return library;
 }
 

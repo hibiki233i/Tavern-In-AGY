@@ -198,6 +198,8 @@ export function buildIncrementalRead(params: {
   unlimitedInputChars: boolean;
   /** Optional shujuku / TableDB condensed summary + processed boundary ordinal (RUBY parity) */
   shujukuSummary?: ShujukuSummaryPayload | null;
+  /** Label each player line with the name its turn was written under, where the turn has one. */
+  turnUserNames?: boolean;
 }): IncrementalReadResult {
   const {
     openingGreeting,
@@ -210,6 +212,7 @@ export function buildIncrementalRead(params: {
     useMemorySummary,
     unlimitedInputChars,
     shujukuSummary,
+    turnUserNames,
   } = params;
 
   const hasOpening = Boolean(openingGreeting && openingGreeting.trim().length > 0);
@@ -266,7 +269,7 @@ export function buildIncrementalRead(params: {
     const out: string[] = [];
     if (turn.userMessage && turn.userMessage.trim()) {
       const u = cleanAnalyzerBodyText(turn.userMessage);
-      if (u) out.push(`【${userLabel}】${u}`);
+      if (u) out.push(`【${(turnUserNames && turn.userName) || userLabel}】${u}`);
     }
     const ai = cleanAnalyzerBodyText(extractAnalyzerBodyContent(turn.narrative || '', customTags));
     if (ai) out.push(`【${charLabel}】${ai}`);

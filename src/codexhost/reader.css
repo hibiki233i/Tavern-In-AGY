@@ -1779,6 +1779,11 @@
   text-decoration-color: currentColor;
 }
 
+/* Card and persona names may be long unbroken words; a narrow sidebar wraps them anywhere. */
+.ts-bound-cards {
+  overflow-wrap: anywhere;
+}
+
 .ts-row > .ts-link {
   margin-left: 0;
 }

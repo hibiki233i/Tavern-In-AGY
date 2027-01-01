@@ -1573,6 +1573,8 @@ export function mount(container, api, context) {
     // stage8: the backend reported a stage-eight field (editors, chunked uploads, preprocessing).
     lib: {
       presets: [], lorebooks: [], personas: [], activePersonaId: '', regexScripts: [],
+      // null and false until a backend reports them; an older one offers neither control.
+      cardPersonas: null, storyCopy: false,
       paddingCorpus: [], builtinWords: null, stage8: false,
       // v0.9: null until library() reports them; an older backend never shows either section.
       externalApi: null, // { settings, hasApiKey, apiKeyMask }
@@ -2480,7 +2482,11 @@ export function mount(container, api, context) {
       lib.cardLibrary = Boolean(result.versions?.runtime);
       lib.cardReplacement = result.cardReplacement === true;
       lib.branchReplay = result.branchReplay === true;
+      // An older backend ignores `copy` and would start a blank playthrough, so it must say it can.
+      lib.storyCopy = result.storyCopy === true;
+      lib.cardPersonas = null;
     }
+    if (isPlainObject(result.cardPersonas)) lib.cardPersonas = result.cardPersonas;
     if (Array.isArray(result.presets)) lib.presets = result.presets;
     if (Array.isArray(result.lorebooks)) lib.lorebooks = result.lorebooks;
     if (Array.isArray(result.personas)) lib.personas = result.personas;
@@ -5085,6 +5091,55 @@ export function mount(container, api, context) {
 
   const canSaveCustom = (story, text) => Boolean(text.trim()) && (Boolean(story.personaId) || text.trim() !== story.player);
 
+  // The persona a card's new playthroughs start with, while it is still in the library.
+  function cardPersona(cardId) {
+    const map = state.lib.cardPersonas;
+    return map && Object.hasOwn(map, cardId) ? state.lib.personas.find((p) => p.id === map[cardId]) ?? null : null;
+  }
+
+  function bindPersona(personaId, focus) {
+    const story = state.story;
+    if (!story || held(story) || state.busy || !state.lib.cardPersonas) return;
+    void act(async () => {
+      const seq = ++reqSeq;
+      const result = await invoke('persona.bind', { id: story.id, revision: story.revision, personaId });
+      applyLibrary(result);
+      applyView(result?.view, seq);
+      say(personaId === null ? '已解除绑定，本周目的玩家不变。' : '这张卡新开周目时会默认用这个人设。');
+      focusNext = focus;
+    }, { refresh: true, scope: 'desk' });
+  }
+
+  function personaBinding(story, selected) {
+    if (!state.lib.cardPersonas) return null;
+    const cardId = story.cardId || story.id;
+    const bound = cardPersona(cardId);
+    return [
+      selected ? toggleRow({
+        focus: 'persona-bind', checked: bound?.id === selected.id, title: '这张卡新开周目时默认用这个人设',
+        meta: '用于以后新建的空白周目和导入的记录、存档。已有周目不变，分叉和复制沿用来源周目。',
+        onchange: (on) => bindPersona(on ? selected.id : null, 'persona-bind'),
+      }) : null,
+      bound && bound.id !== selected?.id ? h('p', { class: 'ts-hint ts-bound-cards' }, `这张卡新开周目时默认用「${bound.name}」。`,
+        h('button', {
+          class: 'ts-link', type: 'button', 'data-focus': 'persona-unbind', disabled: state.busy,
+          onclick: () => bindPersona(null, 'story-persona'), text: '解除绑定',
+        })) : null,
+    ];
+  }
+
+  // Which cards start new playthroughs with this persona: a few by name, the rest counted.
+  function boundCards(personaId) {
+    const names = Object.entries(state.lib.cardPersonas ?? {})
+      .filter(([, id]) => id === personaId)
+      .map(([cardId]) => state.stories.find((x) => x.cardId === cardId)?.name)
+      .filter(Boolean);
+    if (!names.length) return null;
+    const more = names.length - 3;
+    return h('p', { class: 'ts-hint ts-bound-cards', text: `新开周目默认用于：${names.slice(0, 3).map((n) => `《${n}》`).join('')}`
+      + (more > 0 ? `，另有 ${more} 张卡` : '') });
+  }
+
   function saveCustomPlayer() {
     const story = state.story;
     const draft = state.desk.custom;
@@ -5214,6 +5269,19 @@ export function mount(container, api, context) {
       state.view = 'reader';
       say(`已新建空白周目「${runName(result.story)}」，从开场白重新开始。原来的周目保持不变。`);
       focusNext = 'run-new';
+    }, { refresh: true, scope: 'desk' });
+  }
+
+  // A full copy of this playthrough. The reader stays where it is; the title switches to the copy.
+  function copyRun() {
+    const story = state.story;
+    if (!story || held(story) || state.busy || !state.lib.storyCopy) return;
+    void act(async () => {
+      const result = await invoke('story.branch', { id: story.id, revision: story.revision, copy: true });
+      if (!result?.story) throw new Error('没有收到复制结果，请刷新后再试。');
+      adoptStories(result.stories);
+      say(`已复制为「${runName(result.story)}」。现在仍在原周目，点标题可以切换过去。`);
+      focusNext = 'run-copy';
     }, { refresh: true, scope: 'desk' });
   }
 
@@ -10096,8 +10164,9 @@ export function mount(container, api, context) {
   function playerPart(story) {
     const personas = state.lib.personas;
     const desk = state.desk;
-    const customMode = desk.custom?.id === story.id || !story.personaId || !personas.length;
-    if (customMode && desk.custom?.id !== story.id) desk.custom = { id: story.id, text: story.player ?? '' };
+    // A draft opened only because no persona was set must not outlive that: picking one shows the persona.
+    const customMode = (desk.custom?.id === story.id && !desk.custom.auto) || !story.personaId || !personas.length;
+    if (customMode && desk.custom?.id !== story.id) desk.custom = { id: story.id, text: story.player ?? '', auto: true };
     const kids = [];
     if (personas.length) {
       const known = personas.some((p) => p.id === story.personaId);
@@ -10134,6 +10203,7 @@ export function mount(container, api, context) {
       kids.push(h('p', { class: 'ts-excerpt', text: description || '这个人设还没有写设定描述。' }));
       if (persona && imageReady()) kids.push(avatarRow({ id: persona.avatar, name: persona.name, target: 'persona', focus: 'persona-face' }));
     }
+    kids.push(personaBinding(story, customMode ? null : personas.find((p) => p.id === story.personaId)));
     return part('玩家', kids, personas.length ? null : goLink('人设库还是空的。', 'personas', '去新建人设'));
   }
 
@@ -10668,6 +10738,9 @@ export function mount(container, api, context) {
       }),
       h('div', { class: 'ts-archive' },
         h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'run-new', onclick: newBlankRun, text: '新建空白周目' }),
+        state.lib.storyCopy
+          ? h('button', { class: 'ts-ghost', type: 'button', 'data-focus': 'run-copy', onclick: copyRun, text: '复制这个周目' })
+          : null,
         h('span', { class: 'ts-pick' },
           h('input', {
             type: 'file', id: fileId, class: 'ts-file', accept: '.jsonl,.json,application/jsonl,application/x-ndjson,application/json',
@@ -12766,6 +12839,7 @@ export function mount(container, api, context) {
           h('span', { class: 'ts-shelf-title', text: persona.name || '未命名' }),
           active ? h('span', { class: 'ts-tag is-ink', text: '默认' }) : null),
         h('p', { class: 'ts-excerpt', text: persona.description || '还没有写设定描述。' }),
+        boundCards(persona.id),
         h('div', { class: 'ts-row-tools' },
           h('button', {
             class: 'ts-btn', type: 'button', 'data-focus': `persona-edit-${persona.id}`, disabled: locked,

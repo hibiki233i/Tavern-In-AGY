@@ -250,8 +250,10 @@ function prepareTurn(s: Story, input: string, library: Library, options: PromptO
   };
   const expand = (raw: string) => evaluateMacros(renderEjs(raw), ctx);
   const scripts = resolveRegexScripts(globalRegex, preset, card);
-  const filter = (text: string, placement: number, depth: number) =>
-    applyRegexScripts(text, scripts, { placement, depth, target: 'prompt', macroCtx: ctx });
+  // An older floor is rewritten under its own signature, so switching personas leaves its text alone.
+  const filter = (text: string, placement: number, depth: number, user = player) =>
+    applyRegexScripts(text, scripts, { placement, depth, target: 'prompt',
+      macroCtx: user === player ? ctx : { ...ctx, user } });
   const recent = floors.slice(-Math.max(window, LORE_SCAN_TURNS));
   const boundary = Math.max(0, floors.length - window);
   const limit = Math.min(PROMPT_LIMIT, options.byteLimit ?? PROMPT_LIMIT);
@@ -283,8 +285,9 @@ function prepareTurn(s: Story, input: string, library: Library, options: PromptO
   for (let i = recent.length - 1, depth = 0; i >= 0; i--) {
     const f = recent[i];
     const parts: PromptPart[] = [];
-    if (!f.userOnly) parts.push({ role: 'assistant', content: card.name + '：' + filter(f.text, 2, ++depth) });
-    if (f.input || f.userOnly) parts.unshift({ role: 'user', content: (f.player ?? player) + '：' + filter(f.input, 1, ++depth) });
+    const user = f.player ?? player;
+    if (!f.userOnly) parts.push({ role: 'assistant', content: card.name + '：' + filter(f.text, 2, ++depth, user) });
+    if (f.input || f.userOnly) parts.unshift({ role: 'user', content: user + '：' + filter(f.input, 1, ++depth, user) });
     recentEntries.unshift(parts);
   }
   if (window) {
@@ -640,12 +643,13 @@ export function displayTemplates(s: Story, books: Lorebook[], persona: string, c
     const entries = [...matched.constantBefore, ...matched.constantAfter, ...matched.triggered]
       .map(m => m.entry).sort((a, b) => a.order - b.order);
     if (!entries.length) return floor.text;
-    const ctx = macroContext(s, persona, undefined, index + 1);
+    const userName = floor.player ?? s.player;
+    const ctx = { ...macroContext(s, persona, undefined, index + 1), user: userName };
     const vars = { ...s.chatVariables };
     const statData = structuredClone(floor.state);
     const render = (e: LorebookEntry) => {
       const text = renderTemplate && hasEjsTemplate(e.content) ? renderTemplate(e.content, {
-        card: s.card, character, vars, statData, initial, userName: s.player, lorebooks: active, jsonKeys: s.helperJsonKeys,
+        card: s.card, character, vars, statData, initial, userName, lorebooks: active, jsonKeys: s.helperJsonKeys,
         messages: [{ role: 'user', content: floor.input }, { role: 'assistant', content: floor.text }],
         extra: { message_id: ids[index], message: floor.text },
       }) : e.content;

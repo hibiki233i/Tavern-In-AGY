@@ -47,7 +47,7 @@ async function jobReply(method, params) {
   if (method === 'bg.stop' && key === jobs.get(id)?.key) jobs.delete(id);
   return {...story,backgroundJob:jobs.get(id) ?? null};
 }
-const allowed = new Set(['image.open','export.chunk','export.abort','floor.selectCandidate','floors.page','card.favorite','card.page','card.replacePreview','card.replace','defaults.save','upload.begin','upload.chunk','upload.abort','story.importChat','story.branch','library','get','story.configure','floor.edit','floors.setHidden','preview','previewDetail','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
+const allowed = new Set(['image.open','export.chunk','export.abort','floor.selectCandidate','floors.page','card.favorite','card.page','card.replacePreview','card.replace','defaults.save','upload.begin','upload.chunk','upload.abort','story.importChat','story.branch','library','get','story.configure','floor.edit','floors.setHidden','preview','previewDetail','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library','persona.bind']);
 // A case that sets this runs planning and writing for real, with the external API pointed at this server.
 let live;
 // A case that sets this answers like a backend from before floors could be hidden.
@@ -56,6 +56,8 @@ let beforeHiding = false;
 let beforeBreakdown = false;
 // A case that sets this answers like a backend from before it checked which model a writer ran on.
 let beforeModelCheck = false;
+// A case that sets this answers like a backend from before card personas and full copies.
+let beforePersonaCopy = false;
 const liveMethods = new Set(['start','sync','qrf.planStart','bg.sync','bg.stop','bg.discard','goals.save','goals.clear']);
 const server = createServer(async (req, res) => {
   if (req.headers.host === new URL(origin).host) {
@@ -96,6 +98,8 @@ const server = createServer(async (req, res) => {
         if (beforeBreakdown && method === 'previewDetail') delete value.breakdown;
         if (beforeModelCheck) value = JSON.parse(JSON.stringify(value,
           (key, item) => key === 'modelCheck' || key === 'skipWriterNotice' ? undefined : item));
+        if (beforePersonaCopy) value = JSON.parse(JSON.stringify(value,
+          (key, item) => key === 'cardPersonas' || key === 'storyCopy' ? undefined : item));
         return res.end(JSON.stringify({value}));
       } catch (error) { return res.end(JSON.stringify({error:error.message})); }
     }
@@ -118,6 +122,7 @@ beforeEach(async () => {
   beforeHiding = false;
   beforeBreakdown = false;
   beforeModelCheck = false;
+  beforePersonaCopy = false;
   await restartBackend();
 });
 
@@ -1622,4 +1627,120 @@ test('reader saves the writer-notice switch, and an older backend shows none', a
   await page.reload();
   await general();
   assert.equal(await toggle.count(), 0);
+});
+
+// A card already being played, with one persona besides the default in the library.
+async function playedStory(name = '渡口') {
+  const {persona} = await rpc['persona.save']({name:'小舟',description:'老船长'});
+  const base = await rpc.create({json:JSON.stringify({data:{name,first_mes:'{{user}}来了。'}})});
+  const story = (await rpc['story.importChat']({...base,
+    jsonl:['{"chat_metadata":{}}','{"is_user":true,"mes":"问路"}','{"mes":"往东走。"}'].join('\n')})).story;
+  return {base, story, persona};
+}
+const deskTab = async (page, tab) => {
+  if (!await page.locator('.ts-desk .ts-panel').isVisible()) await page.locator('[data-focus="desk-open"]').click();
+  await page.getByRole('tab',{name:tab}).click();
+};
+const answered = (page, method) => page.waitForResponse(res =>
+  res.url()===origin+'/rpc' && res.request().postDataJSON().method===method);
+const panelFits = page => page.locator('.ts-desk .ts-panel').evaluate(el =>
+  [el, ...el.querySelectorAll('*')].every(x => x.getBoundingClientRect().right <= innerWidth + 1));
+
+test('reader binds a persona to the card, starts a blank run as it and leaves the old run alone', async t => {
+  const {story, persona} = await playedStory('渡口'+'A'.repeat(50));
+  const {page} = await reader(t,story,true);
+  await page.setViewportSize({width:340,height:800});
+  await deskTab(page,'本故事');
+  const select = page.locator('[data-focus="story-persona"]');
+  const toggle = page.locator('[data-focus="persona-bind"]');
+  await select.waitFor();
+  assert.equal(await toggle.count(), 0);
+  let done = answered(page,'story.configure');
+  await select.selectOption(persona.id);
+  await done;
+  assert.match(await page.locator('label.ts-entry').filter({has:toggle}).textContent(),
+    /这张卡新开周目时默认用这个人设[\s\S]*已有周目不变/);
+  assert.equal(await toggle.isChecked(), false);
+  done = answered(page,'persona.bind');
+  await toggle.check();
+  await done;
+  await page.getByText('这张卡新开周目时会默认用这个人设。').first().waitFor();
+  assert.equal(await toggle.isChecked(), true);
+  // The floor played before keeps the name it was written under.
+  assert.equal((await rpc.get({id:story.id})).floors[0].player, '旅人');
+
+  // Another choice for this run: the binding is named and can be undone from here.
+  done = answered(page,'story.configure');
+  await select.selectOption('default');
+  await done;
+  await page.getByText('这张卡新开周目时默认用「小舟」。').waitFor();
+  assert.equal(await toggle.isChecked(), false);
+  assert.equal(await panelFits(page), true);
+
+  await deskTab(page,'人设');
+  await page.getByText(/新开周目默认用于：《渡口A+》/).waitFor();
+  assert.equal(await panelFits(page), true);
+
+  await deskTab(page,'本故事');
+  const before = await rpc.get({id:story.id});
+  done = answered(page,'story.branch');
+  await page.locator('[data-focus="run-new"]').click();
+  const {value} = await (await done).json();
+  assert.equal(value.story.player, '小舟');
+  assert.equal(value.story.personaId, persona.id);
+  assert.equal(value.story.opening, '小舟来了。');
+  await page.getByText('小舟来了。').waitFor();
+  const old = await rpc.get({id:story.id});
+  assert.deepEqual([old.player, old.personaId, old.revision], [before.player, before.personaId, before.revision]);
+
+  await deskTab(page,'本故事');
+  done = answered(page,'persona.bind');
+  await toggle.uncheck();
+  await done;
+  await deskTab(page,'人设');
+  await page.getByText('小舟',{exact:true}).first().waitFor();
+  assert.equal(await page.locator('.ts-bound-cards').count(), 0);
+});
+
+test('reader copies a playthrough, stays on the original and can switch to the copy', async t => {
+  const {story} = await playedStory();
+  const {page} = await reader(t,story,true);
+  await page.setViewportSize({width:340,height:800});
+  await deskTab(page,'本故事');
+  const name = (await rpc.get({id:story.id})).playthroughName;
+  const done = answered(page,'story.branch');
+  await page.locator('[data-focus="run-copy"]').click();
+  const {value} = await (await done).json();
+  assert.deepEqual(calls.filter(c => c.method === 'story.branch').at(-1).params,
+    {id:story.id, revision:story.revision, copy:true});
+  await page.getByText(`已复制为「${name} 副本」。现在仍在原周目，点标题可以切换过去。`).first().waitFor();
+  assert.equal(await page.locator('[data-focus="run-name"]').inputValue(), name);
+  assert.equal(await panelFits(page), true);
+
+  await page.reload();
+  await page.getByText('往东走。',{exact:true}).waitFor();
+  await page.locator('[data-focus="card-library"]').click();
+  await page.locator(`[data-focus="runs-${story.cardId}"]`).selectOption(value.story.id);
+  await page.locator(`[data-focus="read-${story.cardId}"]`).click();
+  await page.getByText('往东走。',{exact:true}).waitFor();
+  await deskTab(page,'本故事');
+  assert.equal(await page.locator('[data-focus="run-name"]').inputValue(), `${name} 副本`);
+});
+
+test('an older backend shows neither the card persona switch nor the copy button', async t => {
+  const {story, persona} = await playedStory();
+  await rpc['persona.bind']({...story, personaId:persona.id});
+  beforePersonaCopy = true;
+  const {page} = await reader(t,story,true);
+  await page.setViewportSize({width:340,height:800});
+  await deskTab(page,'本故事');
+  await page.locator('[data-focus="story-persona"]').waitFor();
+  await page.locator('[data-focus="run-new"]').waitFor();
+  assert.equal(await page.locator('[data-focus="run-copy"]').count(), 0);
+  assert.equal(await page.locator('[data-focus="persona-bind"]').count(), 0);
+  assert.equal(await page.locator('[data-focus="persona-unbind"]').count(), 0);
+  await deskTab(page,'人设');
+  await page.getByText('老船长').waitFor();
+  assert.equal(await page.locator('.ts-bound-cards').count(), 0);
+  assert.equal(calls.filter(c => c.method === 'persona.bind' || c.params?.copy !== undefined).length, 0);
 });

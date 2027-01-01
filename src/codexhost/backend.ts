@@ -36,7 +36,7 @@ import { addSegment, withoutSlotTexts } from './breakdown.js';
 import { initialVariables, templateBooks } from './prompt-template.js';
 import { composePrompt, planningContext, promptFromParts, ensureHostEjsLoaded, hasEjsInStory, macroContext, displayTemplates, renderDisplayText, renderPlayerInput, renderOpening, resolveInitState,
   isHostEjsLoaded, renderHostEjs, VIEW_LIMIT, viewError, type SummarySource } from './composer.js';
-import { activateCandidate, byId, candidatesOf, characterVariables, checkSize, floorMessages, floorParts, harnesses, readLibrary, readStories,
+import { activateCandidate, byId, candidatesOf, boundPersona, keepSignatures, keptBindings, signFloors, withBinding, characterVariables, checkSize, floorMessages, floorParts, harnesses, readLibrary, readStories,
   MODEL_OPTION, resources, storeCard, storyDefaults, THREAD_ID, writeJson, writerMetadata, withHidden,
   IMAGE_DEFAULTS, IMAGE_HARNESSES, normalizeImageSettings, type ImageTarget,
   type Card, type Candidate, type Draft, type Floor, type Harness, type Library, type Pending, type Persona, type Story, type WriterConfig,
@@ -181,6 +181,22 @@ function playthroughName(value: string) {
   const name = typeof value === 'string' ? value.trim() : '';
   if (!name || [...name].length > 64) throw Error('周目名不能为空或超过 64 字。');
   return name;
+}
+
+// "<name> 副本", numbered until the card has no such run. A long name is cut between characters as read,
+// so an emoji built from several code points stays whole.
+function copyName(original: string, used: Set<string>) {
+  for (let n = 1; ; n++) {
+    const suffix = n === 1 ? ' 副本' : ' 副本 ' + n;
+    let base = '', length = suffix.length;
+    for (const { segment } of new Intl.Segmenter().segment(original)) {
+      length += [...segment].length;
+      if (length > 64) break;
+      base += segment;
+    }
+    const name = (base.trimEnd() + suffix).trim();
+    if (!used.has(name)) return name;
+  }
 }
 
 function editedText(value: string, kib: number, label: string) {
@@ -447,7 +463,9 @@ function completedFloors(s: Story, mode: Draft['mode'], turn: Turn, text: string
     : parseFloor(baseState, turn, text, { userName: turn.player ?? s.player, charName: s.card.name });
   if (previous) {
     const candidates = [...candidatesOf(previous), ...candidatesOf(floor)];
-    floors.push(activateCandidate({ ...floor, replyGroup: previous.replyGroup ?? previous.key }, candidates, candidates.length - 1));
+    // A reroll answers the same action, which stays signed as it was.
+    floors.push(activateCandidate({ ...floor, ...(previous.player && { player: previous.player }),
+      replyGroup: previous.replyGroup ?? previous.key }, candidates, candidates.length - 1));
   } else {
     floors.push(floor);
   }
@@ -633,6 +651,9 @@ export class Studio {
     this.data = readLibrary(this.libraryFile, this.warnings);
     const cards = new Set(this.stories.map(s => s.cardId));
     this.data.favoriteCardIds = this.data.favoriteCardIds?.filter(id => cards.has(id));
+    const bound = keptBindings(this.data.cardPersonas, card => cards.has(card));
+    if (bound) this.data.cardPersonas = bound;
+    else delete this.data.cardPersonas;
     const character = this.data.helperVariables?.character;
     if (character) for (const id of Object.keys(character)) if (!cards.has(id)) delete character[id];
     // A recovered library may no longer contain resources referenced by intact stories.
@@ -755,8 +776,8 @@ export class Studio {
     return this.lorebookList();
   }
   personaList() {
-    const { personas, activePersonaId } = this.data;
-    return { personas, activePersonaId };
+    const { personas, activePersonaId, cardPersonas = {} } = this.data;
+    return { personas, activePersonaId, cardPersonas };
   }
   regexList() {
     return { regexScripts: this.data.regexScripts.map(regexDetail) };
@@ -1062,7 +1083,7 @@ export class Studio {
   library() {
     const { defaultConfig, ...status } = this.directorStatus();
     return {
-      ...status, cardReplacement: true, branchReplay: true, versions: hostVersions(), defaultDirector: defaultConfig, ...this.imageSettingsView(), ...this.defaultsView(),
+      ...status, cardReplacement: true, branchReplay: true, storyCopy: true, versions: hostVersions(), defaultDirector: defaultConfig, ...this.imageSettingsView(), ...this.defaultsView(),
       externalApi: this.getExternalApi(), helperScripts: this.data.helperScripts.map(helperSummary),
       paddingCorpus: BUILTIN_PADDING_CORPUS.map(({ id, title }) => ({ id, title })),
       builtinSensitiveWordCount: BUILTIN_SENSITIVE_WORDS.length,
@@ -1076,7 +1097,7 @@ export class Studio {
       const stories = this.stories.map(s => {
         const next = revise(s);
         if (next === s) return s;
-        const revised = { ...next, revision: s.revision + 1 };
+        const revised = { ...keepSignatures(s, next), revision: s.revision + 1 };
         // A dispatched turn already has a baseline. Do not reinitialize it or
         // include its pending input and archive in the initial snapshot guard.
         if (s.pending || s.draft || s.floors.length) {
@@ -1179,9 +1200,35 @@ export class Studio {
   deletePersona({ id }: Ref) {
     if (id === this.data.activePersonaId) throw Error('不能删除当前默认人设。');
     const persona = byId(this.data.personas, id, '人设');
-    this.updateLibrary({ personas: this.data.personas.filter(p => p !== persona) },
+    this.updateLibrary({ personas: this.data.personas.filter(p => p !== persona),
+      cardPersonas: keptBindings(this.data.cardPersonas, (_, bound) => bound !== id) },
       s => s.personaId === id ? { ...s, personaId: null } : s);
     return { id };
+  }
+  /** Makes a persona the card's default for new playthroughs, and picks it for this one. */
+  bindPersona(p: Revision & { personaId: string | null }) {
+    const s = this.idle(p), previous = this.data.cardPersonas;
+    if (p.personaId === null) {
+      this.updateLibrary({ cardPersonas: withBinding(previous, s.cardId, null) });
+      return { ...this.personaList(), view: this.view(s) };
+    }
+    if (typeof p.personaId !== 'string') throw Error('人设编号无效。');
+    const next = this.configured(s, { id: s.id, revision: s.revision, personaId: p.personaId });
+    const cardPersonas = withBinding(previous, s.cardId, p.personaId)!;
+    // Build the answer first, and undo the binding if the playthrough cannot be saved: both or neither.
+    const response = checkedResponse({ ...this.personaList(), cardPersonas, view: this.view(next) });
+    this.updateLibrary({ cardPersonas });
+    try { this.save(next); }
+    catch (error) {
+      this.updateLibrary({ cardPersonas: previous });
+      throw error;
+    }
+    return response;
+  }
+  // The card's default persona, if it has one, for a playthrough that starts fresh.
+  private asBound(s: Story): Story {
+    const persona = boundPersona(this.data, s.cardId);
+    return persona ? { ...s, personaId: persona.id, player: persona.name } : s;
   }
   importRegex({ json }: Import) {
     const limit = 1024 * 1024;
@@ -1278,6 +1325,12 @@ export class Studio {
   }
   async ensureEjsForStory(s: Story) {
     if (s.ejsEnabled && !isHostEjsLoaded() && hasEjsInStory(s, this.data, this.memory(s))) await this.ensureEjs();
+  }
+  /** Before a run that may start as the card's bound persona, whose description can hold a template. */
+  async ensureEjsForBinding(p: Ref) {
+    const s = this.get(p);
+    await this.ensureEjsForStory(s);
+    await this.ensureEjsForStory(this.asBound(s));
   }
   previewReplacement(id: string, kind: string, data: string) {
     const { cardId } = this.get({ id });
@@ -1514,15 +1567,20 @@ export class Studio {
     // Re-check the revision and bindings after the asynchronous load.
     return this.view(this.configure(p));
   }
-  configure(p: Configuration, chatBinding?: { id?: string }) {
-    const s = this.idle(p);
-    const next = this.configuredStory(s, p);
+  // The change as it would be saved, signatures included, checked but not written.
+  private configured(s: Story, p: Configuration, chatBinding?: { id?: string }) {
+    const next = keepSignatures(s, this.configuredStory(s, p));
     if (chatBinding) next.helperChatLorebookId = chatBinding.id;
     if (!s.floors.length && next.greetingIndex === s.greetingIndex && next.player === s.player &&
         next.embeddedLorebookEnabled === s.embeddedLorebookEnabled &&
         JSON.stringify(next.lorebookIds) === JSON.stringify(s.lorebookIds)) {
       this.checkInitialView(next, this.data);
     } else this.prepare(next);
+    return next;
+  }
+  configure(p: Configuration, chatBinding?: { id?: string }) {
+    const s = this.idle(p);
+    const next = this.configured(s, p, chatBinding);
     if (next.tableDbConfig.customTemplateJson !== s.tableDbConfig.customTemplateJson) {
       const db = addons.newTableDb(next);
       if (next.tableDbConfig.customTemplateJson) next.tableDbConfig.customTemplateJson = addons.exportTemplate(db);
@@ -2148,41 +2206,72 @@ export class Studio {
     this.save(story);
     return response;
   }
-  branch(p: Revision & { fromFloor?: number; playthroughName?: string; replay?: boolean }) {
-    const s = this.idle(p);
-    const count = p.fromFloor === undefined ? 0 : inRange(p.fromFloor, 0, s.floors.length, '分支楼层');
-    const original = count && s.helperChatLorebookId && this.data.lorebooks.find(b => b.id === s.helperChatLorebookId);
-    let clone: Lorebook | undefined;
-    if (original) {
-      const names = new Set(this.data.lorebooks.map(b => b.name));
-      if (s.card.embeddedLorebook) names.add(s.card.embeddedLorebook.name);
-      for (let n = 1; ; n++) {
-        const suffix = ' · 分支 ' + n;
-        const name = [...original.name].slice(0, 120 - suffix.length).join('') + suffix;
-        if (names.has(name)) continue;
-        clone = { ...structuredClone(original), id: randomUUID(), name };
-        break;
-      }
+  // A new run of a chat with its own worldbook gets its own copy, so edits stay on one side.
+  private chatBookClone(s: Story, tag: string): Lorebook | undefined {
+    const original = s.helperChatLorebookId && this.data.lorebooks.find(b => b.id === s.helperChatLorebookId);
+    if (!original) return;
+    const names = new Set(this.data.lorebooks.map(b => b.name));
+    if (s.card.embeddedLorebook) names.add(s.card.embeddedLorebook.name);
+    for (let n = 1; ; n++) {
+      const suffix = ` · ${tag} ${n}`;
+      const name = [...original.name].slice(0, 120 - suffix.length).join('') + suffix;
+      if (!names.has(name)) return { ...structuredClone(original), id: randomUUID(), name };
     }
-    const branch = this.newPlaythrough(s, count, p.playthroughName, s.greetingIndex, clone);
+  }
+  // Adds a run made from another one, with its table and archive. A failure leaves none of the three.
+  private addDerived(source: Story, story: Story, clone: Lorebook | undefined, after?: () => void) {
+    const previous = this.data.lorebooks;
+    if (clone) this.updateLibrary({ lorebooks: [...previous, clone] });
+    try {
+      addons.cloneTableDbState(this.dir, source, story);
+      addons.cloneAnalyzerState(this.dir, source, story);
+      after?.();
+      return this.addPlaythrough(story, {});
+    } catch (error) {
+      if (clone) this.updateLibrary({ lorebooks: previous });
+      addons.deleteTableDbState(this.dir, story.id);
+      addons.deleteAnalyzerState(this.dir, story.id);
+      throw error;
+    }
+  }
+  branch(p: Revision & { fromFloor?: number; playthroughName?: string; replay?: boolean; copy?: boolean }) {
+    const s = this.idle(p);
+    if (p.copy !== undefined && flag(p.copy)) {
+      if (p.fromFloor !== undefined || p.replay === true) throw Error('复制周目不能同时指定分支楼层或重演。');
+      return this.copyPlaythrough(s, p.playthroughName);
+    }
+    const count = p.fromFloor === undefined ? 0 : inRange(p.fromFloor, 0, s.floors.length, '分支楼层');
+    const clone = count ? this.chatBookClone(s, '分支') : undefined;
+    // Only a blank run starts fresh: a fork or a replay continues as whoever was playing.
+    const branch = this.newPlaythrough(count || p.replay === true ? s : this.asBound(s), count,
+      p.playthroughName, s.greetingIndex, clone);
     if (p.replay === true && count === 0) {
       branch.initState = structuredClone(s.initState);
       if (s.helperMessageVars?.opening) branch.helperMessageVars = { opening: structuredClone(s.helperMessageVars.opening) };
       this.checkInitialView(branch, this.data);
     }
-    const previous = this.data.lorebooks;
-    if (clone) this.updateLibrary({ lorebooks: [...previous, clone] });
-    try {
-      addons.cloneTableDbState(this.dir, s, branch);
-      addons.cloneAnalyzerState(this.dir, s, branch);
+    return this.addDerived(s, branch, clone, () => {
       if (count < s.floors.length) addons.syncAddonsAfterFloorChange(this.dir, branch, this.opening(branch));
-      return this.addPlaythrough(branch, {});
-    } catch (error) {
-      if (clone) this.updateLibrary({ lorebooks: previous });
-      addons.deleteTableDbState(this.dir, branch.id);
-      addons.deleteAnalyzerState(this.dir, branch.id);
-      throw error;
+    });
+  }
+  /**
+   * The whole playthrough again, under its own id. Nothing is prepared anew, so a run with no floors keeps
+   * its state and opening. Left behind: bound sessions, work in progress, the waiting plan and the image
+   * host grant, as a fork leaves them.
+   */
+  private copyPlaythrough(s: Story, name?: string) {
+    const clone = this.chatBookClone(s, '副本');
+    const { pending: _, draft: _draft, backgroundJob: _job, pendingPlotPlan: _plan, ...kept } = s;
+    const used = new Set(this.stories.filter(x => x.cardId === s.cardId).map(x => x.playthroughName));
+    const story: Story = structuredClone({ ...kept, id: randomUUID(), revision: 0, bindings: {}, imageHosts: [],
+      playthroughName: name === undefined ? copyName(s.playthroughName, used) : playthroughName(name) });
+    if (story.helperChatLorebookId) {
+      story.lorebookIds = story.lorebookIds.flatMap(id =>
+        id !== s.helperChatLorebookId ? [id] : clone ? [clone.id] : []);
+      if (clone) story.helperChatLorebookId = clone.id;
+      else delete story.helperChatLorebookId;
     }
+    return this.addDerived(s, story, clone);
   }
   deleteStory(p: Ref) {
     const s = this.get(p);
@@ -2195,8 +2284,10 @@ export class Studio {
     this.stories = next;
     this.pruneHelperTransfers();
     const character = this.data.helperVariables?.character;
-    if ((this.data.favoriteCardIds?.includes(s.cardId) || character?.[s.cardId]) && !next.some(x => x.cardId === s.cardId)) {
-      const changes: Partial<Library> = { favoriteCardIds: this.data.favoriteCardIds?.filter(id => id !== s.cardId) };
+    const bound = boundPersona(this.data, s.cardId);
+    if ((this.data.favoriteCardIds?.includes(s.cardId) || character?.[s.cardId] || bound) && !next.some(x => x.cardId === s.cardId)) {
+      const changes: Partial<Library> = { favoriteCardIds: this.data.favoriteCardIds?.filter(id => id !== s.cardId),
+        ...(bound && { cardPersonas: withBinding(this.data.cardPersonas, s.cardId, null) }) };
       if (character?.[s.cardId]) {
         const { [s.cardId]: removed, ...rest } = character;
         changes.helperVariables = { ...this.data.helperVariables, character: rest };
@@ -2230,7 +2321,7 @@ export class Studio {
     // Check the opening with the imported variables. Do not inherit the source chat's type markers.
     const variables = chatVariablesFrom(plainVariables(chat.chatVariables ?? {}, '聊天变量'));
     const { pairedHistory: _, plotGoals: _goals, plotGoalsAttempt: _attempt, ...source } = s;
-    const story = this.newPlaythrough({ ...source, ...variables }, 0, p.playthroughName, chat.greetingIndex);
+    const story = this.newPlaythrough(this.asBound({ ...source, ...variables }), 0, p.playthroughName, chat.greetingIndex);
     if (chat.greetingState) {
       story.initState = chat.greetingState;
       this.checkInitialView(story, this.data);
@@ -2263,6 +2354,8 @@ export class Studio {
       if (bytes > archiveLimit) throw Error('导入楼层或整本存档超过 ' + archiveLimit / 1024 / 1024 + ' MiB。');
       story.floors.push(floor);
     }
+    // A message the file left unnamed was read as the source story's, binding or not.
+    if (story.player !== s.player) story.floors = signFloors(story.floors, s.player);
     const rows = chat.sources;
     if (rows && chat.greetingIndex !== undefined && !chat.skippedInvalidLines && !chat.skippedSystemCount) {
       const template = openingTemplate(s.card, chat.greetingIndex);
@@ -2286,11 +2379,11 @@ export class Studio {
     const greeting = restored.greetingIndex !== undefined && restored.greetingIndex < greetings
       ? restored.greetingIndex : s.greetingIndex;
     const { pairedHistory: _, plotGoals: _goals, plotGoalsAttempt: _attempt, ...source } = s;
-    const story = this.newPlaythrough(source, 0, p.playthroughName, greeting);
+    const story = this.newPlaythrough(this.asBound(source), 0, p.playthroughName, greeting);
     if (restored.initState) story.initState = restored.initState;
     story.chatVariables = restored.chatVariables ?? {};
     story.helperJsonKeys = restored.helperJsonKeys ?? [];
-    story.floors = restored.floors;
+    story.floors = story.player === s.player ? restored.floors : signFloors(restored.floors, s.player);
     this.syncPlayerStates(story, 0);
     const limit = uploaded ? maxBytes + IPC_LIMIT : IPC_LIMIT;
     const bytes = jsonBytes(story);
@@ -3635,11 +3728,13 @@ function floorItems(s: Story, scripts: RegexScript[], persona: string, books: Lo
   for (let i = end - 1; i >= 0; i--) {
     const floor = s.floors[i];
     const { text, input, harness, matchedLoreCount, durationMs, memorySummary } = floor;
-    const display = floor.userOnly ? { displayText: '' } : renderDisplayText(decorate?.(i) ?? text, scripts, macroContext(s, persona, undefined, i + 1), {
-      depth, richDisplay: s.richDisplayEnabled, unknownTagMode: s.unknownTagMode,
-    });
+    const user = floor.player ?? s.player;
+    const display = floor.userOnly ? { displayText: '' } : renderDisplayText(decorate?.(i) ?? text, scripts,
+      { ...macroContext(s, persona, undefined, i + 1), user }, {
+        depth, richDisplay: s.richDisplayEnabled, unknownTagMode: s.unknownTagMode,
+      });
     const { rich, ...action } = renderPlayerInput(input, scripts,
-      { ...macroContext(s, persona, input, i), user: floor.player ?? s.player }, depth + Number(!floor.userOnly), s.richDisplayEnabled);
+      { ...macroContext(s, persona, input, i), user }, depth + Number(!floor.userOnly), s.richDisplayEnabled);
     depth += floorMessages(floor);
     const candidates = candidatesOf(floor).map((c, index) => ({ index, harness: c.harness,
       ...(c.imported && { imported: true }), ...writerMetadata(c),
@@ -3859,6 +3954,13 @@ export function activate(ctx: Context) {
   register('persona.save', studio.savePersona, persona => ({ persona, ...studio.personaList() }));
   register('persona.activate', studio.activatePersona, () => studio.personaList());
   register('persona.delete', studio.deletePersona, () => studio.personaList());
+  registerStory('persona.bind', async (p: Revision & { personaId: string | null }) => {
+    // The view goes back either way, and the new persona's description may bring the first template.
+    const story = studio.get(p);
+    await studio.ensureEjsForStory(story);
+    if (p.personaId !== null) await studio.ensureEjsForStory({ ...story, personaId: p.personaId });
+    return studio.bindPersona(p);
+  });
   register('regex.import', studio.importRegex, regexResult);
   register('regex.save', studio.saveRegex, rule => ({ rule, ...studio.regexList() }));
   register('regex.toggle', studio.toggleRegex, () => studio.regexList());
@@ -3900,7 +4002,7 @@ export function activate(ctx: Context) {
     if (kind === 'avatar' && params.target === 'persona') return studio.attachAvatar(params, data);
     if (typeof params.id !== 'string' || typeof params.revision !== 'number') throw Error('请提供存档编号和版本。');
     const revision = { id: params.id, revision: params.revision };
-    await studio.ensureEjsForStory(studio.get(revision));
+    await studio.ensureEjsForBinding(revision);
     switch (kind) {
       case 'chat_jsonl':
         return studio.importChat({ ...revision, jsonl: data, playthroughName: params.playthroughName }, true);
@@ -3914,15 +4016,21 @@ export function activate(ctx: Context) {
   });
   register('create', studio.createForHost);
   register('story.configure', studio.configureForHost);
-  registerStory('story.branch', studio.branch);
+  function registerRun<T extends Ref, R>(method: string, fn: (p: T) => R) {
+    register(method, async (p: T) => {
+      await studio.ensureEjsForBinding(p);
+      return fn.call(studio, p);
+    });
+  }
+  registerRun('story.branch', studio.branch);
   register('story.delete', studio.deleteStory);
   registerStory('story.rollback', studio.rollback, s => studio.view(s));
   registerStory('floor.edit', studio.editFloor, s => studio.view(s));
   registerStory('floor.selectCandidate', studio.selectCandidate, s => studio.view(s));
   registerStory('floors.setHidden', studio.setHidden, s => studio.view(s));
   registerStory('state.patch', studio.patchState, s => studio.view(s));
-  registerStory('story.importChat', studio.importChat);
-  registerStory('story.importArchive', studio.importArchive);
+  registerRun('story.importChat', studio.importChat);
+  registerRun('story.importArchive', studio.importArchive);
   registerStory('story.export', studio.exportStory);
   registerStory('floors.page', studio.floorsPage);
   register('export.begin', studio.exportBegin);

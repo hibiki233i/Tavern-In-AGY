@@ -271,7 +271,7 @@ export function applyMessageOp(s: Pick<Story, 'floors' | 'initState' | 'preferre
   // A structural change: flatten, edit, re-group.
   const rows: Row[] = [];
   s.floors.forEach((f, i) => {
-    if (f.input || f.userOnly) rows.push({ role: 'user', text: f.input, from: i, part: 'u' });
+    if (f.input || f.userOnly) rows.push({ role: 'user', text: f.input, from: i, part: 'u', name: f.player });
     if (!f.userOnly) rows.push({ role: 'assistant', text: f.text, from: i, part: 'a' });
   });
   const at = (id: number) => id - 1; // message id n is row n-1
@@ -320,7 +320,10 @@ export function applyMessageOp(s: Pick<Story, 'floors' | 'initState' | 'preferre
     const carried = !sameInput && input?.from !== undefined && s.floors[input.from].hidden === true;
     if (source && sameInput) floors.push(source);
     else if (source) {
-      const joined: Floor = { ...source, input: input?.text ?? '', ...(input?.name && { player: input.name }) };
+      const joined: Floor = { ...source, input: input?.text ?? '' };
+      // The signature goes with the action, not with the reply it now sits above.
+      if (input?.name) joined.player = input.name;
+      else if (input) delete joined.player;
       floors.push(carried ? hideDrafts(joined) : joined);
     } else {
       const prev = floors.at(-1);

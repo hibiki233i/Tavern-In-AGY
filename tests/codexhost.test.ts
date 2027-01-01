@@ -621,15 +621,15 @@ function ordered(text: string, parts: string[]) {
   }
 }
 
-it('exposes all 126 Host RPCs and initializes private JSON files', async () => {
+it('exposes all 127 Host RPCs and initializes private JSON files', async () => {
   const { dir } = fixture();
   const { names, call } = api(dir);
-  expect(names).toHaveLength(126);
+  expect(names).toHaveLength(127);
   expect(names.sort()).toEqual([
     'card.page', 'card.cover', 'card.favorite', 'card.replacePreview', 'card.replace', 'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
     'catalog', 'previewDetail', 'story.configure', 'preset.import', 'preset.get', 'preset.togglePrompt',
     'preset.delete', 'lorebook.import', 'lorebook.get', 'lorebook.toggleEntry', 'lorebook.delete', 'lorebook.setGlobal',
-    'persona.save', 'persona.activate', 'persona.delete', 'regex.import', 'regex.toggle', 'regex.delete',
+    'persona.save', 'persona.activate', 'persona.delete', 'persona.bind', 'regex.import', 'regex.toggle', 'regex.delete',
     'story.branch', 'story.delete', 'story.rollback', 'floor.edit', 'regenerate', 'floor.selectCandidate',
     'state.patch', 'story.importChat', 'story.importArchive', 'story.export',
     'export.begin', 'export.chunk', 'export.abort', 'floors.page', 'floors.setHidden', 'draft.commit', 'draft.discard',
@@ -767,8 +767,8 @@ it('manages personas and author notes, preserving a detached name and rejecting 
   const saved = await call('persona.save', { name: '小舟', description: '老船长' });
   const p = { id: saved.persona.id, name: '小舟', description: '老船长' };
   const original = { id: 'default', name: '旅人', description: '' };
-  expect(saved).toStrictEqual({ persona: p, personas: [original, p], activePersonaId: 'default' });
-  expect(await call('persona.activate', p)).toStrictEqual({ personas: [original, p], activePersonaId: p.id });
+  expect(saved).toStrictEqual({ persona: p, personas: [original, p], activePersonaId: 'default', cardPersonas: {} });
+  expect(await call('persona.activate', p)).toStrictEqual({ personas: [original, p], activePersonaId: p.id, cardPersonas: {} });
   await expect(call('persona.delete', p)).rejects.toThrow(/默认/);
   expect((await call('create', { json: JSON.stringify(card) })).player).toBe('小舟');
   const bound = await call('create', { json: JSON.stringify(card), personaId: p.id, player: '路人' });
@@ -782,7 +782,7 @@ it('manages personas and author notes, preserving a detached name and rejecting 
   const enabled = await call('story.configure', { id: note.id, revision: note.revision, authorsNoteEnabled: true });
   ordered(await call('preview', { ...enabled, input: '行动' }), ['【当前状态】', '提醒舟子是摆渡人', '【玩家行动】']);
   await call('persona.activate', { id: 'default' });
-  expect(await call('persona.delete', p)).toStrictEqual({ personas: [original], activePersonaId: 'default' });
+  expect(await call('persona.delete', p)).toStrictEqual({ personas: [original], activePersonaId: 'default', cardPersonas: {} });
   expect(await api(dir).call('get', bound)).toMatchObject({ player: '舟子', personaId: null, personaDescription: '' });
   for (const patch of [{ presetId: 'gone' }, { lorebookIds: ['gone'] }, { personaId: 'gone' }])
     await expect(call('story.configure', { ...cc, ...patch })).rejects.toThrow(/不存在/);
