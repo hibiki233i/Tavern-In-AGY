@@ -74,28 +74,38 @@ function parseDirective(raw: string): Directive | undefined {
 
 // Resolve all targets against the unmodified list. Trimming history recalculates
 // positions, but must never run a template, roll probability or mutate variables twice.
-export function templateInjections(entries: LorebookEntry[], expand: (raw: string) => string) {
+export type InjectionOutcome = 'sent' | 'probability' | 'emptyRender' | 'noTarget';
+
+// `report` may be told again about an entry; the last word stands, as trimming applies the list anew.
+export function templateInjections(entries: LorebookEntry[], expand: (raw: string) => string,
+  report?: (entry: LorebookEntry, outcome: InjectionOutcome) => void) {
   const before: string[] = [];
-  const pending: { rule: Directive; content: string }[] = [];
-  const deferred: { rule: Directive; raw: string }[] = [];
+  const pending: { rule: Directive; content: string; entry: LorebookEntry }[] = [];
+  const deferred: { rule: Directive; raw: string; entry: LorebookEntry }[] = [];
   const ordinary = new Set<LorebookEntry>();
   for (const entry of [...entries].sort((a, b) => a.order - b.order)) {
     const rule = parseDirective(entry.comment);
     if (!rule) { ordinary.add(entry); continue; }
     const chance = entry.nativeFields?.probability;
-    if (entry.nativeFields?.useProbability !== false && typeof chance === 'number' && Math.random() * 100 >= chance) continue;
+    if (entry.nativeFields?.useProbability !== false && typeof chance === 'number' && Math.random() * 100 >= chance) {
+      report?.(entry, 'probability');
+      continue;
+    }
     if (rule.kind === 'before' && rule.index === undefined) {
       const text = expand(entry.content);
       if (text) before.push(text);
-    } else deferred.push({ rule, raw: entry.content });
+      report?.(entry, text ? 'sent' : 'emptyRender');
+    } else deferred.push({ rule, raw: entry.content, entry });
   }
   function finish() {
     const after: string[] = [];
-    for (const { rule, raw } of deferred) {
+    for (const { rule, raw, entry } of deferred) {
       const content = expand(raw);
-      if (!content) continue;
-      if (rule.kind === 'after' && rule.index === undefined) after.push(content);
-      else pending.push({ rule, content });
+      if (!content) report?.(entry, 'emptyRender');
+      else if (rule.kind === 'after' && rule.index === undefined) {
+        after.push(content);
+        report?.(entry, 'sent');
+      } else pending.push({ rule, content, entry });
     }
     return after;
   }
@@ -104,9 +114,10 @@ export function templateInjections(entries: LorebookEntry[], expand: (raw: strin
     const slots = new Map<number, PromptPart[]>();
     const prefixes = new Map<number, string[]>();
     const edited = parts.map(p => ({ ...p }));
-    for (const { rule, content } of pending) {
+    for (const { rule, content, entry } of pending) {
       if (rule.kind !== 'inject') {
         const part = edited[rule.index!];
+        report?.(entry, part ? 'sent' : 'noTarget');
         if (!part) continue;
         if (rule.kind === 'before') {
           const group = prefixes.get(rule.index!) ?? [];
@@ -120,9 +131,13 @@ export function templateInjections(entries: LorebookEntry[], expand: (raw: strin
       else {
         const targets = parts.flatMap((p, i) => (rule.target ? p.role === rule.target : rule.pattern?.test(p.content)) ? [i] : []);
         const target = targets.at(rule.index > 0 ? rule.index - 1 : rule.index);
-        if (target === undefined) continue;
+        if (target === undefined) {
+          report?.(entry, 'noTarget');
+          continue;
+        }
         index = target + Number(rule.after);
       }
+      report?.(entry, 'sent');
       index = Math.min(parts.length, Math.max(0, index));
       const group = slots.get(index) ?? [];
       group.push({ role: rule.role, content });

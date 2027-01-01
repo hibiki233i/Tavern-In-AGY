@@ -2149,6 +2149,66 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* What became of each floor, lore entry and preset entry. */
+.ts-explain {
+  min-width: 0;
+  color: var(--ts-ink);
+  font-size: 12.5px;
+}
+
+.ts-explain h3,
+.ts-explain h4 {
+  margin: 8px 0 2px;
+  color: var(--ts-ink-bright);
+  font-family: var(--ts-serif);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.ts-explain h4 {
+  color: var(--ts-ink-muted);
+  font-size: 12.5px;
+}
+
+.ts-explain h4.is-warn {
+  color: var(--ts-cinnabar);
+}
+
+.ts-sheet summary {
+  padding: 3px 0;
+  cursor: pointer;
+}
+
+.ts-explain-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ts-explain-list li {
+  padding: 4px 0;
+  border-bottom: 1px solid var(--ts-rule);
+}
+
+.ts-explain-list li.is-out {
+  color: var(--ts-ink-muted);
+}
+
+.ts-explain-list li.ts-explain-pair {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-explain-why {
+  display: block;
+  color: var(--ts-ink-muted);
+  font-size: 12px;
 }
 
 .ts-sheet h2 {

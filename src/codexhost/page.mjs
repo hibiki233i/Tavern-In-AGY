@@ -209,6 +209,28 @@ const LORE_POSITIONS = new Map([
   ['before_char', '角色定义前'], ['after_char', '角色定义后'],
   ['an_top', '作者注释前'], ['an_bottom', '作者注释后'], ['em_top', '示例前'], ['em_bottom', '示例后'],
 ]);
+// The context preview: how the backend names what it did with each floor, lore entry and preset entry.
+const HISTORY_MODES = new Map([['full', '全文'], ['summary', '逐楼摘要'], ['chapter', '章节总结'], ['omitted', '省略']]);
+const HISTORY_REASONS = new Map([['window', '超出设置的历史楼数'], ['summaryLimit', '超出摘要条数'],
+  ['table', '已由表格维护'], ['size', '超过 256 KiB，被裁掉'], ['hidden', '已隐藏']]);
+const LORE_TRIGGERS = new Map([['constant', '常驻'], ['keyword', '关键词'], ['recursion', '递归触发'],
+  ['promoted', 'QRF 点名补充']]);
+const LORE_REASONS = new Map([
+  ['noSlot', '预设里没有放它的位置'], ['outletNoName', '没有填出口名称'], ['outletUnused', '没有任何地方引用这个出口'],
+  ['noteNotDue', '这一轮不插入作者注释'], ['noTarget', '找不到模板指定的插入位置'], ['keys', '关键词没出现'],
+  ['noKeys', '没有关键词，也不是常驻'], ['secondary', '次级关键词条件不满足'], ['delayed', '仅限递归触发，这一轮没有轮到'],
+  ['wholeWords', '整词匹配下不算命中'], ['empty', '正文为空'], ['template', '模板条目，不作为设定送出'],
+  ['budget', '表格预算不足'], ['cooldown', '冷却中'], ['duplicate', '与同一本书里另一条编号重复'],
+  ['probability', '按触发概率，这一轮跳过'], ['emptyRender', '命中了，但渲染后为空'],
+]);
+const LORE_FIXES = new Map([['position', '位置无效，改放在角色定义后'], ['depth', '深度无效，改放在角色定义后']]);
+const SEGMENT_NAMES = new Map([['padding', '前置语料'], ['world', '世界与人物'], ['opening', '开场'],
+  ['summary', '摘要与总结'], ['history', '历史全文'], ['depth', '按深度插入'], ['note', '作者注释'], ['state', '状态'],
+  ['supplement', '补充世界书'], ['goals', '剧情目标与细纲'], ['action', '玩家行动'], ['rules', '末尾规则'],
+  ['template', '模板插入'], ['hint', '注音提示'], ['role', '角色指令']]);
+const SLOT_ROLES = new Map([['system', '系统'], ['user', '用户'], ['assistant', '助手']]);
+const SLOT_PLACES = new Map([['before', '正文前'], ['after', '历史后']]);
+
 const REGEX_PLACES = new Map([[1, '玩家输入'], [2, 'AI 输出'], [3, '快捷命令'], [5, '世界书'], [6, '思考过程']]);
 const PROMPT_ROLES = new Map([['user', '用户'], ['assistant', '助手']]);
 
@@ -4707,13 +4729,14 @@ export function mount(container, api, context) {
           ejsEvaluated: detail.ejsEvaluated === true,
           filteredHits: Math.max(0, intOf(detail.filteredHitCount, 0)),
           padded: detail.paddingApplied === true,
+          breakdown: isPlainObject(detail.breakdown) ? detail.breakdown : null,
         };
       } catch {
         // Older backends only know preview(); its errors are the ones worth showing.
         const prompt = String(await invoke('preview', params));
         result = {
           detailed: false, prompt, bytes: byteLength(prompt), truncatedFloors: 0, matchedLore: [], presetName: '', ejsEvaluated: false,
-          filteredHits: 0, padded: false,
+          filteredHits: 0, padded: false, breakdown: null,
         };
       }
       state.preview = result;
@@ -9532,10 +9555,108 @@ export function mount(container, api, context) {
       hits.length > shown.length ? h('p', { class: 'ts-hint', text: `另有 ${hits.length - shown.length} 条没有列出。` }) : null);
   }
 
+  const amount = (value) => Math.max(0, intOf(value, 0));
+  const tokenText = (value) => `约 ${amount(value).toLocaleString('zh-CN')} tokens`;
+  const explainFold = (focus, title, ...kids) => h('details', { class: 'ts-explain' },
+    h('summary', { 'data-focus': focus, text: title }), kids);
+
+  function tokenParts(tokens) {
+    const parts = list(tokens?.parts);
+    return parts.length ? explainFold('explain-tokens', '分段估算',
+      h('p', { class: 'ts-hint', text: '按字数估算，各模型的分词不同，实际用量会有出入。' }),
+      h('ul', { class: 'ts-explain-list' }, parts.map((part) => h('li', { class: 'ts-explain-pair' },
+        h('span', { text: SEGMENT_NAMES.get(part?.key) ?? '其他' }),
+        h('span', { text: tokenText(part?.tokens) }))))) : null;
+  }
+
+  function historyRanges(history) {
+    const ranges = list(history?.ranges);
+    if (!ranges.length) return null;
+    const shown = ranges.slice(-200);
+    return h('section', { class: 'ts-explain', 'data-part': 'history' }, h('h3', { text: '历史范围' }),
+      ranges.length > shown.length || amount(history.older)
+        ? h('p', { class: 'ts-hint', text: '更早的楼层没有列出。' }) : null,
+      h('ul', { class: 'ts-explain-list' }, shown.map((range) => {
+        const from = amount(range?.from), to = amount(range?.to);
+        const reason = range?.reason ? `：${HISTORY_REASONS.get(range.reason) ?? '原因未知'}` : '';
+        return h('li', {
+          class: range?.mode === 'omitted' ? 'is-out' : null,
+          text: `${from === to ? `第 ${from} 楼` : `第 ${from}–${to} 楼`} · ${HISTORY_MODES.get(range?.mode) ?? '其他'}${reason}`,
+        });
+      })));
+  }
+
+  function loreRow(row) {
+    const trigger = LORE_TRIGGERS.get(row.trigger) ?? '';
+    const place = row.position === 'template' ? '模板插入' : row.position === 'supplement' ? '补充世界书'
+      : row.position ? lorePosition(row.position, row.depth) : '';
+    const facts = [
+      row.status === 'sent' ? '' : LORE_REASONS.get(row.reason) ?? '原因未知',
+      trigger && row.keyword ? `${trigger}「${row.keyword}」` : trigger,
+      place,
+      row.outlet ? `出口「${row.outlet}」` : '',
+      LORE_FIXES.get(row.fixed) ?? '',
+    ].filter(Boolean).join(' · ');
+    return h('li', null,
+      h('span', { class: 'ts-hit-book', text: `${row.book || '世界书'} · ` }),
+      h('span', { text: row.comment || '未命名词条' }),
+      h('span', { class: 'ts-explain-why', text: facts }));
+  }
+
+  // Hit entries with nowhere to go come first: they are the ones that only look as if they work.
+  function loreSection(lore) {
+    const rows = list(lore?.rows).filter(isPlainObject);
+    const group = (status) => {
+      const found = rows.filter((row) => row.status === status);
+      return found.length ? h('ul', { class: 'ts-explain-list', 'data-group': status }, found.map(loreRow)) : null;
+    };
+    const unplaced = amount(lore?.unplaced), sent = amount(lore?.sent), missed = amount(lore?.missed);
+    const more = unplaced + sent + missed - rows.length;
+    return h('section', { class: 'ts-explain', 'data-part': 'lore' }, h('h3', { text: '世界书' }),
+      lore ? null : h('p', { class: 'ts-hint', text: '没有启用中的世界书词条。' }),
+      unplaced ? [h('h4', { class: 'is-warn', text: `命中了，但没有位置可放（${unplaced}）` }), group('unplaced')] : null,
+      lore ? h('h4', { text: `已送出（${sent}）` }) : null,
+      group('sent'),
+      missed ? explainFold('explain-missed', `未送出（${missed}）`, group('missed')) : null,
+      more > 0 ? h('p', { class: 'ts-hint', text: `另有 ${more} 条没有列出。` }) : null,
+      amount(lore?.disabled) ? h('p', { class: 'ts-hint', text: `另有 ${amount(lore.disabled)} 条已停用。` }) : null);
+  }
+
+  function presetSlots(breakdown) {
+    const slots = list(breakdown.slots).filter(isPlainObject);
+    if (!slots.length) return null;
+    return explainFold('explain-slots', `预设槽位（${slots.length}）`,
+      h('ul', { class: 'ts-explain-list' }, slots.map((slot, index) => {
+        const history = slot.position === 'history';
+        const facts = history ? '聊天历史放在这里，见「历史范围」' : [
+          slot.marker ? '插槽' : '',
+          SLOT_ROLES.get(slot.role) ?? '',
+          slot.position === 'depth' ? `深度 ${intOf(slot.depth, 0)}` : SLOT_PLACES.get(slot.position) ?? '',
+          slot.empty ? '为空，未送出' : slot.unsent ? '深度无效，未送出' : tokenText(slot.tokens),
+        ].filter(Boolean).join(' · ');
+        const head = [
+          h('span', { text: slot.name || slot.identifier || '未命名条目' }),
+          h('span', { class: 'ts-explain-why', text: facts }),
+        ];
+        return h('li', null, typeof slot.text === 'string' && slot.text
+          ? h('details', null,
+            h('summary', { 'data-focus': `explain-slot-${index}` }, head),
+            h('pre', { class: 'ts-prompt', tabindex: '0', text: slot.text }))
+          : [head, slot.textOmitted ? h('span', { class: 'ts-explain-why', text: '内容太长，这里只列出估算。' }) : null]);
+      })),
+      amount(breakdown.moreSlots)
+        ? h('p', { class: 'ts-hint', text: `另有 ${amount(breakdown.moreSlots)} 个条目没有列出。` }) : null);
+  }
+
+  let sheetPreview = null;
   function renderSheet() {
     const preview = state.preview;
     sheet.hidden = !preview;
+    // Kept as built while it shows the same preview, so open folds and the scroll position stay.
+    if (preview === sheetPreview) return;
+    sheetPreview = preview;
     if (!preview) { sheet.replaceChildren(); return; }
+    const { breakdown } = preview;
     const ratio = preview.bytes / PROMPT_BUDGET;
     const fill = h('span');
     fill.style.width = `${(Math.min(1, ratio) * 100).toFixed(1)}%`;
@@ -9551,15 +9672,18 @@ export function mount(container, api, context) {
       }, fill),
       h('p', { class: 'ts-gauge' },
         h('span', { class: 'ts-gauge-size', text: size }),
+        breakdown ? h('span', { class: 'ts-gauge-size', text: `${tokenText(breakdown.tokens?.total)}（估算）` }) : null,
         preview.detailed ? h('span', { text: preview.presetName ? `预设「${preview.presetName}」` : '未使用预设' }) : null,
         h('span', { text: `共 ${preview.prompt.length.toLocaleString('zh-CN')} 字` }),
         preview.ejsEvaluated ? h('span', { class: 'ts-tag', text: '已执行 EJS 沙箱' }) : null,
         preview.filteredHits > 0 ? h('span', { class: 'ts-tag', text: `注音替换 ${preview.filteredHits} 处` }) : null,
         preview.padded ? h('span', { class: 'ts-tag', text: '已加前置语料' }) : null),
+      breakdown ? tokenParts(breakdown.tokens) : null,
       preview.truncatedFloors > 0
         ? h('p', { class: 'ts-notice', text: `历史较长，最早的 ${preview.truncatedFloors} 楼没有放进这一轮的上下文。` })
         : null,
-      preview.detailed ? loreHits(preview.matchedLore) : null,
+      breakdown ? [historyRanges(breakdown.history), loreSection(breakdown.lore), presetSlots(breakdown)]
+        : preview.detailed ? loreHits(preview.matchedLore) : null,
       h('p', { class: 'ts-hint', text: '这里只是预览，不会发送。' }),
       h('pre', { class: 'ts-prompt', tabindex: '0', text: preview.prompt })));
   }

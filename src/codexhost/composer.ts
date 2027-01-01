@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { cleanAssistantHistory, withSelectedAction } from '../core/story-input.js';
 import { buildPlannerLoreIndex, PLANNER_LORE_MAX_PROMOTIONS } from '../core/plot-planner.js';
+import { createTrace, historyBreakdown, loreBreakdown, slotBreakdown, tokenBreakdown, unreachableDepth,
+  type Landing, type Place, type Segment, type Trace } from './breakdown.js';
 import { renderTag, ordinaryLore, templateInjections, templateBooks, initialVariables, promptEntry } from './prompt-template.js';
 import { buildBopomofoFilterHint, filterSensitiveWordsToBopomofo } from '../core/bopomofo-filter.js';
 import { buildPromptPaddingBlock } from '../core/prompt-padding.js';
@@ -70,7 +72,7 @@ export function hasEjsInStory(s: Story, library: Library, options: MemoryContext
   const { books, preset, persona } = resources(s, library);
   return [card.name, card.description, card.personality, card.scenario, card.systemPrompt,
     card.postHistoryInstructions, card.messageExample, card.firstMessage, ...(card.alternateGreetings ?? []),
-    persona, s.authorsNote].some(hasEjsTemplate) ||
+    card.depthPrompt?.prompt, persona, s.authorsNote].some(hasEjsTemplate) ||
     !!preset?.prompts.some(p => p.enabled && !p.unused && hasEjsTemplate(p.content)) ||
     activeBooks(s, books, options)
       .some(book => book.entries.some(e => e.enabled && hasEjsTemplate(e.content)));
@@ -169,6 +171,8 @@ export function summarySource(s: Story, preset: Preset | null, options: MemoryCo
 const PRESET_SUMMARY_LINE = '小总结只按本轮预设的要求输出一份，沿用预设格式。本轮预设未要求时省略，不沿用此前轮次的摘要规则。';
 
 export type PromptPart = { role: 'system' | 'user' | 'assistant'; content: string };
+// Only a traced assembly marks its parts, to add up the estimate by segment.
+type TracedPart = PromptPart & { segment?: Segment };
 const partRole = (role: unknown): PromptPart['role'] => role === 'user' || role === 'assistant' ? role : 'system';
 
 /** How one older floor reads when only its summary is sent; without one, its first words. */
@@ -181,14 +185,15 @@ export function floorSummaryLine(f: Floor, index: number, player: string) {
 // fillHistory: without the memory plugin, take as many full floors as fit instead of the last 16.
 // Only for a writer that starts fresh each turn; a bound thread already holds every earlier prompt.
 // byteLimit: room left for this prompt when role instructions share its task file.
+// explain: also report what was done with each floor, lore entry and preset entry. Only a preview asks.
 type PromptOptions = MemoryContext & { historyFloors?: Floor[]; baseState?: Record<string, unknown>;
-  fillHistory?: boolean; byteLimit?: number };
+  fillHistory?: boolean; byteLimit?: number; explain?: boolean };
 
 const LORE_SCAN_TURNS = 6;
 
 // Both planning and writing resolve choices against the original preceding reply,
 // then remove unselected menus from prompt copies only. Keep original indices for depth.
-function prepareTurn(s: Story, input: string, library: Library, options: PromptOptions) {
+function prepareTurn(s: Story, input: string, library: Library, options: PromptOptions, trace?: Trace) {
   if (typeof input !== 'string' || !input.trim()) throw Error('请先输入行动。');
   const { card, player } = s;
   const source = options.historyFloors ?? s.floors;
@@ -258,10 +263,13 @@ function prepareTurn(s: Story, input: string, library: Library, options: PromptO
   if (s.memoryEnabled) {
     // The table covers floors by number.
     const covered = takeover ? getEffectiveDbBoundaryOrdinal(options.tableDbState) - Number(!!initial.opening.trim()) : 0;
+    if (trace) trace.covered = covered;
     for (const entry of selectSummaries({ spans, from: numbers.filter(n => n <= covered).length, to: boundary,
       maxEntries: s.summaryFloors, number: i => numbers[i],
       line: i => floorSummaryLine(floors[i], numbers[i] - 1, player) })) {
       history.push([{ role: 'system', content: entry.text }]);
+      trace?.told.push({ start: entry.start, end: entry.end,
+        mode: /^\[第 \d+–\d+ 楼章节总结\]/.test(entry.text) ? 'chapter' : 'summary' });
       summaryWeights.push(floors.slice(entry.start, entry.end).reduce((n, f) => n + floorMessages(f), 0));
       summaryCounts.push(entry.end - entry.start);
     }
@@ -279,7 +287,12 @@ function prepareTurn(s: Story, input: string, library: Library, options: PromptO
     if (f.input || f.userOnly) parts.unshift({ role: 'user', content: (f.player ?? player) + '：' + filter(f.input, 1, ++depth) });
     recentEntries.unshift(parts);
   }
-  if (window) history.push(...recentEntries.slice(-window));
+  if (window) {
+    const full = recentEntries.slice(-window);
+    history.push(...full);
+    for (let i = floors.length - full.length; trace && i < floors.length; i++)
+      trace.told.push({ start: i, end: i + 1, mode: 'full' });
+  }
   const action = filter(input, 1, 0);
   const names = new Map(active.map(b => [b.id, b.name]));
   // SillyTavern reads no per-book recursion flag (recursive_scanning exists only in its card spec
@@ -289,7 +302,12 @@ function prepareTurn(s: Story, input: string, library: Library, options: PromptO
     recentMessages: [...(floors.length < LORE_SCAN_TURNS ? [opening] : []),
       ...recentEntries.slice(-LORE_SCAN_TURNS).flat().map(p => p.content), action], currentTurn: source.length + 1,
     cooldownTurns: 0, injectedLorebookTurns: {}, matchWholeWords: s.loreWholeWords,
+    ...(trace && { onEntry: note => trace.scanned.push(note) }),
   });
+  if (trace && s.ejsEnabled) for (const book of templates) for (const entry of book.entries) {
+    if (!promptEntry(entry)) trace.scanned.push({ bookId: book.id, entryKey: `${book.id}:${entry.uid}`, entry,
+      skipped: entry.enabled ? 'template' : 'disabled' });
+  }
   const hits = [...scan.constantBefore, ...scan.constantAfter, ...scan.triggered];
   return { ctx, floors, numbers, total: source.length, opening, action, templates, hits, names, preset, persona, takeover, history,
     summaryWeights, summaryCounts, summaries, limit, renderEjs, expand, evaluated: () => ejsEvaluated };
@@ -343,9 +361,20 @@ export function planningContext(s: Story, input: string, library: Library, optio
     ...(goalsActive(s) && { earlierText: earlierStory(s, turn.floors, turn.numbers) }) };
 }
 
+// Anything else would match no slot and drop the entry without a word.
+const PLACES = new Set<string>(['before_char', 'after_char', 'in_chat', 'an_top', 'an_bottom', 'em_top',
+  'em_bottom', 'outlet']);
+function misplaced(entry: LorebookEntry) {
+  const where = entry.stPosition ?? entry.position;
+  if (!PLACES.has(where)) return 'position';
+  if (where === 'in_chat' && unreachableDepth(entry.depth ?? 0)) return 'depth';
+}
+const place = (entry: LorebookEntry): Place => misplaced(entry) ? 'after_char' : entry.stPosition ?? entry.position;
+
 export function composePrompt(s: Story, input: string, library: Library, options: PromptOptions = {}) {
   const { card, player } = s;
-  const turn = prepareTurn(s, input, library, options);
+  const trace = options.explain ? createTrace() : undefined;
+  const turn = prepareTurn(s, input, library, options, trace);
   const { ctx, floors, total, opening, action, hits, names, preset, persona, history,
     summaryWeights, summaryCounts, limit, renderEjs, expand } = turn;
   let { summaries } = turn;
@@ -365,8 +394,10 @@ export function composePrompt(s: Story, input: string, library: Library, options
       }
     }
   }
-  type Place = NonNullable<LorebookEntry['stPosition']> | LorebookEntry['position'];
-  const place = (entry: LorebookEntry): Place => entry.stPosition ?? entry.position;
+  for (const { entry } of trace ? [...hits, ...promoted] : []) {
+    const wrong = misplaced(entry);
+    if (wrong) trace!.fixed.set(entry, wrong);
+  }
   const matchedLore = hits.map(({ bookId, entry }) => ({
     bookName: names.get(bookId)!, comment: entry.comment, position: place(entry),
   }));
@@ -374,75 +405,100 @@ export function composePrompt(s: Story, input: string, library: Library, options
   // slots and outlets. Normal matches keep their original locations and are not repeated.
   for (const { bookId, entry } of promoted)
     matchedLore.push({ bookName: names.get(bookId)!, comment: entry.comment, position: 'in_chat' });
-  const injections = s.ejsEnabled ? templateInjections(hits.map(x => x.entry), expand) : null;
+  const injections = s.ejsEnabled ? templateInjections(hits.map(x => x.entry), expand,
+    trace && ((entry, outcome) => trace.injected.set(entry, outcome))) : null;
+  /** Renders one entry, noting when nothing came of it. */
+  const expandEntry = (entry: LorebookEntry) => {
+    const text = expand(entry.content);
+    if (!text.trim()) trace?.blank.add(entry);
+    return text;
+  };
   const placed = (where: Place) => hits.filter(x => (!injections || injections.ordinary.has(x.entry)) && place(x.entry) === where)
     .sort((a, b) => a.entry.order - b.entry.order).map(x => x.entry);
   const worldInfo = (where: Place) => placed(where).map(entry => entry.content).join('\n');
   // Position 7: each named outlet is read back where a prompt writes {{outlet::name}}.
-  const outlets: Record<string, string[]> = {};
-  for (const entry of placed('outlet')) if (entry.outletName) (outlets[entry.outletName] ??= []).push(expand(entry.content));
+  // No prototype: an outlet may be named like one of its members.
+  const outlets: Record<string, string[]> = Object.create(null);
+  for (const entry of placed('outlet')) if (entry.outletName) (outlets[entry.outletName] ??= []).push(expandEntry(entry));
   ctx.outlets = Object.fromEntries(Object.entries(outlets).map(([name, parts]) => [name, parts.join('\n')]));
+  // A getter tells which outlets some prompt really read.
+  if (trace) for (const [name, text] of Object.entries(ctx.outlets)) Object.defineProperty(ctx.outlets, name,
+    { get: () => (trace.outletsRead.add(name), text), enumerable: true });
   const slots = {
     worldInfoBefore: worldInfo('before_char'), charDescription: card.description,
     charPersonality: card.personality, scenario: card.scenario, personaDescription: persona,
     worldInfoAfter: worldInfo('after_char'),
     dialogueExamples: [worldInfo('em_top'), card.messageExample, worldInfo('em_bottom')].filter(Boolean).join('\n'),
   };
-  const compiled = preset ? compilePreset(preset, ctx, slots, { ejsRender: renderEjs }) : null;
-  const settings = compiled?.staticText ?? [
+  const compiled = preset ? compilePreset(preset, ctx, slots, { ejsRender: renderEjs,
+    ...(trace && { onSlot: (_id, content, item, afterHistory) => trace.slots.push({ item, content, afterHistory }) }),
+  }) : null;
+  const plain = compiled ? null : [
     slots.worldInfoBefore, card.systemPrompt, slots.charDescription, slots.charPersonality,
     slots.scenario, persona, slots.worldInfoAfter, slots.dialogueExamples,
-  ].map(expand).filter(Boolean).join('\n');
+  ].map(expand);
+  const settings = compiled?.staticText ?? plain!.filter(Boolean).join('\n');
   const blocks = compiled?.depthBlocks ?? [];
   const inject = (text: string, depth: number, role: LorebookEntry['role'] = 'system', order = 100) => {
     if (text.trim()) blocks.push({ text, depth, role: role ?? 'system', order, seq: blocks.length });
   };
-  for (const entry of placed('in_chat')) inject(expand(entry.content), entry.depth ?? 0, entry.role, entry.order);
+  for (const entry of placed('in_chat')) inject(expandEntry(entry), entry.depth ?? 0, entry.role, entry.order);
   // The character's note (card extension depth_prompt), injected like SillyTavern's.
   if (card.depthPrompt) inject(expand(card.depthPrompt.prompt), card.depthPrompt.depth, card.depthPrompt.role);
   // The author's note joins the World Info entries placed around it (positions 2 and 3), every
   // `interval` turns. With no depth set it keeps Host's own place, beside this turn's action.
   const interval = s.authorsNoteInterval;
   const noteDue = interval > 0 && (total + 1) % interval === 0;
-  const note = noteDue ? [expand(worldInfo('an_top')), s.authorsNoteEnabled ? expand(s.authorsNote) : '',
-    expand(worldInfo('an_bottom'))].filter(text => text.trim()).join('\n') : '';
+  const noted = noteDue ? [expand(worldInfo('an_top')), s.authorsNoteEnabled ? expand(s.authorsNote) : '',
+    expand(worldInfo('an_bottom'))] : null;
+  const note = noted?.filter(text => text.trim()).join('\n') ?? '';
   const noteText = note ? '【作者注释】' + note : '';
   if (s.authorsNoteDepth !== null) inject(noteText, s.authorsNoteDepth, s.authorsNoteRole);
+  const noteBlock = s.authorsNoteDepth !== null && noteText.trim() ? blocks.at(-1) : undefined;
+  const blockSegment = (block: object): Segment => block === noteBlock ? 'note' : 'depth';
   blocks.sort(compareInChatDepthBlocks);
   const padding = s.promptPaddingConfig.enabled ? buildPromptPaddingBlock(s.promptPaddingConfig).block : '';
-  const head = [...(injections?.before ?? []), padding, '【人物与世界】' + card.name, settings, opening, '【近期剧情】'].filter(Boolean);
-  const sys = (content: string): PromptPart => ({ role: 'system', content });
-  const tailParts: PromptPart[] = [
-    sys('【当前状态】'), sys(JSON.stringify(ctx.statData)),
-    sys(s.authorsNoteDepth === null ? noteText : ''),
+  const marked = (segment: Segment) => trace && { segment };
+  const opened = ([
+    ...(injections?.before ?? []).map(content => ['template', content]),
+    ['padding', padding], ['world', '【人物与世界】' + card.name], ['world', settings], ['opening', opening],
+    ['history', '【近期剧情】'],
+  ] as [Segment, string][]).filter(([, content]) => content);
+  const head = opened.map(([, content]) => content);
+  const sys = (content: string, segment: Segment = 'rules'): TracedPart =>
+    ({ role: 'system', content, ...marked(segment) });
+  const tailParts: TracedPart[] = [
+    sys('【当前状态】', 'state'), sys(JSON.stringify(ctx.statData), 'state'),
+    sys(s.authorsNoteDepth === null ? noteText : '', 'note'),
     ...(promoted.length ? [sys('【本轮补充世界书（QRF）】\n' +
-      promoted.map(({ entry }) => expand(entry.content)).join('\n'))] : []),
+      promoted.map(({ entry }) => expandEntry(entry)).join('\n'), 'supplement')] : []),
     // Chosen by the floors being continued, so a redraft reads the goals as they stood before it.
-    sys(goalsActive(s) ? writerGoals(s, options.historyFloors ?? s.floors) : ''),
-    sys(options.plotPlan?.planText.trim() ? '【本轮剧情细纲（QRF）】\n' + options.plotPlan.planText.trim() : ''),
-    sys('【玩家行动】'), { role: 'user', content: player + '：' + action },
-    ...blocks.filter(b => b.depth <= 0).map(b => ({ role: partRole(b.role), content: b.text })),
+    sys(goalsActive(s) ? writerGoals(s, options.historyFloors ?? s.floors) : '', 'goals'),
+    sys(options.plotPlan?.planText.trim() ? '【本轮剧情细纲（QRF）】\n' + options.plotPlan.planText.trim() : '', 'goals'),
+    sys('【玩家行动】', 'action'), { role: 'user', content: player + '：' + action, ...marked('action') },
+    ...blocks.filter(b => b.depth <= 0).map(b => ({ role: partRole(b.role), content: b.text, ...marked(blockSegment(b)) })),
     sys(compiled?.trailingPostBlocks.join('\n\n') || expand(card.postHistoryInstructions)),
     sys(outputRules),
     sys(summary === 'table' ? '本轮由表格维护长期记忆，请省略楼层摘要。' : ''),
     sys(summary === 'builtin' ? summaryInstruction(s) : summary === 'preset' ? PRESET_SUMMARY_LINE : ''),
   ];
-  if (injections) tailParts.push(...injections.finish().map(sys));
+  if (injections) tailParts.push(...injections.finish().map(content => sys(content, 'template')));
   const tail = tailParts.map(part => part.content).filter(Boolean);
   // A block at depth d sits before the d-th message from the end, counting this turn's action as the
   // first, as SillyTavern inserts in-chat prompts: depth 1 directly before the action section, deeper
   // ones between earlier messages, and any deeper than the history at its very top (TableDB's 9999).
   // Deepest first; an inserted block weighs nothing, and a shallower one never lands above it.
   const deep = blocks.filter(b => b.depth >= 1);
-  type Unit = { text: string; weight: number; role: PromptPart['role'] };
+  type Unit = { text: string; weight: number; role: PromptPart['role']; segment?: Segment };
   const depthUnits = () => {
     const units: Unit[] = history.flatMap((entry, i) => entry.map(({ content, role }) =>
-      ({ text: content, weight: i < summaries ? summaryWeights[i] : 1, role })));
+      ({ text: content, weight: i < summaries ? summaryWeights[i] : 1, role,
+        ...marked(i < summaries ? 'summary' : 'history') })));
     let floor = 0;
     for (const block of deep) {
       let at = units.length;
       for (let left = block.depth - 1; left > 0 && at > floor;) left -= units[--at].weight;
-      units.splice(at, 0, { text: block.text, weight: 0, role: partRole(block.role) });
+      units.splice(at, 0, { text: block.text, weight: 0, role: partRole(block.role), ...marked(blockSegment(block)) });
       floor = at + 1;
     }
     return units;
@@ -450,11 +506,30 @@ export function composePrompt(s: Story, input: string, library: Library, options
   const withDepthBlocks = () => depthUnits().map(unit => unit.text);
   // The same prompt as role-tagged parts, before the sensitive filter: joined with newlines it is
   // exactly that text. A Tavern Helper request hook edits these, and the Host joins them again.
-  const promptParts = (): PromptPart[] => [
-    ...head.map(content => ({ role: 'system' as const, content })),
-    ...depthUnits().map(({ text, role }) => ({ role, content: text })),
+  const promptParts = (): TracedPart[] => [
+    ...opened.map(([segment, content]) => ({ role: 'system' as const, content, ...marked(segment) })),
+    ...depthUnits().map(({ text, role, segment }) => ({ role, content: text, ...(segment && { segment }) })),
     ...tailParts.filter(part => part.content),
   ];
+  const told = history.length;
+
+  // Made from what the assembly below settled on; nothing is rendered again.
+  const explain = (trace: Trace, parts: TracedPart[], hint: string) => {
+    const asSent = (text: string) => s.sensitiveFilterConfig.enabled
+      ? filterSensitiveWordsToBopomofo(text, s.sensitiveFilterConfig).text : text;
+    const texts = parts.map((part): [Segment, string] => [part.segment ?? 'template', asSent(part.content)]);
+    if (hint) texts.push(['hint', hint]);
+    const slotContent = (name: string) => compiled
+      ? trace.slots.find(slot => slot.item.marker && slot.item.identifier === name)?.content
+      : plain![name === 'worldInfoBefore' ? 0 : name === 'worldInfoAfter' ? 6 : 7];
+    const at: Landing = { names, place, ordinary: injections?.ordinary,
+      promoted: new Set(promoted.map(hit => hit.entry)), slot: slotContent,
+      ...(noted && { note: { an_top: noted[0], an_bottom: noted[2] } }) };
+    const ranges = historyBreakdown(trace, total, turn.numbers, told - history.length, s.memoryEnabled);
+    const lore = loreBreakdown(trace, at);
+    return { tokens: tokenBreakdown(texts), ...(ranges && { history: ranges }), ...(lore && { lore }),
+      ...(preset && slotBreakdown(trace, asSent)) };
+  };
 
   // Drop the oldest floors that cannot fit before the exact loop below, which rebuilds the whole
   // prompt per floor: with a filled history that would be quadratic.
@@ -472,20 +547,24 @@ export function composePrompt(s: Story, input: string, library: Library, options
     const parts = injections ? injections.apply(promptParts()) : promptParts();
     let prompt = parts.map(p => p.content).join('\n');
     let filteredHitCount = 0;
+    let hint = '';
     if (s.sensitiveFilterConfig.enabled) {
       const filtered = filterSensitiveWordsToBopomofo(prompt, s.sensitiveFilterConfig);
       prompt = filtered.text;
       filteredHitCount = filtered.hitCount;
-      if (filteredHitCount && s.sensitiveFilterConfig.injectHint)
-        prompt += '\n' + buildBopomofoFilterHint(s.sensitiveFilterConfig);
+      if (filteredHitCount && s.sensitiveFilterConfig.injectHint) {
+        hint = buildBopomofoFilterHint(s.sensitiveFilterConfig);
+        prompt += '\n' + hint;
+      }
     }
     const bytes = Buffer.byteLength(prompt);
     if (bytes <= limit) {
-      const told = history.length - summaries + summaryCounts.reduce((n, count) => n + count, 0);
+      const kept = history.length - summaries + summaryCounts.reduce((n, count) => n + count, 0);
       // Only floors that could have gone in count as truncated; hidden ones are reported apart.
-      return { prompt, parts, bytes, truncatedFloors: floors.length - told, hiddenFloors: total - floors.length,
+      return { prompt, parts: trace ? parts.map(({ role, content }) => ({ role, content })) : parts, bytes,
+        truncatedFloors: floors.length - kept, hiddenFloors: total - floors.length,
         matchedLore, presetName: preset?.name ?? null, ejsEvaluated: turn.evaluated(), filteredHitCount, paddingApplied: !!padding,
-        summarySource: summary };
+        summarySource: summary, ...(trace && { breakdown: explain(trace, parts, hint) }) };
     }
     if (!history.length && matchedLore.length)
       throw Error('本轮设定、命中世界书、输入与角色指令合计超过 256 KiB，请精简设定或停用部分词条。');

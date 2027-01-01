@@ -261,6 +261,8 @@ export interface PresetSlots {
 export interface CompilePresetOptions {
   /** Optional EJS template renderer executed before macro evaluation on every prompt block */
   ejsRender?: (raw: string) => string;
+  /** Told what each enabled entry rendered to, in preset order, without running anything again. */
+  onSlot?: (identifier: string, content: string, item: PresetPromptItem, afterHistory: boolean) => void;
 }
 
 export interface PositionedPromptBlock {
@@ -345,16 +347,20 @@ export function compilePreset(
   for (const item of preset.prompts) {
     if (!item.enabled || item.unused) continue;
     enabledCount += 1;
+    const seen = (content: string) => options.onSlot?.(item.identifier, content, item, afterChatHistory);
 
     if (item.marker) {
       if (item.identifier === 'chatHistory') {
+        seen('');
         afterChatHistory = true;
         continue;
       }
 
       const slotValue = resolveSlot(item.identifier, slots);
-      if (slotValue && slotValue.trim().length > 0) {
+      if (!slotValue?.trim()) seen('');
+      else {
         const renderedSlot = renderBlock(slotValue);
+        seen(renderedSlot);
         if (renderedSlot) {
           if (afterChatHistory) {
             trailingPostBlocks.push(renderedSlot);
@@ -367,10 +373,12 @@ export function compilePreset(
     }
 
     if (item.isSectionHeader) {
+      seen('');
       continue;
     }
 
     const rendered = renderBlock(item.content);
+    seen(rendered);
     if (!rendered) continue;
 
     if (item.injectionPosition === 1) {

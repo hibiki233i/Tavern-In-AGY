@@ -2991,11 +2991,13 @@ it('counts the reading hint itself when a filtered prompt is exactly at the byte
   const s = await call('story.configure', { id, revision, sensitiveFilterConfig: {
     enabled: true, injectHint: false, useBuiltInWords: false, customWordsText: '码头=港',
   } });
-  const base = await call('previewDetail', { ...s, input: '码头' });
+  // No role is written in front of the task, so the prompt has the whole limit to itself.
+  const alone = { writerRole: 'none' };
+  const base = await call('previewDetail', { ...s, ...alone, input: '码头' });
   const input = '码头' + 'a'.repeat(256 * 1024 - base.bytes);
-  expect(await call('previewDetail', { ...s, input })).toMatchObject({ bytes: 256 * 1024, truncatedFloors: 0 });
+  expect(await call('previewDetail', { ...s, ...alone, input })).toMatchObject({ bytes: 256 * 1024, truncatedFloors: 0 });
   const on = await call('story.configure', { id, revision: s.revision, sensitiveFilterConfig: { injectHint: true } });
-  const withHint = await call('previewDetail', { ...on, input });
+  const withHint = await call('previewDetail', { ...on, ...alone, input });
   expect(withHint.truncatedFloors).toBe(1);
   expect(withHint.prompt).toContain('[Bopomofo Reading Note]');
   expect(withHint.bytes).toBeLessThanOrEqual(256 * 1024);

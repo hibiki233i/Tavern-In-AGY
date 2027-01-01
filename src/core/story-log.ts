@@ -5,6 +5,7 @@ import type { ChatSlotSummary, MemoryPluginConfig, RegexScript, StoryTurn } from
 import { applyRegexScripts } from './regex-engine.js';
 import { renameWithRetry } from './storage.js';
 import { splitMvuNarrative } from './mvu-engine.js';
+import { estimateContextTokens } from './token-estimate.js';
 import {
   buildFallbackSummary,
   extractMemorySummary,
@@ -34,24 +35,7 @@ export function resolveStoryKey(cardId: string, slotId?: string): string {
   return `${base}__slot_${slotId}`;
 }
 
-export function estimateContextTokens(text: string): number {
-  if (!text) return 0;
-  let cjk = 0;
-  let other = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (
-      (code >= 0x4e00 && code <= 0x9fff) ||
-      (code >= 0x3000 && code <= 0x303f) ||
-      (code >= 0xff00 && code <= 0xffef)
-    ) {
-      cjk += 1;
-    } else {
-      other += 1;
-    }
-  }
-  return Math.ceil(cjk * 1.1 + other / 3.8);
-}
+export { estimateContextTokens };
 
 export interface ResumeBudgetOptions {
   /** Max estimated context tokens for resumed history (default: 150_000). */

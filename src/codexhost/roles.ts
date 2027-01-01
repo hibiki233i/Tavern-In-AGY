@@ -109,9 +109,11 @@ export function areManagedRolesInstalled(codexhostDir?: string) {
   return MANAGED_ROLE_SLUGS.every(slug => current(join(dir, slug + '.md'), managed[slug]));
 }
 
+const ROLE_HEADER = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
+
 function parseRole(file: string) {
   const source = readFileSync(file, 'utf8');
-  const header = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(source);
+  const header = ROLE_HEADER.exec(source);
   if (!header) return;
   const { name, description, harnessId, avatar, accentColor, model, thinkingOptionId } =
     parseYaml(header[1]) as Record<string, string>;
@@ -132,6 +134,16 @@ export function readRoleInstructions(slug: string, codexhostDir?: string): strin
     }
   } catch { /* Do not expose filesystem paths or YAML content in an RPC error. */ }
   throw Error('写手角色文件不存在或格式无效。');
+}
+
+/**
+ * What a dispatched turn will read for this role. Managed files are rewritten before every dispatch,
+ * so a preview gets their built-in text even while the file is missing or changed.
+ */
+export function dispatchRoleInstructions(slug: string, codexhostDir?: string): string {
+  if (!Object.hasOwn(managed, slug)) return readRoleInstructions(slug, codexhostDir);
+  const source = managed[slug as keyof typeof managed];
+  return source.slice(ROLE_HEADER.exec(source)![0].length).trim();
 }
 
 export function listWriterRoles(codexhostDir?: string) {

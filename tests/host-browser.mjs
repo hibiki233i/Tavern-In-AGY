@@ -47,11 +47,13 @@ async function jobReply(method, params) {
   if (method === 'bg.stop' && key === jobs.get(id)?.key) jobs.delete(id);
   return {...story,backgroundJob:jobs.get(id) ?? null};
 }
-const allowed = new Set(['image.open','export.chunk','export.abort','floor.selectCandidate','floors.page','card.favorite','card.page','card.replacePreview','card.replace','defaults.save','upload.begin','upload.chunk','upload.abort','story.importChat','story.branch','library','get','story.configure','floor.edit','floors.setHidden','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
+const allowed = new Set(['image.open','export.chunk','export.abort','floor.selectCandidate','floors.page','card.favorite','card.page','card.replacePreview','card.replace','defaults.save','upload.begin','upload.chunk','upload.abort','story.importChat','story.branch','library','get','story.configure','floor.edit','floors.setHidden','preview','previewDetail','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
 // A case that sets this runs planning and writing for real, with the external API pointed at this server.
 let live;
 // A case that sets this answers like a backend from before floors could be hidden.
 let beforeHiding = false;
+// A case that sets this answers like a backend from before the preview explained itself.
+let beforeBreakdown = false;
 const liveMethods = new Set(['start','sync','qrf.planStart','bg.sync','bg.stop','bg.discard','goals.save','goals.clear']);
 const server = createServer(async (req, res) => {
   if (req.headers.host === new URL(origin).host) {
@@ -89,6 +91,7 @@ const server = createServer(async (req, res) => {
         // An older backend sends no plotGoals at all.
         if (live?.oldBackend) value = JSON.parse(JSON.stringify(value, (key, item) => key === 'plotGoals' ? undefined : item));
         if (beforeHiding) value = JSON.parse(JSON.stringify(value, (key, item) => key === 'hiddenFloorCount' ? undefined : item));
+        if (beforeBreakdown && method === 'previewDetail') delete value.breakdown;
         return res.end(JSON.stringify({value}));
       } catch (error) { return res.end(JSON.stringify({error:error.message})); }
     }
@@ -109,6 +112,7 @@ beforeEach(async () => {
   calls.length = 0;
   live = undefined;
   beforeHiding = false;
+  beforeBreakdown = false;
   await restartBackend();
 });
 
@@ -1461,4 +1465,87 @@ test('an older backend shows no controls for hiding floors', async t => {
   await page.locator('[data-focus="ctx-history"]').waitFor({state:'attached'});
   assert.equal(await page.locator('[data-focus="hide-range"]').count(), 0);
   assert.equal(calls.filter(c => c.method === 'floors.setHidden').length, 0);
+});
+
+// Two floors hidden or out of the window, an entry with nowhere to go, and a preset with its own slots.
+async function explainedStory() {
+  // A writer that needs no director, so the composer is there. Nothing is ever sent.
+  await rpc['externalApi.save']({settings:{enabled:true,url:'https://models.example.org/v1',model:'shared-model'}});
+  const entry = (comment, extra = {}) => ({comment, content:'〔'+comment+'〕', keys:['船票'], ...extra});
+  const base = await rpc.create({json:JSON.stringify({data:{name:'渡口',first_mes:'开场', character_book:{entries:[
+    entry('船票'), entry('龙', {keys:['龙']}), entry('无名出口', {constant:true, extensions:{position:7}}),
+    entry('停用', {enabled:false}),
+  ]}}})});
+  const rows = [{chat_metadata:{}}];
+  for (let n=1;n<=6;n++) rows.push({is_user:true,mes:'行动'+n}, {mes:'第'+n+'话'});
+  const {story} = await rpc['story.importChat']({...base,jsonl:rows.map(row=>JSON.stringify(row)).join('\n')});
+  const {preset} = await rpc['preset.import']({name:'合成预设',json:JSON.stringify({prompts:[
+    {identifier:'main',name:'主提示',content:'<img src=x onerror=alert(1)>'+'长'.repeat(30)+'x'.repeat(300)},
+    {identifier:'worldInfoAfter',name:'世界书（后）',marker:true},
+    {identifier:'blank',name:'空条目',content:'{{// 无}}'},
+    {identifier:'chatHistory',name:'历史',marker:true},
+  ]})});
+  const configured = await rpc['story.configure']({id:story.id,revision:story.revision,presetId:preset.id,historyFloors:4});
+  return rpc['floors.setHidden']({id:story.id,revision:configured.revision,floors:'2',hidden:true});
+}
+async function openPreview(page) {
+  await page.locator('.ts-draft').fill('查看船票');
+  await page.locator('[data-focus="preview"]').click();
+  await page.locator('.ts-sheet .ts-prompt').first().waitFor({state:'attached'});
+}
+
+test('reader preview explains floors, lore and preset slots within a narrow sidebar', async t => {
+  const story = await explainedStory();
+  const {page} = await reader(t,story,true);
+  await page.setViewportSize({width:340,height:720});
+  await openPreview(page);
+  const sheet = page.locator('.ts-sheet');
+  assert.match(await sheet.locator('.ts-gauge').textContent(), /约 [\d,]+ tokens（估算）/);
+  assert.deepEqual(await sheet.locator('[data-part="history"] li').allTextContents(),
+    ['第 1 楼 · 全文', '第 2 楼 · 省略：已隐藏', '第 3–6 楼 · 全文']);
+  const lore = sheet.locator('[data-part="lore"]');
+  assert.deepEqual(await lore.locator('h3, h4').allTextContents(), ['世界书','命中了，但没有位置可放（1）','已送出（1）']);
+  assert.match(await lore.locator('[data-group="unplaced"]').textContent(), /无名出口.*没有填出口名称/);
+  assert.match(await lore.locator('[data-group="sent"]').textContent(), /船票.*关键词「船票」 · 角色定义后/);
+  assert.match(await lore.textContent(), /另有 1 条已停用。/);
+  assert.equal(await lore.locator('[data-group="missed"]').isVisible(), false);
+  // Folds open from the keyboard, and stay open when the reader redraws.
+  await lore.locator('[data-focus="explain-missed"]').focus();
+  await page.keyboard.press('Enter');
+  await lore.locator('[data-group="missed"]').waitFor();
+  assert.match(await lore.locator('[data-group="missed"]').textContent(), /龙.*关键词没出现/);
+  await sheet.locator('[data-focus="explain-tokens"]').click();
+  await sheet.getByText('末尾规则',{exact:true}).waitFor();
+  await sheet.locator('[data-focus="explain-slots"]').focus();
+  await page.keyboard.press('Enter');
+  assert.match(await sheet.textContent(), /空条目系统 · 正文前 · 为空，未送出/);
+  await sheet.locator('[data-focus="explain-slot-0"]').focus();
+  await page.keyboard.press('Space');
+  const slot = sheet.locator('details details[open] pre');
+  await slot.waitFor();
+  assert.match(await slot.textContent(), /^<img src=x onerror=alert\(1\)>长长/);
+  assert.equal(await sheet.locator('img').count(), 0);
+  await page.setViewportSize({width:340,height:700});
+  assert.equal(await lore.locator('[data-group="missed"]').isVisible(), true);
+  assert.equal(await sheet.evaluate(el => el.scrollWidth <= el.clientWidth &&
+    [...el.querySelectorAll('*')].every(x => x.getBoundingClientRect().right <= innerWidth + 1)), true);
+  await page.keyboard.press('Escape');
+  await sheet.waitFor({state:'hidden'});
+});
+
+test('an older backend keeps the plain context preview', async t => {
+  const story = await explainedStory();
+  beforeBreakdown = true;
+  const {page} = await reader(t,story,true);
+  await openPreview(page);
+  const sheet = page.locator('.ts-sheet');
+  await sheet.getByText('这一轮命中世界书 2 条').waitFor();
+  assert.equal(await sheet.locator('[data-part], details').count(), 0);
+  assert.doesNotMatch(await sheet.textContent(), /tokens|估算/);
+  // Closing and opening again builds the sheet anew.
+  await sheet.locator('[data-focus="sheet-close"]').click();
+  await sheet.waitFor({state:'hidden'});
+  beforeBreakdown = false;
+  await openPreview(page);
+  await sheet.locator('[data-part="history"]').waitFor();
 });

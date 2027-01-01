@@ -32,6 +32,7 @@ import { applyMvuUpdates, findMvuBlocks } from '../core/mvu-engine.js';
 import { parsePresetJson } from '../core/preset-parser.js';
 import { parseRegexImportJson } from '../core/regex-parser.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
+import { addSegment, withoutSlotTexts } from './breakdown.js';
 import { initialVariables, templateBooks } from './prompt-template.js';
 import { composePrompt, planningContext, promptFromParts, ensureHostEjsLoaded, hasEjsInStory, macroContext, displayTemplates, renderDisplayText, renderPlayerInput, renderOpening, resolveInitState,
   isHostEjsLoaded, renderHostEjs, VIEW_LIMIT, viewError, type SummarySource } from './composer.js';
@@ -46,7 +47,7 @@ import { armRequest, axFailure, GEMINI_FILES, GEMINI_MESSAGE_RESERVE, GEMINI_REQ
 import { applyMessageOp, chatParts, chatVariablesFrom, generationTask, helperAccessOf, imageHostsOf, loreEntryFrom, messageRefs,
   plainVariables, presetPromptFrom, protectedChat, storeLibraryVariables, type ChatPart, type MessageOp } from './helper-host.js';
 import { areManagedRolesInstalled, DEFAULT_DIRECTOR, DIRECTOR_SETUP, ensureManagedRoles, listWriterRoles,
-  readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
+  dispatchRoleInstructions, readRoleInstructions, ROLE_SLUG, SUBAGENT_TIERS } from './roles.js';
 
 export const HOST_VERSION = '0.14.0';
 function hostVersions() {
@@ -281,6 +282,11 @@ function writerConfig(config: WriterConfig): WriterConfig {
   const model = option(config.model, '模型'), thinking = option(config.thinking, '思考档位');
   return { ...(model && { model }), ...(thinking && { thinking }) };
 }
+// The built-in writer role asks for its own summary, so when the table or the preset asks instead,
+// Host writes the role into the task itself, without that request.
+const inlinesRole = (writerRole: string, source: SummarySource) =>
+  writerRole === 'story-writer' && (source === 'table' || source === 'preset');
+
 function writerSlug(value: string) {
   if (typeof value !== 'string' || !ROLE_SLUG.test(value)) throw Error('写手角色无效。');
   return value;
@@ -2295,10 +2301,38 @@ export class Studio {
     const { filename, text } = this.exportFile(this.get(p), p.format ?? 'archive');
     return this.downloads.begin(text, filename);
   }
-  preview(p:Selection) { return this.previewDetail(p).prompt; }
+  preview(p:Selection) { return this.previewPrompt(p).composed.prompt; }
+  // The prompt a send would make, plus what became of each floor, lore entry and preset entry.
   previewDetail(p:Selection) {
+    const { s, composed } = this.previewPrompt(p, true);
+    const breakdown = composed.breakdown!;
+    const role = this.inlineRole(s, p, composed.summarySource);
+    if (role) addSegment(breakdown.tokens, 'role', role);
+    // Over the IPC limit the texts go and the numbers stay.
+    const fits = (value: unknown) => jsonBytes(value) < IPC_LIMIT;
+    if (fits(composed)) return composed;
+    const lean = { ...composed, breakdown: withoutSlotTexts(breakdown) };
+    if (fits(lean)) return lean;
+    const { parts: _parts, ...rest } = lean;
+    if (fits(rest)) return { ...rest, parts: [] as typeof composed.parts };
+    const { breakdown: _breakdown, ...bare } = composed;
+    return bare;
+  }
+  private previewPrompt(p: Selection, explain = false) {
     const s = this.idle(p);
-    return composePrompt(s, p.input, this.data, { ...this.memory(s, p.input), ...this.writerBudget(s, p) });
+    return { s, composed: composePrompt(s, p.input, this.data,
+      { ...this.memory(s, p.input), ...this.writerBudget(s, p), explain }) };
+  }
+  // The role text a send would write in front of the prompt. Dispatch reports a bad role itself.
+  private inlineRole(s: Story, p: Dispatch, source: SummarySource) {
+    const inline = p.harness === GEMINI_APP || p.harness === EXTERNAL_API;
+    if (!inline && !(p.dispatchMode === 'director' || (!p.thread && s.dispatchMode === 'director'))) return '';
+    try {
+      const writerRole = writerSlug(p.writerRole ?? s.writerRole ?? 'story-writer');
+      if (!inline && (p.directorMode ?? s.directorMode ?? 'thread') !== 'subagent' &&
+          !inlinesRole(writerRole, source)) return '';
+      return this.writerInstructions(writerRole, source);
+    } catch { return ''; }
   }
   // A director's writer starts fresh every turn, so its history fills what the task file allows, less
   // the role instructions that may be written in front of it. A bound thread keeps the short window.
@@ -2310,7 +2344,7 @@ export class Studio {
     const writerRole = p.writerRole ?? s.writerRole ?? 'story-writer';
     let reserve = gemini ? GEMINI_MESSAGE_RESERVE : 0;
     if (inline || writerRole === 'story-writer') {
-      try { reserve += Buffer.byteLength(readRoleInstructions(writerRole, this.codexhostDir)) + 2; }
+      try { reserve += Buffer.byteLength(dispatchRoleInstructions(writerRole, this.codexhostDir)) + 2; }
       catch { /* The dispatch reports a missing role itself, where it needs one. */ }
     }
     return { fillHistory: true, byteLimit: REPLY_LIMIT - reserve };
@@ -2351,8 +2385,8 @@ export class Studio {
   // The managed writer's static rule would ask for a second summary beside the table's or the preset's.
   // A custom role is the user's own text and stays as written.
   private writerInstructions(writerRole: string, source: SummarySource) {
-    const instructions = readRoleInstructions(writerRole, this.codexhostDir);
-    return writerRole === 'story-writer' && (source === 'table' || source === 'preset')
+    const instructions = dispatchRoleInstructions(writerRole, this.codexhostDir);
+    return inlinesRole(writerRole, source)
       ? instructions.replace('、<memory_summary>本楼摘要</memory_summary>', '') : instructions;
   }
   /** The turn's request as role-tagged parts, before it is sent: what a request hook may rewrite. */
@@ -2515,7 +2549,7 @@ export class Studio {
     const { prompt, matchedLore, summarySource } = await this.composeTurn(s, input, mode === 'regenerate',
       this.writerBudget(s, p), p.promptParts);
     // Thread delegation would apply the managed role as written, static summary rule included, so inline it.
-    const inlineWriter = (summarySource === 'table' || summarySource === 'preset') && writerRole === 'story-writer';
+    const inlineWriter = inlinesRole(writerRole, summarySource);
     const instructions = tier || inlineWriter ? this.writerInstructions(writerRole, summarySource) : '';
     const task = instructions ? instructions + '\n\n' + prompt : prompt;
     if (Buffer.byteLength(task) > REPLY_LIMIT) throw Error('角色指令与本轮任务合计超过 256 KiB，请精简。');

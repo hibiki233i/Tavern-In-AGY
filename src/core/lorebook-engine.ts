@@ -235,12 +235,34 @@ export interface LorebookScanOptions {
    * `world_info_match_whole_words` (on in its default settings). Defaults to off.
    */
   matchWholeWords?: boolean;
+  /** Diagnostics for a preview: told once about every entry after the scan, which it does not change. */
+  onEntry?: (note: LorebookScanNote) => void;
 }
 
 export interface TriggeredLorebookEntry {
   bookId: string;
   entryKey: string;
   entry: LorebookEntry;
+}
+
+/** How an entry was triggered (`via`), or why it was not (`skipped`). */
+export type LorebookScanNote = TriggeredLorebookEntry & {
+  via?: 'constant' | 'keyword' | 'recursion';
+  keyword?: string;
+  skipped?: 'disabled' | 'empty' | 'noKeys' | 'keys' | 'secondary' | 'wholeWords' | 'delayed' | 'duplicate'
+    | 'budget' | 'cooldown';
+};
+
+// `haystack` is the most this entry was ever matched against.
+function missReason(entry: LorebookEntry, haystack: string, defaultWholeWords: boolean): LorebookScanNote['skipped'] {
+  if (!entry.keys.length) return 'noKeys';
+  // It matches, so all it lacked was a recursion round.
+  if (entry.delayUntilRecursion && matchesEntry(haystack, entry, defaultWholeWords)) return 'delayed';
+  const wholeWords = entry.matchWholeWords ?? defaultWholeWords;
+  if (wholeWords && matchesEntry(haystack, { ...entry, matchWholeWords: false }, false) &&
+      !matchesEntry(haystack, entry, defaultWholeWords)) return 'wholeWords';
+  return entry.keys.some((k) => matchesKeyword(haystack, k, Boolean(entry.caseSensitive), wholeWords))
+    ? 'secondary' : 'keys';
 }
 
 export interface LorebookScanResult {
@@ -272,6 +294,8 @@ export function scanLorebooks(
   const maxScanDepth = Math.max(1, ...lorebooks.map((b) => b.scanDepth || 4));
   const baseScanBuffer = options.recentMessages.slice(-maxScanDepth).join('\n');
   let recursionBuffer = '';
+  let scannedRecursion = '';
+  const found = options.onEntry && new Map<LorebookEntry, Pick<LorebookScanNote, 'via' | 'keyword' | 'skipped'>>();
 
   // Collect constants first
   for (const book of lorebooks) {
@@ -283,6 +307,7 @@ export function scanLorebooks(
           entryKey: `${book.id}:${entry.uid}`,
           entry,
         };
+        found?.set(entry, { via: 'constant' });
         if (entry.position === 'before_char') {
           constantBefore.push(item);
         } else {
@@ -298,6 +323,7 @@ export function scanLorebooks(
   for (let step = 0; step < maxSteps; step++) {
     let addedInStep = false;
     let recursionAdditions = '';
+    if (step > 0) scannedRecursion = recursionBuffer;
 
     for (const book of lorebooks) {
       if (step > 0 && !book.recursiveScanning) continue;
@@ -319,6 +345,8 @@ export function scanLorebooks(
         if (matchesEntry(haystack, entry, options.matchWholeWords ?? false)) {
           candidateKeys.add(entryKey);
           candidates.push({ bookId: book.id, entryKey, entry });
+          found?.set(entry, { via: step ? 'recursion' : 'keyword', keyword: entry.keys.find((k) => matchesKeyword(
+            haystack, k, Boolean(entry.caseSensitive), entry.matchWholeWords ?? options.matchWholeWords ?? false)) });
           addedInStep = true;
           if (!entry.preventRecursion) {
             recursionAdditions += '\n' + entry.content;
@@ -353,19 +381,40 @@ export function scanLorebooks(
       options.currentTurn - lastTurn < options.cooldownTurns
     ) {
       skippedByCooldown.push(item.entryKey);
+      found?.set(item.entry, { skipped: 'cooldown' });
       continue;
     }
 
     const cost = estimateTokens(item.entry.content);
-    if (isTable(item.bookId)) {
-      if (usedTableDbTokens > 0 && usedTableDbTokens + cost > tableDbBudget) continue;
-      usedTableDbTokens += cost;
-    } else {
-      if (options.tokenBudgetOverride !== undefined && usedStandardTokens > 0 &&
-          usedStandardTokens + cost > options.tokenBudgetOverride) continue;
-      usedStandardTokens += cost;
+    const table = isTable(item.bookId);
+    if (table ? usedTableDbTokens > 0 && usedTableDbTokens + cost > tableDbBudget
+      : options.tokenBudgetOverride !== undefined && usedStandardTokens > 0 &&
+        usedStandardTokens + cost > options.tokenBudgetOverride) {
+      found?.set(item.entry, { skipped: 'budget' });
+      continue;
     }
+    if (table) usedTableDbTokens += cost;
+    else usedStandardTokens += cost;
     triggered.push(item);
+  }
+
+  if (found) {
+    for (const book of lorebooks) {
+      for (const entry of book.entries) {
+        const entryKey = `${book.id}:${entry.uid}`;
+        let outcome = found.get(entry);
+        if (!outcome) {
+          const recent = entry.scanDepth && entry.scanDepth > 0
+            ? options.recentMessages.slice(-entry.scanDepth).join('\n') : baseScanBuffer;
+          const skipped = !entry.enabled ? 'disabled' : !entry.content.trim() ? 'empty'
+            : candidateKeys.has(entryKey) ? 'duplicate'
+              : missReason(entry, book.recursiveScanning && !entry.excludeRecursion ? recent + scannedRecursion : recent,
+                options.matchWholeWords ?? false);
+          outcome = { skipped };
+        }
+        options.onEntry!({ bookId: book.id, entryKey, entry, ...outcome });
+      }
+    }
   }
 
   return {
