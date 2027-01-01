@@ -48,8 +48,23 @@ async function jobReply(method, params) {
   return {...story,backgroundJob:jobs.get(id) ?? null};
 }
 const allowed = new Set(['image.open','export.chunk','export.abort','floor.selectCandidate','floors.page','card.favorite','card.page','card.replacePreview','card.replace','defaults.save','upload.begin','upload.chunk','upload.abort','story.importChat','story.branch','library','get','story.configure','floor.edit','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
+// A case that sets this runs planning and writing for real, with the external API pointed at this server.
+let live;
+const liveMethods = new Set(['start','sync','qrf.planStart','bg.sync','bg.stop','bg.discard','goals.save','goals.clear']);
 const server = createServer(async (req, res) => {
   if (req.headers.host === new URL(origin).host) {
+    if (req.url.startsWith('/v1/') && req.method === 'POST' && live) {
+      let body = '';
+      req.setEncoding('utf8');
+      for await (const chunk of req) body += chunk;
+      const {messages} = JSON.parse(body);
+      const kind = /跨轮目标模式|Plot Planner/.test(messages[0].content) ? 'plan' : 'write';
+      live.requests.push({kind, text: messages.map(m => m.content).join('\n')});
+      const reply = live.reply(kind, live.requests.filter(r => r.kind === kind).length);
+      if (reply === null) return; // never answers
+      res.writeHead(reply.status ?? 200, {'Content-Type':'application/json'});
+      return res.end(JSON.stringify({choices:[{message:{content:reply.text ?? ''}}]}));
+    }
     if (req.url === '/' || req.url === '/?sidebar') return res.end(html);
     if (['/page.mjs','/web.mjs','/reader.css'].includes(req.url)) {
       res.setHeader('Content-Type', req.url.endsWith('css') ? 'text/css' : 'text/javascript');
@@ -65,10 +80,13 @@ const server = createServer(async (req, res) => {
         calls.push({method,params});
         if (method === 'available') return res.end('{"value":[]}');
         if (method === 'catalog') return res.end('{"value":{"harnesses":[]}}');
-        if (['helper.generate','bg.stop','bg.sync'].includes(method))
+        if (!live && ['helper.generate','bg.stop','bg.sync'].includes(method))
           return res.end(JSON.stringify({value:await jobReply(method,params)}));
-        if (!allowed.has(method)) throw Error('Blocked RPC ' + method);
-        return res.end(JSON.stringify({value:await rpc[method](params)}));
+        if (!allowed.has(method) && !(live && liveMethods.has(method))) throw Error('Blocked RPC ' + method);
+        let value = await rpc[method](params);
+        // An older backend sends no plotGoals at all.
+        if (live?.oldBackend) value = JSON.parse(JSON.stringify(value, (key, item) => key === 'plotGoals' ? undefined : item));
+        return res.end(JSON.stringify({value}));
       } catch (error) { return res.end(JSON.stringify({error:error.message})); }
     }
   }
@@ -86,6 +104,7 @@ beforeEach(async () => {
   dataDir = process.env.CODEXHOST_DATA_DIR = mkdtempSync(join(dir,'story-'));
   jobs.clear();
   calls.length = 0;
+  live = undefined;
   await restartBackend();
 });
 
@@ -1214,4 +1233,123 @@ test('reader positioning keeps the old floor in view when a redraft starts and f
   assert.ok(Math.abs((await readerGeometry(page)).top-340)<5);
   await page.getByText('新候选首行',{exact:true}).waitFor({state:'attached'});
   assert.ok(Math.abs((await readerGeometry(page)).top-340)<5);
+});
+
+const PLAN = '<director>\n长期目标: 查清渡口旧案\n中期目标: 拿到账本\n短期目标: 让船夫开口\n下一步: 船夫点灯\n本轮推进: 船夫试探来客\n</director>';
+async function goalStory(reply, goals = {}) {
+  live = {requests: [], reply: reply ?? ((kind, n) => ({text: kind === 'plan' ? PLAN : `新写的第${n}段。`}))};
+  await rpc['externalApi.save']({settings:{enabled:true,url:origin+'/v1',model:'test-model'}});
+  const story = await rpc.create({json:JSON.stringify({data:{name:'渡口',first_mes:'hi'}})});
+  return rpc['story.configure']({id:story.id,revision:story.revision,backgroundExecutor:'external_api',
+    plotPlannerConfig:{enabled:true},plotGoalsConfig:{enabled:true,...goals}});
+}
+const kinds = () => live.requests.map(r => r.kind);
+const slow = {timeout: 20000};
+async function dock(t, story) {
+  const {page} = await reader(t,story);
+  const send = page.getByRole('button',{name:'交给 外部 API 续写',exact:true});
+  const draft = page.locator('.ts-draft');
+  await send.waitFor();
+  const act = async text => { await draft.fill(text); await send.click(); };
+  const wrote = text => page.getByText(text,{exact:true}).waitFor(slow);
+  const note = text => page.locator('.ts-qrf-note').filter({hasText:text}).waitFor(slow);
+  return {page,send,draft,act,wrote,note};
+}
+
+test('goal mode plans on its own only when due, then writes straight from the ledger', async t => {
+  const r = await dock(t, await goalStory());
+  await r.note('发送前先规划细纲');
+  await r.act('查看船票');
+  await r.wrote('新写的第1段。');
+  assert.deepEqual(kinds(), ['plan','write']);
+  assert.match(live.requests[1].text, /【剧情目标】[\s\S]*短期目标: 让船夫开口[\s\S]*【本轮剧情细纲（QRF）】/);
+  await r.note('目标还没到期，发送后直接续写');
+  assert.equal(await r.send.getAttribute('title'), '⌘/Ctrl + Enter');
+  await r.act('登上渡船');
+  await r.wrote('新写的第2段。');
+  assert.deepEqual(kinds(), ['plan','write','write']);
+  assert.match(live.requests[2].text, /【剧情目标】/);
+  assert.doesNotMatch(live.requests[2].text, /【本轮剧情细纲/);
+  assert.equal(calls.filter(c => c.method === 'qrf.planStart').length, 1);
+});
+
+for (const [name, reply, giveUp] of [
+  ['fails', (kind, n) => kind === 'plan' ? {status:500} : {text:`新写的第${n}段。`}, async () => {}],
+  ['is stopped', (kind, n) => kind === 'plan' ? null : {text:`新写的第${n}段。`},
+    async page => page.locator('[data-focus="bg-stop"]').click()],
+]) test(`after a goal plan ${name} the next send writes without planning again`, async t => {
+  const r = await dock(t, await goalStory(reply));
+  await r.act('查看船票');
+  await giveUp(r.page);
+  await r.page.locator('.ts-notice').filter({hasText:'规划没有完成，再点发送会直接续写。'}).waitFor(slow);
+  assert.equal(await r.draft.inputValue(), '查看船票');
+  await r.note('目标还没到期，发送后直接续写');
+  await r.send.click();
+  await r.wrote('新写的第1段。');
+  assert.deepEqual(kinds(), ['plan','write']);
+  assert.equal(calls.filter(c => c.method === 'qrf.planStart').length, 1);
+});
+
+test('goals are edited and cleared in a narrow sidebar without an IME keystroke saving anything', async t => {
+  const story = await goalStory();
+  const {page} = await reader(t,story,true);
+  await page.setViewportSize({width:340,height:720});
+  const desk = async () => {
+    await page.locator('[data-focus="desk-open"]').click();
+    await page.getByRole('tab',{name:'规划与分析'}).click();
+  };
+  const saved = method => page.waitForResponse(res=>res.url()===origin+'/rpc' && res.request().postDataJSON().method===method);
+  const field = key => page.locator(`[data-focus="goal-${key}"]`);
+  await desk();
+  assert.equal(await page.locator('[data-focus="goals-enabled"]').isChecked(), true);
+  await page.getByText('还没有目标，下次发送时先规划。').waitFor();
+  assert.equal(await page.locator('[data-focus="goals-save"]').isDisabled(), true);
+  assert.equal(await page.locator('[data-focus="goals-clear"]').isDisabled(), true);
+  await field('long').fill('查清渡口旧案');
+  await field('short').dispatchEvent('compositionstart');
+  await field('short').fill('让船夫开口');
+  await field('short').dispatchEvent('keydown', {key:'Enter', isComposing:true});
+  assert.equal(calls.filter(c => c.method === 'goals.save').length, 0);
+  await field('short').dispatchEvent('compositionend');
+  let done = saved('goals.save');
+  await page.locator('[data-focus="goals-save"]').click();
+  await done;
+  await page.getByText('设定于开场时（手动编辑）。').waitFor();
+  await page.getByText('下次刷新：写完第 5 楼后。').waitFor();
+  const interval = page.locator('[data-focus="goals-minInterval"]');
+  await interval.fill('8');
+  await interval.dispatchEvent('keydown', {key:'Enter', isComposing:true});
+  assert.equal(calls.filter(c => c.method === 'story.configure').length, 0);
+  await interval.fill('61');
+  assert.equal(await page.locator('[data-focus="goals-config-save"]').isDisabled(), true);
+  await interval.fill('8');
+  done = saved('story.configure');
+  await interval.press('Enter');
+  await done;
+  assert.deepEqual(calls.filter(c => c.method === 'story.configure').at(-1).params.plotGoalsConfig, {minInterval:8});
+  assert.equal(await page.locator('.ts-desk').evaluate(el =>
+    [el, ...el.querySelectorAll('*')].every(x => x.getBoundingClientRect().right <= innerWidth + 1)), true);
+  await restartBackend();
+  await page.reload();
+  await desk();
+  assert.equal(await field('long').inputValue(), '查清渡口旧案');
+  assert.equal(await field('short').inputValue(), '让船夫开口');
+  assert.equal(await interval.inputValue(), '8');
+  done = saved('goals.clear');
+  await page.locator('[data-focus="goals-clear"]').click();
+  await done;
+  await page.getByText('还没有目标，下次发送时先规划。').waitFor();
+  assert.equal(await field('long').inputValue(), '');
+});
+
+test('an older backend shows no goal controls and plans before every turn', async t => {
+  const story = await goalStory();
+  live.oldBackend = true;
+  const r = await dock(t, story);
+  await r.note('发送前先规划细纲');
+  await r.page.locator('[data-focus="desk-open"]').click();
+  await r.page.getByRole('tab',{name:'规划与分析'}).click();
+  await r.page.locator('[data-focus="qrf-enabled"]').waitFor();
+  assert.equal(await r.page.locator('[data-focus="goals-enabled"]').count(), 0);
+  assert.equal(await r.page.getByText('跨轮目标').count(), 0);
 });

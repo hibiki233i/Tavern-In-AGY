@@ -599,6 +599,17 @@ const planOf = (story) => {
   const plan = story?.pendingPlotPlan;
   return isPlainObject(plan) && typeof plan.planText === 'string' && plan.planText.trim() ? plan : null;
 };
+// QRF goal mode. A backend without it sends no plotGoals, so none of it shows.
+const goalsOf = (story) => (isPlainObject(story?.plotGoals?.config) ? story.plotGoals : null);
+const goalsOn = (story) => goalsOf(story)?.config.enabled === true && qrfConfigOf(story).enabled;
+// Not due yet, or already tried for these floors: the next send writes without planning.
+const directNext = (story) => goalsOn(story) && story.plotGoals.due !== true;
+const GOALS_RETRY = '规划没有完成，再点发送会直接续写。';
+const GOAL_FIELDS = [['long', '长期目标'], ['mid', '中期目标'], ['short', '短期目标'], ['next', '下一步']];
+const GOAL_KNOBS = [
+  { key: 'minInterval', label: '最小刷新间隔（楼）', min: 1, max: 60 },
+  { key: 'stallFloors', label: '停滞提醒楼数（0 为关闭）', min: 0, max: 200 },
+];
 const planCodes = (plan) => list(plan?.recalledCodes).map((code) => String(code ?? '').trim()).filter(Boolean);
 const dueOf = (story) => objOf(story?.dueBackground);
 
@@ -1596,6 +1607,8 @@ export function mount(container, api, context) {
       intel: null, // { id, data, loading, error, open: Set, snapshot, logOpen } 规划与分析 archive
       tdbCfg: null, // { id, base, values } TableDB knobs being edited
       qrfCfg: null, // { id, base, values } plot planner settings being edited
+      goalsCfg: null, // { id, base, values } goal mode settings being edited
+      goalsEdit: null, // { id, base, values } the goals themselves being edited
       // Stage eight. One editor form of each kind at a time; each keeps its draft until saved or cancelled.
       filterCfg: null, // { id, base, values } 注音过滤 settings being edited
       padCfg: null, // { id, base, values } 前置校准语料 settings being edited
@@ -2675,8 +2688,13 @@ export function mount(container, api, context) {
       applyView(view, seq);
     } catch (error) {
       if (disposed || state.story?.id !== before.id) return;
-      state.bgError = errorText(error);
-      announce(state.bgError);
+      const released = job.kind === 'qrf_plan' && goalsOn(before)
+        && await planReleased(before.id, job.key, errorText(error));
+      if (disposed || state.story?.id !== before.id) return;
+      if (!released) {
+        state.bgError = errorText(error);
+        announce(state.bgError);
+      }
       changed = true;
     } finally {
       completedNote = null;
@@ -2684,6 +2702,21 @@ export function mount(container, api, context) {
     }
     if (changed) render();
     scheduleBgPoll();
+  }
+
+  // Goal mode: a failed plan usually lets its job go. Reading the story tells whether it did, so the
+  // reader can offer to write without a plan instead of asking to read again.
+  async function planReleased(id, key, reason) {
+    try {
+      const { view: result, seq } = await call('get', { id });
+      const view = viewIn(result);
+      if (disposed || state.story?.id !== id || view?.id !== id || jobOf(view)?.key === key) return false;
+      completedNote = { kind: 'qrf_plan', ok: false, error: reason };
+      applyView(view, seq);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function retryBackground() {
@@ -2725,7 +2758,8 @@ export function mount(container, api, context) {
         if (!ours) {
           tone = failed || (auto && !job.stopping) ? 'error' : 'info';
           const why = str(completed?.error) || str(completed?.summary);
-          const keep = auto ? '你的行动还留在输入框里，可以重新发送，或在「规划与分析」里关闭 QRF 后直接续写。' : '';
+          const keep = !auto ? '' : directNext(view) ? `你的行动还留在输入框里。${GOALS_RETRY}`
+            : '你的行动还留在输入框里，可以重新发送，或在「规划与分析」里关闭 QRF 后直接续写。';
           text = job.stopping && !completed ? `已停止剧情细纲规划。${keep}` : `剧情细纲没有生成${why ? `：${why}` : '。'}${keep}`;
         }
       }
@@ -4061,8 +4095,9 @@ export function mount(container, api, context) {
     const hand = currentHand();
     const text = draftBox.value.trim();
     if (!story || sendHeld(story) || !text || !canDispatch(story, hand)) return;
-    // QRF: an action without a matching plan is planned first, then sent on its own.
-    if (qrfOn(story) && !planFits(story, text)) return planFirst(story, text, true);
+    // QRF: an action without a matching plan is planned first, then sent on its own. In goal mode
+    // only while the goals are due.
+    if (qrfOn(story) && !directNext(story) && !planFits(story, text)) return planFirst(story, text, true);
     return startTurn(story, hand, text);
   }
 
@@ -4070,7 +4105,7 @@ export function mount(container, api, context) {
   function startTurn(story, hand, text) {
     const floor = lastIndex(story) + 1;
     const directed = isDirectorMode(story);
-    const planned = directed && planOf(story) ? '，带着本轮细纲' : '';
+    const planned = directed && planOf(story) && (!goalsOn(story) || planFits(story, text)) ? '，带着本轮细纲' : '';
     return act(async () => {
       const plain = turnParams(story, hand, { input: text });
       const params = await hookedParams(story, plain, false);
@@ -4106,6 +4141,7 @@ export function mount(container, api, context) {
     if (thenSend) state.autoSend = { storyId: story.id, input: text };
     state.qrfAsk = { storyId: story.id, input: text };
     let sendNow = false;
+    let refused = false;
     return act(async () => {
       try {
         const { view: result, seq } = await call('qrf.planStart', { id: story.id, revision: story.revision, input: text });
@@ -4133,9 +4169,16 @@ export function mount(container, api, context) {
       } catch (error) {
         state.autoSend = null;
         state.qrfAsk = null;
+        refused = thenSend;
         throw error;
       }
     }, { refresh: true }).then(() => {
+      // The attempt is on record even when the call was refused: say what the next send does.
+      if (refused && !disposed && state.story?.id === story.id && directNext(state.story) && state.notice) {
+        state.notice = { ...state.notice, text: `${state.notice.text} ${GOALS_RETRY}` };
+        announce(state.notice.text);
+        render();
+      }
       if (!sendNow || disposed) return;
       state.autoSend = null;
       const now = state.story;
@@ -4194,7 +4237,7 @@ export function mount(container, api, context) {
       const view = viewIn(result);
       if (view) applyView(view, seq);
       state.qrfFor.delete(story.id);
-      const text = qrfOn(state.story) ? '已清除本轮细纲，下次发送前会重新规划。' : '已清除本轮细纲。';
+      const text = qrfOn(state.story) && !directNext(state.story) ? '已清除本轮细纲，下次发送前会重新规划。' : '已清除本轮细纲。';
       if (scope === 'desk') say(text);
       else info(text);
       focusNext = scope === 'desk' ? 'qrf-enabled' : 'draft';
@@ -4220,8 +4263,10 @@ export function mount(container, api, context) {
       }
       const verb = how === 'stop' ? '已停止' : '已放弃';
       const still = jobOf(state.story)?.key === job.key;
+      const keep = !auto ? '' : directNext(state.story) ? `你的行动还留在输入框里。${GOALS_RETRY}`
+        : '你的行动还留在输入框里，可以重新发送，或关闭 QRF 后直接续写。';
       info(still ? `正在停止${jobInfo(job).name}，结果尚未确认。可以稍后重试，或直接放弃。`
-        : `${verb}${jobInfo(job).name}。${auto ? '你的行动还留在输入框里，可以重新发送，或关闭 QRF 后直接续写。' : ''}`);
+        : `${verb}${jobInfo(job).name}。${keep}`);
       focusNext = still ? `bg-${how}` : 'draft';
     }, { refresh: true }).finally(() => { endingJob = null; });
   }
@@ -5843,7 +5888,8 @@ export function mount(container, api, context) {
     if (!story || held(story) || state.busy) return;
     focusNext = 'qrf-enabled';
     configure({ plotPlannerConfig: { enabled: on } }, on
-      ? '剧情规划已启用：每轮续写前，导演会先写一份细纲。'
+      ? goalsOf(story)?.config.enabled ? '剧情规划已启用：剧情目标到期时，续写前先写一份细纲。'
+        : '剧情规划已启用：每轮续写前，导演会先写一份细纲。'
       : '剧情规划已关闭：发送后直接续写，不再先写细纲。');
   }
 
@@ -5869,6 +5915,123 @@ export function mount(container, api, context) {
     }
     focusNext = 'qrf-save';
     configure({ plotPlannerConfig: patch }, '规划设定已保存，从下一轮起生效。');
+  }
+
+  // ----- QRF goal mode: its settings, and the goals the next turn would read
+
+  function toggleGoals(story, on) {
+    if (held(story) || state.busy) return;
+    story.plotGoals = { ...story.plotGoals, config: { ...story.plotGoals.config, enabled: on } };
+    focusNext = 'goals-enabled';
+    configure({ plotGoalsConfig: { enabled: on } }, on
+      ? '跨轮目标已开启：目标到期时才规划，其余轮次带着目标直接续写。'
+      : '跨轮目标已关闭：每轮续写前照旧先写细纲，记下的目标会保留。');
+  }
+
+  function saveGoalsConfig() {
+    const story = state.story;
+    const draft = state.desk.goalsCfg;
+    if (!story || !draft || draft.id !== story.id || held(story) || state.busy || !draftDirty(draft)
+      || GOAL_KNOBS.some((knob) => !inRange(draft.values[knob.key], knob.min, knob.max))) return;
+    const patch = {};
+    for (const key of Object.keys(draft.base)) {
+      if (draft.values[key] !== draft.base[key]) patch[key] = Number(draft.values[key]);
+    }
+    focusNext = 'goals-config-save';
+    configure({ plotGoalsConfig: patch }, '跨轮目标设定已保存。');
+  }
+
+  function writeGoals(method, params, message, focus) {
+    const story = state.story;
+    if (!story || held(story) || state.busy) return;
+    focusNext = focus;
+    void act(async () => {
+      const { view: result, seq } = await call(method, { id: story.id, revision: story.revision, ...params });
+      const view = viewIn(result);
+      state.desk.goalsEdit = null;
+      if (view) applyView(view, seq);
+      say(message);
+    }, { refresh: true, scope: 'desk' });
+  }
+
+  function goalsRows(story) {
+    const { config } = story.plotGoals;
+    const toggle = h('div', { class: 'ts-entries' }, toggleRow({
+      focus: 'goals-enabled', checked: config.enabled, title: '跨轮目标',
+      meta: '把长期、中期、短期目标带到之后的轮次，到期时才重新规划。',
+      onchange: (on) => toggleGoals(story, on),
+    }));
+    return config.enabled ? [toggle, goalSettings(story), goalLedger(story)] : [toggle];
+  }
+
+  function goalSettings(story) {
+    const { config } = story.plotGoals;
+    const draft = syncDraft('goalsCfg', story.id,
+      { minInterval: String(config.minInterval), stallFloors: String(config.stallFloors) });
+    const status = h('span', { class: 'ts-size is-over' });
+    const save = h('button', {
+      class: 'ts-ghost', type: 'button', 'data-focus': 'goals-config-save', onclick: saveGoalsConfig, text: '保存目标设定',
+    });
+    const sync = () => {
+      const bad = GOAL_KNOBS.find((knob) => !inRange(draft.values[knob.key], knob.min, knob.max));
+      status.textContent = bad ? `${bad.label}填 ${bad.min} 到 ${bad.max} 之间的整数` : '';
+      save.disabled = state.busy || Boolean(bad) || !draftDirty(draft);
+    };
+    const rows = GOAL_KNOBS.map((knob) => {
+      const id = `ts-goals-${knob.key}-${uid}`;
+      return h('div', { class: 'ts-memory-row' },
+        h('label', { class: 'ts-label', for: id, text: knob.label }),
+        h('input', {
+          id, class: 'ts-field ts-number', type: 'number', min: String(knob.min), max: String(knob.max), step: '1',
+          inputmode: 'numeric', value: draft.values[knob.key], 'data-focus': `goals-${knob.key}`,
+          oninput: (event) => { draft.values[knob.key] = event.target.value; sync(); },
+          onkeydown: (event) => {
+            if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) saveGoalsConfig();
+          },
+        }));
+    });
+    sync();
+    return [rows, h('div', { class: 'ts-row ts-row-end' }, status, save)];
+  }
+
+  function goalStatus(story) {
+    const { current, due, stalled, age } = story.plotGoals;
+    const lines = [];
+    if (current) {
+      const when = current.floor ? `写完第 ${current.floor} 楼时` : '开场时';
+      lines.push(`设定于${when}${current.source === 'user' ? '（手动编辑）' : ''}。`);
+      if (stalled) lines.push(`停滞：短期目标已 ${age} 楼没有改写，下次规划会提醒改写。`);
+      lines.push(due ? '下次发送时先刷新目标。'
+        : current.refreshAt > lastIndex(story) ? `下次刷新：写完第 ${current.refreshAt} 楼后。`
+          : '这一楼已经规划过一次，写完下一楼后再刷新。');
+    } else {
+      lines.push(due ? '还没有目标，下次发送时先规划。' : '还没有目标。这一楼已经规划过一次，可以用「仅生成细纲」再试，或直接填写。');
+    }
+    return lines.map((text) => h('p', { class: 'ts-hint', text }));
+  }
+
+  function goalLedger(story) {
+    const current = isPlainObject(story.plotGoals.current) ? story.plotGoals.current : null;
+    const draft = syncDraft('goalsEdit', story.id,
+      Object.fromEntries(GOAL_FIELDS.map(([key]) => [key, str(current?.[key])])));
+    const save = h('button', {
+      class: 'ts-ghost', type: 'button', 'data-focus': 'goals-save', text: '保存目标',
+      onclick: () => writeGoals('goals.save', { goals: { ...draft.values } }, '剧情目标已保存。', 'goals-save'),
+    });
+    const clear = h('button', {
+      class: 'ts-mini is-danger', type: 'button', 'data-focus': 'goals-clear', disabled: state.busy || !current,
+      onclick: () => writeGoals('goals.clear', {}, '剧情目标已清空。', 'goal-long'), text: '清空目标',
+    });
+    const sync = () => { save.disabled = state.busy || !draftDirty(draft); };
+    const fields = GOAL_FIELDS.map(([key, label]) => {
+      const id = `ts-goal-${key}-${uid}`;
+      return fieldRow(label, id, h('textarea', {
+        id, class: 'ts-field ts-goal-box', rows: '2', maxlength: '500', value: draft.values[key], 'data-focus': `goal-${key}`,
+        oninput: (event) => { draft.values[key] = event.target.value; sync(); },
+      }));
+    });
+    sync();
+    return [goalStatus(story), fields, h('div', { class: 'ts-row ts-row-end' }, clear, save)];
   }
 
   // ----- RUBY
@@ -8833,7 +8996,7 @@ export function mount(container, api, context) {
       class: 'ts-primary', type: 'button', 'data-hand': hand, 'data-focus': 'send',
       disabled: sendHeld(story) || !draftBox.value.trim() || !canDispatch(story, hand),
       onclick: () => { void send(); },
-      title: qrf && !plan ? '先规划本轮细纲，再交给导演续写（⌘/Ctrl + Enter）' : '⌘/Ctrl + Enter',
+      title: qrf && !plan && !directNext(story) ? '先规划本轮细纲，再交给导演续写（⌘/Ctrl + Enter）' : '⌘/Ctrl + Enter',
       text: state.busy ? '正在发送…' : planning ? '细纲规划中…' : `交给 ${name} 续写`,
     });
     planBtn = null;
@@ -8883,7 +9046,8 @@ export function mount(container, api, context) {
       h('span', { class: 'ts-qrf-mark', text: 'QRF 规划已开' }),
       h('span', {
         class: 'ts-qrf-note',
-        text: planning ? '细纲写好后会自动续写' : plan ? '发送时带上方细纲' : '发送前先规划细纲',
+        text: planning ? '细纲写好后会自动续写' : plan ? '发送时带上方细纲'
+          : directNext(story) ? '目标还没到期，发送后直接续写' : '发送前先规划细纲',
       }),
       planBtn);
   }
@@ -11803,14 +11967,16 @@ export function mount(container, api, context) {
     const kids = [toggleRow({
       focus: 'qrf-enabled', checked: config.enabled, disabled: !directed && !config.enabled,
       title: '启用生成前剧情规划（QRF）', tags: directed ? [] : ['需开启导演调度模式'],
-      meta: `每轮续写之前，${usesExternal(story) ? '外部 API' : '导演'}先按近期剧情和你的行动写一份细纲，再让写手照着写。`,
+      meta: goalsOf(story)?.config.enabled
+        ? '跨轮目标已开启：目标到期时才先写细纲，其余轮次带着目标直接续写。'
+        : `每轮续写之前，${usesExternal(story) ? '外部 API' : '导演'}先按近期剧情和你的行动写一份细纲，再让写手照着写。`,
       onchange: (on) => {
         story.plotPlannerConfig = { ...objOf(story.plotPlannerConfig), enabled: on };
         toggleQrf(on);
       },
     })];
     if (!directed) kids.push(goLink('需开启导演调度模式：剧情细纲由酒馆导演来写。', 'story', '去「本故事」切换'));
-    if (config.enabled) kids.push(qrfForm(story));
+    if (config.enabled) kids.push(qrfForm(story), goalsOf(story) ? goalsRows(story) : null);
     else kids.push(h('p', { class: 'ts-hint', text: '关闭时不规划、不召回，也不会多派任何任务。' }));
     if (plan) kids.push(planSlip(story, plan, 'desk'));
     return part('生成前剧情规划（QRF）', kids);

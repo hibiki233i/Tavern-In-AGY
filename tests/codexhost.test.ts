@@ -621,10 +621,10 @@ function ordered(text: string, parts: string[]) {
   }
 }
 
-it('exposes all 123 Host RPCs and initializes private JSON files', async () => {
+it('exposes all 125 Host RPCs and initializes private JSON files', async () => {
   const { dir } = fixture();
   const { names, call } = api(dir);
-  expect(names).toHaveLength(123);
+  expect(names).toHaveLength(125);
   expect(names.sort()).toEqual([
     'card.page', 'card.cover', 'card.favorite', 'card.replacePreview', 'card.replace', 'library', 'available', 'create', 'get', 'preview', 'bind', 'start', 'sync', 'stop', 'discard', 'undo',
     'catalog', 'previewDetail', 'story.configure', 'preset.import', 'preset.get', 'preset.togglePrompt',
@@ -637,7 +637,7 @@ it('exposes all 123 Host RPCs and initializes private JSON files', async () => {
     'director.status', 'director.setup', 'defaults.save',
     'tabledb.get', 'tabledb.addRow', 'tabledb.updateCell', 'tabledb.deleteRow', 'tabledb.toggleRowLock',
     'tabledb.exportTemplate', 'tabledb.importTemplate', 'tabledb.reset', 'tabledb.rollback', 'tabledb.fillStart',
-    'qrf.planStart', 'qrf.clear', 'analyzer.get', 'analyzer.importConfig', 'analyzer.clearConfig',
+    'qrf.planStart', 'qrf.clear', 'goals.save', 'goals.clear', 'analyzer.get', 'analyzer.importConfig', 'analyzer.clearConfig',
     'analyzer.toggleEntry', 'analyzer.deleteEntry', 'analyzer.rollback', 'analyzer.runStart',
     'bg.sync', 'bg.stop', 'bg.discard',
     'externalApi.get', 'externalApi.save', 'externalApi.testModels', 'gemini.status', 'gemini.setup', 'gemini.probe',

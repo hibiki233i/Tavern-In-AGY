@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { openingDigest } from '../core/st-chat-importer.js';
 import { exportPairedHistory, openingTemplate, parsePairedHistory, type PairedHistory } from './paired-history.js';
+import { storedGoals, type PlotGoalRecord } from './plot-goals.js';
 import { ROLE_SLUG } from './roles.js';
 import { activateCandidate, candidatesOf, harnesses, MODEL_OPTION, type Floor, type Story } from './store.js';
 
@@ -52,14 +53,14 @@ const archive = z.object({
   version: z.literal(1), cardName: z.string().optional(),
   greetingIndex: z.number().int().min(0).optional(), initState: plainObject.optional(),
   chatVariables: chatVariables.optional(), helperJsonKeys: z.array(z.string()).max(200).optional(), floors: z.array(floor),
-  // Checked separately: a damaged chapter record must not stop the archive from restoring.
-  pairedHistory: z.unknown().optional(),
+  // Checked separately: a damaged chapter record or goal ledger must not stop the archive from restoring.
+  pairedHistory: z.unknown().optional(), plotGoals: z.unknown().optional(),
 }).refine(({ chatVariables = {}, helperJsonKeys = [] }) =>
   new Set(helperJsonKeys).size === helperJsonKeys.length && helperJsonKeys.every(key => validMarker(chatVariables, key)),
   { path: ['helperJsonKeys'] });
 
 export type RestoredArchive = Pick<z.infer<typeof archive>, 'cardName' | 'greetingIndex' | 'initState' | 'chatVariables' | 'helperJsonKeys'> &
-  { floors: Floor[]; pairedHistory?: PairedHistory };
+  { floors: Floor[]; pairedHistory?: PairedHistory; plotGoals?: PlotGoalRecord[] };
 
 export function parseArchive(json: string): RestoredArchive {
   let raw: unknown;
@@ -69,9 +70,9 @@ export function parseArchive(json: string): RestoredArchive {
     const issue = result.error.issues[0];
     throw Error('存档格式不符' + (issue.path.length ? '（' + issue.path.join('.') + '）' : '') + '，请选择本插件导出的存档。');
   }
-  const { floors, pairedHistory: saved, ...rest } = result.data;
+  const { floors, pairedHistory: saved, plotGoals, ...rest } = result.data;
   const pairedHistory = parsePairedHistory(saved);
-  return { ...rest, ...(pairedHistory && { pairedHistory }), floors: floors.map((f, i) => {
+  return { ...rest, ...(pairedHistory && { pairedHistory }), ...storedGoals(plotGoals), floors: floors.map((f, i) => {
     const { candidates, activeCandidate, input, player, turnId, startedAt, ...active } = f;
     const restored: Floor = { key: randomUUID(), thread: '', input, ...active,
       ...(player && { player }), ...(turnId && { turnId }), ...(startedAt !== undefined && { startedAt }) };
@@ -93,6 +94,7 @@ export function archiveJson(s: Story, extra: { opening: string; floors: unknown[
     ...(keys.length && { helperJsonKeys: keys }),
     // The whole record, stale chapters included: the archive keeps every draft they may match again.
     ...(s.pairedHistory && { pairedHistory: s.pairedHistory }),
+    ...(s.plotGoals && { plotGoals: s.plotGoals }),
     version: 1, exportedAt: new Date().toISOString(), cardName: s.card.name,
     playthroughName: s.playthroughName, player: s.player, opening: extra.opening,
     greetingIndex: s.greetingIndex, initState: s.initState, chatVariables: s.chatVariables,

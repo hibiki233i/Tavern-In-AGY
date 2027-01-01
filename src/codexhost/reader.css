@@ -2733,6 +2733,12 @@
   opacity: 0.5;
 }
 
+.ts-goal-box {
+  min-height: 3.4em;
+  max-height: 30vh;
+  resize: vertical;
+}
+
 .ts-archive {
   display: flex;
   flex-wrap: wrap;

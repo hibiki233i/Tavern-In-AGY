@@ -162,6 +162,8 @@ export function buildPlotPlannerPrompt(params: {
   rubyArchiveLorebook?: Lorebook | null;
   loreIndexText?: string;
   matchedLoreText?: string;
+  /** Replaces the default system prompt, adds context ahead of the recent turns and closes the request. */
+  director?: { systemPrompt: string; sections: string[]; closing: string };
 }): PlotPlannerPromptBundle {
   const {
     config,
@@ -189,7 +191,7 @@ export function buildPlotPlannerPrompt(params: {
       : '2. 不要输出正文小说段落，不要替写手写对话全文，仅输出结构化导演提纲。',
   ].join('\n');
 
-  const systemPrompt = config.customPrompt.trim() || defaultSystem;
+  const systemPrompt = config.customPrompt.trim() || (params.director?.systemPrompt ?? defaultSystem);
 
   const recentSlice = turns.slice(-config.contextTurns);
   const recentLines: string[] = [];
@@ -250,12 +252,14 @@ export function buildPlotPlannerPrompt(params: {
   if (params.loreIndexText) userParts.push('【世界书索引】\n' + params.loreIndexText +
     `\n如需让写手临时读取未命中的设定，在提纲外附 <lore>L003, L017</lore>，最多 ${PLANNER_LORE_MAX_PROMOTIONS} 条。只写方向，不要编造未读细节。`);
 
+  if (params.director) userParts.push(...params.director.sections);
+
   if (recentLines.length > 0) {
     userParts.push(`【近期剧情（最近 ${recentLines.length} 轮）】\n${recentLines.join('\n\n')}`);
   }
 
   userParts.push(`【本轮玩家输入】\n${userInput}`);
-  userParts.push('请输出本轮 `<plot>...</plot>` 推进提纲（及必要时的 `<recall>...</recall>`）：');
+  userParts.push(params.director?.closing ?? '请输出本轮 `<plot>...</plot>` 推进提纲（及必要时的 `<recall>...</recall>`）：');
 
   return {
     systemPrompt,

@@ -19,6 +19,8 @@ import { replacementChanges, replaceFields, type Replacement, type ReplacementSe
 import * as editors from './editors.js';
 import * as addons from './memory-addons.js';
 import type { BackgroundJob, BackgroundJobKind } from './store.js';
+import { editedGoals, goalsActive, goalState, parseDirectorOutput, patchGoalsConfig, plannedGoals,
+  plotGoalsInfo, type PlotGoalRecord, type PlotGoalsConfig } from './plot-goals.js';
 import { parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
 import { getCardLibraryPage, indexCardLibrary } from '../core/card-library.js';
 import { parseLorebookJson } from '../core/lorebook-engine.js';
@@ -136,7 +138,7 @@ type Configuration = Revision & AddonConfig & Partial<Pick<Story,
   'greetingIndex' | 'ejsEnabled' | 'richDisplayEnabled' | 'imageHosts' |
   'backgroundExecutor' | 'richBridgeEnabled' | 'helperAccess' |
   'historyFloors' | 'summaryFloors' | 'summaryLength' | 'summaryPrompt' | 'presetSummary' | 'layeredSummary' |
-  'loreRecursion' | 'loreWholeWords' | 'unknownTagMode'>>;
+  'loreRecursion' | 'loreWholeWords' | 'unknownTagMode'>> & { plotGoalsConfig?: Partial<PlotGoalsConfig> };
 type Create = { json?: string; png?: string; player?: string; personaId?: string };
 type Import = { json: string; name?: string };
 type Ref = { id: string };
@@ -302,7 +304,7 @@ function privateDir(path: string) {
 }
 type Directed = Pending | BackgroundJob;
 type BackgroundMeta = Pick<BackgroundJob, 'targetOrdinal' | 'sheetUids' | 'inputHash' | 'loreIndexDigest' | 'taskId' | 'presetId' |
-  'imageTarget' | 'imageBase' | 'helperRequest' | 'helperClaimHash'>;
+  'imageTarget' | 'imageBase' | 'helperRequest' | 'helperClaimHash' | 'goalsPrefix'>;
 // An image job skips the analyzer's role and model and is delegated to the chosen image harness.
 type Delegate = { harness: Harness; model?: string; thinking?: string };
 function listedWriter(req: Directed, list: Reply) {
@@ -1400,6 +1402,8 @@ export class Studio {
       next.plotPlannerConfig = mergedSettings(s.plotPlannerConfig, p.plotPlannerConfig, resolvePlotPlannerConfig);
       if (!next.plotPlannerConfig.enabled) delete next.pendingPlotPlan;
     }
+    // Turning goal mode off keeps the ledger for when it is turned on again.
+    if (p.plotGoalsConfig !== undefined) next.plotGoalsConfig = patchGoalsConfig(s.plotGoalsConfig, p.plotGoalsConfig);
     if (p.analyzerSettings !== undefined) {
       next.analyzerSettings = mergedSettings(s.analyzerSettings, p.analyzerSettings);
       const id = next.analyzerSettings.activePresetId;
@@ -2188,7 +2192,7 @@ export class Studio {
     if (!chat.turns.length) throw Error('去除开场白后没有可导入的楼层。');
     // Check the opening with the imported variables. Do not inherit the source chat's type markers.
     const variables = chatVariablesFrom(plainVariables(chat.chatVariables ?? {}, '聊天变量'));
-    const { pairedHistory: _, ...source } = s;
+    const { pairedHistory: _, plotGoals: _goals, plotGoalsAttempt: _attempt, ...source } = s;
     const story = this.newPlaythrough({ ...source, ...variables }, 0, p.playthroughName, chat.greetingIndex);
     if (chat.greetingState) {
       story.initState = chat.greetingState;
@@ -2243,7 +2247,7 @@ export class Studio {
     const greetings = 1 + (s.card.alternateGreetings?.length ?? 0);
     const greeting = restored.greetingIndex !== undefined && restored.greetingIndex < greetings
       ? restored.greetingIndex : s.greetingIndex;
-    const { pairedHistory: _, ...source } = s;
+    const { pairedHistory: _, plotGoals: _goals, plotGoalsAttempt: _attempt, ...source } = s;
     const story = this.newPlaythrough(source, 0, p.playthroughName, greeting);
     if (restored.initState) story.initState = restored.initState;
     story.chatVariables = restored.chatVariables ?? {};
@@ -2254,6 +2258,7 @@ export class Studio {
     const bytes = jsonBytes(story);
     if (bytes > limit) throw Error('还原后的存档超过 ' + limit / 1024 / 1024 + ' MiB。');
     attachHistory(story, restored.pairedHistory, limit - bytes);
+    attachGoals(story, restored.plotGoals, limit - jsonBytes(story));
     // An archive of another card still restores; the reader says whose it was.
     return this.addPlaythrough(story, { importedFloors: story.floors.length,
       ...(restored.cardName && restored.cardName !== s.card.name && { archiveCardName: restored.cardName }) });
@@ -2633,13 +2638,30 @@ export class Studio {
     if (!s.plotPlannerConfig.enabled) throw Error('请先启用 QRF。');
     const input = editedText(p.input, 64, '行动');
     await this.ensureEjsForStory(s);
-    const memory = this.memory(s);
-    const context = planningContext(s, input, this.data, memory);
-    const task = addons.buildQrfTask(s, input, memory.tableDbState, memory.rubyLorebook, context);
+    let story = s, goalsPrefix: string | undefined;
+    if (goalsActive(s)) {
+      // Noted before anything can fail: these floors are not planned again on their own, so a broken,
+      // stopped or abandoned plan never stands between the reader and the next floor.
+      const current = this.idle(p);
+      const { floor, prefix } = goalState(current);
+      story = this.save({ ...current, plotGoalsAttempt: { floor, prefix } });
+      goalsPrefix = prefix;
+    }
+    const memory = this.memory(story);
+    const context = planningContext(story, input, this.data, memory);
+    const task = addons.buildQrfTask(story, input, memory.tableDbState, memory.rubyLorebook, context);
     if (Buffer.byteLength(task.prompt) > REPLY_LIMIT)
       throw Error('QRF 规划材料与命中世界书合计超过 256 KiB，请精简设定或停用部分词条。');
-    return this.dispatchBackground(s, 'qrf_plan', 'QRF 剧情规划', task,
-      { inputHash: task.inputHash, loreIndexDigest: context.loreIndexDigest }, run);
+    return this.dispatchBackground(story, 'qrf_plan', 'QRF 剧情规划', task,
+      { inputHash: task.inputHash, loreIndexDigest: context.loreIndexDigest, ...(goalsPrefix && { goalsPrefix }) }, run);
+  }
+  saveGoals(p: Revision & { goals: unknown }) {
+    const s = this.idle(p);
+    if (!goalsActive(s)) throw Error('请先开启跨轮目标。');
+    return this.save({ ...s, revision: s.revision + 1, plotGoals: editedGoals(s, p.goals) });
+  }
+  clearGoals(p: Revision) {
+    return this.saveGoals({ ...p, goals: { long: '', mid: '', short: '', next: '' } });
   }
   clearPlan(p: Revision) {
     const s = this.idle(p);
@@ -2839,8 +2861,15 @@ export class Studio {
       }
       const next = { ...current, backgroundJob: undefined, revision: current.revision + 1 };
       const { kind, label, targetOrdinal, sheetUids, inputHash, taskId, presetId } = req;
-      if (kind === 'qrf_plan' && inputHash) {
-        next.pendingPlotPlan = apply(() => addons.finishQrfOutput(current, raw, inputHash, req.loreIndexDigest));
+      const planned = req.goalsPrefix ? goalState(current) : undefined;
+      if (kind === 'qrf_plan' && inputHash && planned && planned.prefix !== req.goalsPrefix) {
+        completed = { kind, label, ok: false, error: '规划期间前文有变化，这次的细纲和目标没有写入。' };
+      } else if (kind === 'qrf_plan' && inputHash) {
+        const director = planned
+          ? apply(() => parseDirectorOutput(raw, current.plotPlannerConfig.enableChronicleRecall)) : undefined;
+        next.pendingPlotPlan = apply(() => addons.finishQrfOutput(current, raw, inputHash, req.loreIndexDigest, director));
+        // One save writes the ledger and the plan together.
+        if (planned && director?.goals) next.plotGoals = plannedGoals(current, planned, director.goals, director.nextRefresh);
         completed = { kind, label, recalledCodes: next.pendingPlotPlan.recalledCodes, summary: '剧情细纲已就绪。' };
       } else if (kind === 'table_fill' && targetOrdinal && sheetUids?.length) {
         const db = this.table(current);
@@ -3486,6 +3515,9 @@ function floorItems(s: Story, scripts: RegexScript[], persona: string, books: Lo
 function attachHistory(story: Story, history: PairedHistory | undefined, room: number) {
   if (history && jsonBytes(history) + 32 <= room) story.pairedHistory = history;
 }
+function attachGoals(story: Story, goals: PlotGoalRecord[] | undefined, room: number) {
+  if (goals && jsonBytes(goals) + 32 <= room) story.plotGoals = goals;
+}
 
 // Keep the card, previous MVU snapshots and long archives out of the 2 MiB Host IPC channel.
 function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbState> | null = null,
@@ -3517,7 +3549,7 @@ function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbS
     ...(openingDisplay.displaySegments ? { openingSegments: openingDisplay.displaySegments } : {}),
     cardId: s.cardId, playthroughName: s.playthroughName, preferredHarness: s.preferredHarness,
     memoryLongTermMode: s.memoryLongTermMode, tableDbConfig, tableDbSummary: addons.tableDbStats(db),
-    plotPlannerConfig: s.plotPlannerConfig, analyzerSettings: s.analyzerSettings,
+    plotPlannerConfig: s.plotPlannerConfig, plotGoals: plotGoalsInfo(s), analyzerSettings: s.analyzerSettings,
     analyzerSummary: addons.analyzerSummary(s, archive), dueBackground: addons.computeDueBackground(s, db, archive, opening),
     ...(s.pendingPlotPlan && { pendingPlotPlan: s.pendingPlotPlan }),
     ...(s.backgroundJob && { backgroundJob: s.backgroundJob }),
@@ -3623,6 +3655,8 @@ export function activate(ctx: Context) {
   registerStory('analyzer.deleteEntry', (p: Revision & { uid: string }) => studio.editAnalyzer(p, true), detailResponse);
   registerStory('analyzer.rollback', studio.rollbackAnalyzer, detailResponse);
   registerStory('qrf.clear', studio.clearPlan, s => studio.view(s));
+  registerStory('goals.save', studio.saveGoals, s => studio.view(s));
+  registerStory('goals.clear', studio.clearGoals, s => studio.view(s));
   const startResult = async (job: Promise<Story>) => {
     const view = studio.view(await job);
     return view.backgroundJob ? view : { skipped: true, reason: '没有到期任务。', view };

@@ -17,6 +17,7 @@ import { getEffectiveDbBoundaryOrdinal, hasAnyDbDataRows } from '../core/table-d
 import type { PendingPlotPlan, StoryTableDatabaseState } from '../core/table-db-types.js';
 import { buildTableDatabaseLorebook } from '../core/table-db-worldbook.js';
 import { historySpans, selectSummaries } from './paired-history.js';
+import { goalsActive, writerGoals } from './plot-goals.js';
 import { characterVariables, floorMessages, floorParts, resources, type Card, type Floor, type Library, type Story } from './store.js';
 
 const PROMPT_LIMIT = 256 * 1024;
@@ -293,6 +294,14 @@ function plannerLore(turn: ReturnType<typeof prepareTurn>) {
   return { ...index, digest: hash.digest('hex') };
 }
 
+// What happened before the planner's recent window, for goals that have to look further than this turn.
+function earlierStory(s: Story, floors: Floor[]) {
+  const spans = s.layeredSummary ? historySpans(s) : [];
+  return selectSummaries({ spans, from: 0, to: floors.length - s.plotPlannerConfig.contextTurns, protect: 0,
+    maxChars: 12_000, line: i => floorSummaryLine({ ...floors[i], text: cleanAssistantHistory(floors[i].text) }, i, s.player) })
+    .map(entry => entry.text).join('\n');
+}
+
 export function planningContext(s: Story, input: string, library: Library, options: MemoryContext) {
   const turn = prepareTurn(s, input, library, options);
   const index = plannerLore(turn);
@@ -310,7 +319,8 @@ export function planningContext(s: Story, input: string, library: Library, optio
   }
   const matchedLoreText = blocks.join('\n\n');
   return { floors: turn.floors, opening: turn.opening, input: turn.action, matchedLoreText,
-    loreIndexText: index.indexText, loreIndexDigest: index.digest };
+    loreIndexText: index.indexText, loreIndexDigest: index.digest,
+    ...(goalsActive(s) && { earlierText: earlierStory(s, turn.floors) }) };
 }
 
 export function composePrompt(s: Story, input: string, library: Library, options: PromptOptions = {}) {
@@ -387,6 +397,8 @@ export function composePrompt(s: Story, input: string, library: Library, options
     sys(s.authorsNoteDepth === null ? noteText : ''),
     ...(promoted.length ? [sys('【本轮补充世界书（QRF）】\n' +
       promoted.map(({ entry }) => expand(entry.content)).join('\n'))] : []),
+    // Chosen by the floors being continued, so a redraft reads the goals as they stood before it.
+    sys(goalsActive(s) ? writerGoals(s, options.historyFloors ?? s.floors) : ''),
     sys(options.plotPlan?.planText.trim() ? '【本轮剧情细纲（QRF）】\n' + options.plotPlan.planText.trim() : ''),
     sys('【玩家行动】'), { role: 'user', content: player + '：' + action },
     ...blocks.filter(b => b.depth <= 0).map(b => ({ role: partRole(b.role), content: b.text })),

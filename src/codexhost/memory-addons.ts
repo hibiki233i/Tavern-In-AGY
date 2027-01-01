@@ -18,6 +18,7 @@ import { buildShujukuSummaryFromDbState, buildTableDbOverviewForPlanner } from '
 import type { CharacterCard, Lorebook, StoryTurn } from '../core/types.js';
 import type { planningContext } from './composer.js';
 import type { ExternalTask } from './external-api.js';
+import { directorPrompt, goalsActive } from './plot-goals.js';
 import { readJson, THREAD_ID, writeJson, type BackgroundJob, type DirectorMode, type Story } from './store.js';
 
 type Database = StoryTableDatabaseState & {
@@ -352,13 +353,17 @@ export function buildQrfTask(s: Story, input: string, db: Database | null, rubyL
   const overview = s.tableDbConfig.enabled && config.includeTableDbContext ? buildTableDbOverviewForPlanner(db) : null;
   const turns = storyTurns({ ...s, floors: context.floors });
   if (context.opening) turns.unshift({ turnId: 'opening', index: 0, narrative: context.opening, createdAt: '' });
+  const director = goalsActive(s) ? directorPrompt(s, { earlier: context.earlierText,
+    recall: !!overview?.hasChronicleCodes && config.enableChronicleRecall }) : undefined;
   const bundle = buildPlotPlannerPrompt({ config, userInput: context.input.trim(), card: coreCard(s), turns,
     userName: s.player, tableDbOverview: overview?.overviewText, hasChronicleCodes: overview?.hasChronicleCodes,
-    rubyArchiveLorebook: rubyLorebook, loreIndexText: context.loreIndexText, matchedLoreText: context.matchedLoreText });
+    rubyArchiveLorebook: rubyLorebook, loreIndexText: context.loreIndexText, matchedLoreText: context.matchedLoreText,
+    ...(director && { director }) });
   return { ...chatTask(bundle, config.externalModelOverride), inputHash: hashText(input.trim()) };
 }
-export function finishQrfOutput(s: Story, rawText: string, inputHash: string, loreIndexDigest?: string): PendingPlotPlan {
-  const { planText, recalledCodes, promotedLoreCodes } = parsePlotPlanOutput(rawText, s.plotPlannerConfig.enableChronicleRecall);
+export function finishQrfOutput(s: Story, rawText: string, inputHash: string, loreIndexDigest?: string,
+  parsed = parsePlotPlanOutput(rawText, s.plotPlannerConfig.enableChronicleRecall)): PendingPlotPlan {
+  const { planText, recalledCodes, promotedLoreCodes } = parsed;
   if (!planText) throw Error('剧情细纲为空。');
   // Never persist untrusted lore text, only bounded references to the dispatch-time index.
   const codes = promotedLoreCodes.filter(code => /^L\d{3}$/.test(code) && code !== 'L000' && Number(code.slice(1)) <= LORE_INDEX_MAX_ENTRIES);

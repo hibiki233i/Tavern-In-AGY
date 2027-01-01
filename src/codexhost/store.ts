@@ -13,6 +13,8 @@ import { ROLE_SLUG, SUBAGENT_TIERS, type SubagentTier } from './roles.js';
 import { IMAGE_ID } from './images.js';
 import { helperAccessOf, imageHostsOf, plainVariables, type HelperAccess, type HelperVariableStore } from './helper-host.js';
 import { parsePairedHistory, type PairedHistory } from './paired-history.js';
+import { DEFAULT_PLOT_GOALS_CONFIG, normalizeGoalsConfig, storedGoals,
+  type PlotGoalAttempt, type PlotGoalRecord, type PlotGoalsConfig } from './plot-goals.js';
 
 /** Engines that run as CodexHost threads: they can be bound, direct a story or take delegated work. */
 export const THREAD_HARNESSES = ['claude-code', 'antigravity', 'codex'] as const;
@@ -144,6 +146,8 @@ export type BackgroundJob = {
   writerThread?: string; writerTurnId?: string; writerTaskName?: string; handoffFile?: string; outputFile?: string;
   startedAt: number; stopping?: boolean; blockedReason?: 'approval'; targetOrdinal?: number; sheetUids?: string[];
   inputHash?: string; loreIndexDigest?: string; taskId?: number; presetId?: string;
+  /** A goal-mode plan: the floors it was planned from. */
+  goalsPrefix?: string;
   /** An image job: what the picture is for, and the inbox name its agent was told to write. */
   imageTarget?: ImageTarget; imageBase?: string;
   /** A Tavern Helper generate() call: the script's own request id, echoed back with the result. */
@@ -163,6 +167,10 @@ export type Story = {
   analyzerSettings: HostAnalyzerSettings;
   customAnalyzerConfig?: NormalizedCardAnalyzerConfig;
   pendingPlotPlan?: PendingPlotPlan;
+  /** QRF goal mode: its settings, the ledger, and the floors a plan was last asked for. */
+  plotGoalsConfig: PlotGoalsConfig;
+  plotGoals?: PlotGoalRecord[];
+  plotGoalsAttempt?: PlotGoalAttempt;
   backgroundExecutor: BackgroundExecutor;
   backgroundJob?: BackgroundJob;
   memoryEnabled: boolean; recentFullFloors: number;
@@ -413,6 +421,7 @@ export function storyDefaults() {
     memoryLongTermMode: 'light_summary' as const,
     tableDbConfig: { ...DEFAULT_TABLE_DATABASE_CONFIG },
     plotPlannerConfig: { ...DEFAULT_PLOT_PLANNER_CONFIG },
+    plotGoalsConfig: { ...DEFAULT_PLOT_GOALS_CONFIG },
     analyzerSettings: { enabled: false, activePresetId: '', autoTrigger: true },
     sensitiveFilterConfig: createDefaultSensitiveWordFilterConfig(),
     promptPaddingConfig: createDefaultPromptPaddingConfig(),
@@ -435,9 +444,11 @@ function storedHistory(raw: unknown) {
 
 export function readStories(file: string, warnings: string[] = []): Story[] {
   const stories = readJson<Story[]>(file, warnings, [], Array.isArray);
-  return stories.map(({ pairedHistory, ...s }) => ({
+  return stories.map(({ pairedHistory, plotGoals, plotGoalsAttempt, ...s }) => ({
     ...storyDefaults(), ...s, cardId: s.cardId || s.id,
     ...storedHistory(pairedHistory),
+    ...storedGoals(plotGoals, plotGoalsAttempt),
+    plotGoalsConfig: normalizeGoalsConfig(s.plotGoalsConfig),
     backgroundExecutor: s.backgroundExecutor === 'external_api' ? 'external_api' : 'director',
     richDisplayEnabled: s.richDisplayEnabled === true, richBridgeEnabled: s.richBridgeEnabled === true,
     imageHosts: imageHostsOf(s.imageHosts),
