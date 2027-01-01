@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { openingDigest } from '../core/st-chat-importer.js';
+import { exportPairedHistory, openingTemplate, parsePairedHistory, type PairedHistory } from './paired-history.js';
 import { ROLE_SLUG } from './roles.js';
 import { activateCandidate, candidatesOf, harnesses, MODEL_OPTION, type Floor, type Story } from './store.js';
 
@@ -51,12 +52,14 @@ const archive = z.object({
   version: z.literal(1), cardName: z.string().optional(),
   greetingIndex: z.number().int().min(0).optional(), initState: plainObject.optional(),
   chatVariables: chatVariables.optional(), helperJsonKeys: z.array(z.string()).max(200).optional(), floors: z.array(floor),
+  // Checked separately: a damaged chapter record must not stop the archive from restoring.
+  pairedHistory: z.unknown().optional(),
 }).refine(({ chatVariables = {}, helperJsonKeys = [] }) =>
   new Set(helperJsonKeys).size === helperJsonKeys.length && helperJsonKeys.every(key => validMarker(chatVariables, key)),
   { path: ['helperJsonKeys'] });
 
 export type RestoredArchive = Pick<z.infer<typeof archive>, 'cardName' | 'greetingIndex' | 'initState' | 'chatVariables' | 'helperJsonKeys'> &
-  { floors: Floor[] };
+  { floors: Floor[]; pairedHistory?: PairedHistory };
 
 export function parseArchive(json: string): RestoredArchive {
   let raw: unknown;
@@ -66,8 +69,9 @@ export function parseArchive(json: string): RestoredArchive {
     const issue = result.error.issues[0];
     throw Error('存档格式不符' + (issue.path.length ? '（' + issue.path.join('.') + '）' : '') + '，请选择本插件导出的存档。');
   }
-  const { floors, ...rest } = result.data;
-  return { ...rest, floors: floors.map((f, i) => {
+  const { floors, pairedHistory: saved, ...rest } = result.data;
+  const pairedHistory = parsePairedHistory(saved);
+  return { ...rest, ...(pairedHistory && { pairedHistory }), floors: floors.map((f, i) => {
     const { candidates, activeCandidate, input, player, turnId, startedAt, ...active } = f;
     const restored: Floor = { key: randomUUID(), thread: '', input, ...active,
       ...(player && { player }), ...(turnId && { turnId }), ...(startedAt !== undefined && { startedAt }) };
@@ -87,6 +91,8 @@ export function archiveJson(s: Story, extra: { opening: string; floors: unknown[
   const keys = [...new Set(s.helperJsonKeys)].filter(key => validMarker(s.chatVariables, key)).sort();
   return JSON.stringify({
     ...(keys.length && { helperJsonKeys: keys }),
+    // The whole record, stale chapters included: the archive keeps every draft they may match again.
+    ...(s.pairedHistory && { pairedHistory: s.pairedHistory }),
     version: 1, exportedAt: new Date().toISOString(), cardName: s.card.name,
     playthroughName: s.playthroughName, player: s.player, opening: extra.opening,
     greetingIndex: s.greetingIndex, initState: s.initState, chatVariables: s.chatVariables,
@@ -108,15 +114,24 @@ export function stChatJsonl(s: Story, opening: string) {
   for (const key of s.helperJsonKeys ?? []) {
     if (validMarker(s.chatVariables, key)) variables[key] = JSON.parse(s.chatVariables[key]);
   }
+  const history = exportPairedHistory(s);
   const lines: object[] = [{
     user_name: s.player, character_name: s.card.name, create_date: time(s.floors[0]?.startedAt),
-    chat_metadata: { variables },
+    chat_metadata: { variables, ...(history && { tavern_paired_history: history }) },
   }];
-  if (opening.trim()) {
-    const template = [s.card.firstMessage, ...(s.card.alternateGreetings ?? [])][s.greetingIndex] ?? '';
-    const marker = { index: s.greetingIndex, digest: openingDigest(template, opening) };
+  // Upstream checks the opening of a chapter record against the card's own greetings, so those are written
+  // as upstream writes them. Not with EJS among them: SillyTavern fills in name macros itself, but would
+  // show EJS as written. The Host knows its rendered opening by the marker either way.
+  const greetings = [s.card.firstMessage, ...(s.card.alternateGreetings ?? [])];
+  const asCard = !!history && !greetings.some(text => text.includes('<%'));
+  if (asCard || opening.trim()) {
+    const template = openingTemplate(s.card, s.greetingIndex);
+    const mes = asCard ? template : opening;
+    const swipes = asCard ? greetings : [opening];
+    const marker = { index: s.greetingIndex, digest: openingDigest(template, mes) };
     lines.push({ name: s.card.name, is_user: false, is_system: false, send_date: time(s.floors[0]?.startedAt),
-      mes: opening, extra: { tavern_host_opening: marker }, swipe_id: 0, swipes: [opening], variables: [{ stat_data: s.initState }] });
+      mes, extra: { tavern_host_opening: marker }, swipe_id: asCard ? s.greetingIndex : 0, swipes,
+      variables: swipes.map(() => ({ stat_data: s.initState })) });
   }
   for (const f of s.floors) {
     const at = time(f.startedAt);

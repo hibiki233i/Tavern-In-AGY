@@ -23,7 +23,9 @@ import { parseCharacterCardJson, parseCharacterCardPng } from '../core/card-pars
 import { getCardLibraryPage, indexCardLibrary } from '../core/card-library.js';
 import { parseLorebookJson } from '../core/lorebook-engine.js';
 import { extractMemorySummary, stripMemorySummaryTags } from '../core/memory-engine.js';
-import { parseSillyTavernChatJsonl } from '../core/st-chat-importer.js';
+import { greetingForms, parseSillyTavernChatJsonl } from '../core/st-chat-importer.js';
+import { carriesChapters, importPairedHistory, openingTemplate, pairedHistoryInfo,
+  type PairedHistory } from './paired-history.js';
 import { applyMvuUpdates, findMvuBlocks } from '../core/mvu-engine.js';
 import { parsePresetJson } from '../core/preset-parser.js';
 import { parseRegexImportJson } from '../core/regex-parser.js';
@@ -133,7 +135,7 @@ type Configuration = Revision & AddonConfig & Partial<Pick<Story,
   'authorsNote' | 'authorsNoteEnabled' | 'authorsNoteDepth' | 'authorsNoteRole' | 'authorsNoteInterval' |
   'greetingIndex' | 'ejsEnabled' | 'richDisplayEnabled' | 'imageHosts' |
   'backgroundExecutor' | 'richBridgeEnabled' | 'helperAccess' |
-  'historyFloors' | 'summaryFloors' | 'summaryLength' | 'summaryPrompt' | 'presetSummary' |
+  'historyFloors' | 'summaryFloors' | 'summaryLength' | 'summaryPrompt' | 'presetSummary' | 'layeredSummary' |
   'loreRecursion' | 'loreWholeWords' | 'unknownTagMode'>>;
 type Create = { json?: string; png?: string; player?: string; personaId?: string };
 type Import = { json: string; name?: string };
@@ -1419,6 +1421,7 @@ export class Studio {
       next.summaryPrompt = p.summaryPrompt.trim();
     }
     if (p.presetSummary !== undefined) next.presetSummary = flag(p.presetSummary);
+    if (p.layeredSummary !== undefined) next.layeredSummary = flag(p.layeredSummary);
     if (p.loreRecursion !== undefined) next.loreRecursion = flag(p.loreRecursion);
     if (p.loreWholeWords !== undefined) next.loreWholeWords = flag(p.loreWholeWords);
     if (p.unknownTagMode !== undefined) {
@@ -2177,7 +2180,7 @@ export class Studio {
     try {
       chat = parseSillyTavernChatJsonl(p.jsonl, {
         greetings: [s.card.firstMessage, ...(s.card.alternateGreetings ?? [])],
-        fallbackUserName: s.player, maxBytes, includeSwipes: true,
+        fallbackUserName: s.player, maxBytes, includeSwipes: true, restoreBookHidden: true, includeSources: true,
       });
     } catch {
       throw Error('无法解析聊天记录，请检查 SillyTavern JSONL 文件是否含有效消息。');
@@ -2185,7 +2188,8 @@ export class Studio {
     if (!chat.turns.length) throw Error('去除开场白后没有可导入的楼层。');
     // Check the opening with the imported variables. Do not inherit the source chat's type markers.
     const variables = chatVariablesFrom(plainVariables(chat.chatVariables ?? {}, '聊天变量'));
-    const story = this.newPlaythrough({ ...s, ...variables }, 0, p.playthroughName, chat.greetingIndex);
+    const { pairedHistory: _, ...source } = s;
+    const story = this.newPlaythrough({ ...source, ...variables }, 0, p.playthroughName, chat.greetingIndex);
     if (chat.greetingState) {
       story.initState = chat.greetingState;
       this.checkInitialView(story, this.data);
@@ -2217,8 +2221,17 @@ export class Studio {
       if (bytes > archiveLimit) throw Error('导入楼层或整本存档超过 ' + archiveLimit / 1024 / 1024 + ' MiB。');
       story.floors.push(floor);
     }
+    const rows = chat.sources;
+    if (rows && chat.greetingIndex !== undefined && !chat.skippedInvalidLines && !chat.skippedSystemCount) {
+      const template = openingTemplate(s.card, chat.greetingIndex);
+      const first = rows.opening?.name;
+      attachHistory(story, importPairedHistory(rows, story.floors, chat.greetingIndex, template,
+        greetingForms(template, { char: chat.characterName ?? (typeof first === 'string' ? first : undefined),
+          user: chat.userName ?? s.player })), archiveLimit - bytes);
+    }
     return this.addPlaythrough(story, { importedFloors: story.floors.length,
-      skippedLines: chat.skippedInvalidLines + chat.skippedSystemCount });
+      skippedLines: chat.skippedInvalidLines + chat.skippedSystemCount,
+      ...(carriesChapters(rows?.metadata) && !story.pairedHistory && { chaptersDropped: true }) });
   }
   importArchive(p: Revision & { json: string; playthroughName?: string }, uploaded = false) {
     const maxBytes = uploaded ? editors.CHAT_LIMIT : TRANSFER_LIMIT;
@@ -2230,14 +2243,17 @@ export class Studio {
     const greetings = 1 + (s.card.alternateGreetings?.length ?? 0);
     const greeting = restored.greetingIndex !== undefined && restored.greetingIndex < greetings
       ? restored.greetingIndex : s.greetingIndex;
-    const story = this.newPlaythrough(s, 0, p.playthroughName, greeting);
+    const { pairedHistory: _, ...source } = s;
+    const story = this.newPlaythrough(source, 0, p.playthroughName, greeting);
     if (restored.initState) story.initState = restored.initState;
     story.chatVariables = restored.chatVariables ?? {};
     story.helperJsonKeys = restored.helperJsonKeys ?? [];
     story.floors = restored.floors;
     this.syncPlayerStates(story, 0);
-    if (jsonBytes(story) > (uploaded ? maxBytes + IPC_LIMIT : IPC_LIMIT))
-      throw Error('还原后的存档超过 ' + (uploaded ? maxBytes + IPC_LIMIT : IPC_LIMIT) / 1024 / 1024 + ' MiB。');
+    const limit = uploaded ? maxBytes + IPC_LIMIT : IPC_LIMIT;
+    const bytes = jsonBytes(story);
+    if (bytes > limit) throw Error('还原后的存档超过 ' + limit / 1024 / 1024 + ' MiB。');
+    attachHistory(story, restored.pairedHistory, limit - bytes);
     // An archive of another card still restores; the reader says whose it was.
     return this.addPlaythrough(story, { importedFloors: story.floors.length,
       ...(restored.cardName && restored.cardName !== s.card.name && { archiveCardName: restored.cardName }) });
@@ -3466,6 +3482,11 @@ function floorItems(s: Story, scripts: RegexScript[], persona: string, books: Lo
   return { floors, hasRich };
 }
 
+// The chapter record is optional: a chat or archive that fits without it still comes in.
+function attachHistory(story: Story, history: PairedHistory | undefined, room: number) {
+  if (history && jsonBytes(history) + 32 <= room) story.pairedHistory = history;
+}
+
 // Keep the card, previous MVU snapshots and long archives out of the 2 MiB Host IPC channel.
 function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbState> | null = null,
   archive: addons.AnalyzerState | null = null) {
@@ -3502,7 +3523,9 @@ function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbS
     ...(s.backgroundJob && { backgroundJob: s.backgroundJob }),
     memoryEnabled: s.memoryEnabled, recentFullFloors: s.recentFullFloors,
     historyFloors: s.historyFloors, summaryFloors: s.summaryFloors, summaryLength: s.summaryLength,
-    summaryPrompt: s.summaryPrompt, presetSummary: s.presetSummary, loreRecursion: s.loreRecursion, loreWholeWords: s.loreWholeWords,
+    summaryPrompt: s.summaryPrompt, presetSummary: s.presetSummary, layeredSummary: s.layeredSummary,
+    ...(s.pairedHistory && { pairedHistoryInfo: pairedHistoryInfo(s) }),
+    loreRecursion: s.loreRecursion, loreWholeWords: s.loreWholeWords,
     unknownTagMode: s.unknownTagMode,
     bindings: s.bindings, pending: s.pending ?? null, draft: s.draft ?? null,
     floors, state: s.floors.at(-1)?.state ?? s.initState,

@@ -16,6 +16,7 @@ import type { Lorebook, LorebookEntry, Preset, RegexScript } from '../core/types
 import { getEffectiveDbBoundaryOrdinal, hasAnyDbDataRows } from '../core/table-db-engine.js';
 import type { PendingPlotPlan, StoryTableDatabaseState } from '../core/table-db-types.js';
 import { buildTableDatabaseLorebook } from '../core/table-db-worldbook.js';
+import { historySpans, selectSummaries } from './paired-history.js';
 import { characterVariables, floorMessages, floorParts, resources, type Card, type Floor, type Library, type Story } from './store.js';
 
 const PROMPT_LIMIT = 256 * 1024;
@@ -169,6 +170,13 @@ const PRESET_SUMMARY_LINE = '小总结只按本轮预设的要求输出一份，
 export type PromptPart = { role: 'system' | 'user' | 'assistant'; content: string };
 const partRole = (role: unknown): PromptPart['role'] => role === 'user' || role === 'assistant' ? role : 'system';
 
+/** How one older floor reads when only its summary is sent; without one, its first words. */
+export function floorSummaryLine(f: Floor, index: number, player: string) {
+  const body = f.userOnly ? (f.player ?? player) + '：' + f.input : f.text;
+  const summary = cleanAssistantHistory(f.memorySummary ?? '') || [...body.slice(0, 360)].slice(0, 180).join('');
+  return `[第 ${index + 1} 楼摘要] ${summary}`;
+}
+
 // fillHistory: without the memory plugin, take as many full floors as fit instead of the last 16.
 // Only for a writer that starts fresh each turn; a bound thread already holds every earlier prompt.
 // byteLimit: room left for this prompt when role instructions share its task file.
@@ -189,7 +197,11 @@ function prepareTurn(s: Story, input: string, library: Library, options: PromptO
   const opening = cleanAssistantHistory(initial.opening);
   const window = s.memoryEnabled ? s.recentFullFloors : options.fillHistory ? source.length : s.historyFloors;
   const floors = source.slice();
-  const start = Math.max(0, floors.length - Math.max(256, window + (s.memoryEnabled ? s.summaryFloors : 0)));
+  // Matched against the floors as saved, before the copies below are cleaned.
+  const spans = s.memoryEnabled && s.layeredSummary ? historySpans(s, source) : [];
+  // A chapter lets the summary limit reach further back than its number of floors.
+  const start = spans.length ? 0
+    : Math.max(0, floors.length - Math.max(256, window + (s.memoryEnabled ? s.summaryFloors : 0)));
   for (let i = start; i < floors.length; i++) {
     const f = source[i];
     const choice = withSelectedAction(f.input, source[i - 1]?.text ?? initial.opening);
@@ -227,18 +239,18 @@ function prepareTurn(s: Story, input: string, library: Library, options: PromptO
   const recent = floors.slice(-Math.max(window, LORE_SCAN_TURNS));
   const boundary = Math.max(0, floors.length - window);
   const limit = Math.min(PROMPT_LIMIT, options.byteLimit ?? PROMPT_LIMIT);
-  // One entry per floor: a summary line, or the floor's messages. Trimming drops whole floors.
+  // One entry per floor (a summary line or its messages) or per chapter. Trimming drops whole entries.
   const history: PromptPart[][] = [];
-  // A summary line stands for its floor's messages when in-chat depth is counted.
+  // A summary entry stands for its floors' messages when in-chat depth is counted.
   const summaryWeights: number[] = [];
+  const summaryCounts: number[] = [];
   if (s.memoryEnabled) {
     const covered = takeover ? getEffectiveDbBoundaryOrdinal(options.tableDbState) - Number(!!initial.opening.trim()) : 0;
-    for (let i = Math.max(0, covered, boundary - s.summaryFloors); i < boundary; i++) {
-      const f = floors[i];
-      const body = f.userOnly ? (f.player ?? player) + '：' + f.input : f.text;
-      const summary = cleanAssistantHistory(f.memorySummary ?? '') || [...body.slice(0, 360)].slice(0, 180).join('');
-      history.push([{ role: 'system', content: `[第 ${i + 1} 楼摘要] ${summary}` }]);
-      summaryWeights.push(floorMessages(f));
+    for (const entry of selectSummaries({ spans, from: Math.max(0, covered), to: boundary,
+      maxEntries: s.summaryFloors, line: i => floorSummaryLine(floors[i], i, player) })) {
+      history.push([{ role: 'system', content: entry.text }]);
+      summaryWeights.push(floors.slice(entry.start, entry.end).reduce((n, f) => n + floorMessages(f), 0));
+      summaryCounts.push(entry.end - entry.start);
     }
   }
   let summaries = history.length;
@@ -267,7 +279,7 @@ function prepareTurn(s: Story, input: string, library: Library, options: PromptO
   });
   const hits = [...scan.constantBefore, ...scan.constantAfter, ...scan.triggered];
   return { ctx, floors, opening, action, templates, hits, names, preset, persona, takeover, history,
-    summaryWeights, summaries, limit, renderEjs, expand, evaluated: () => ejsEvaluated };
+    summaryWeights, summaryCounts, summaries, limit, renderEjs, expand, evaluated: () => ejsEvaluated };
 }
 
 // An index code is local to the exact enabled entries shown to this planner. Rebuilding
@@ -305,7 +317,7 @@ export function composePrompt(s: Story, input: string, library: Library, options
   const { card, player } = s;
   const turn = prepareTurn(s, input, library, options);
   const { ctx, floors, opening, action, hits, names, preset, persona, history,
-    summaryWeights, limit, renderEjs, expand } = turn;
+    summaryWeights, summaryCounts, limit, renderEjs, expand } = turn;
   let { summaries } = turn;
   const summary = summarySource(s, preset, options);
   const plan = options.plotPlan;
@@ -420,6 +432,7 @@ export function composePrompt(s: Story, input: string, library: Library, options
     if (summaries) {
       summaries--;
       summaryWeights.shift();
+      summaryCounts.shift();
     }
   }
   // Freeze macro/regex output across retries (random macros must only run once).
@@ -436,7 +449,8 @@ export function composePrompt(s: Story, input: string, library: Library, options
     }
     const bytes = Buffer.byteLength(prompt);
     if (bytes <= limit) {
-      return { prompt, parts, bytes, truncatedFloors: floors.length - history.length,
+      const told = history.length - summaries + summaryCounts.reduce((n, count) => n + count, 0);
+      return { prompt, parts, bytes, truncatedFloors: floors.length - told,
         matchedLore, presetName: preset?.name ?? null, ejsEvaluated: turn.evaluated(), filteredHitCount, paddingApplied: !!padding,
         summarySource: summary };
     }
@@ -448,6 +462,7 @@ export function composePrompt(s: Story, input: string, library: Library, options
     if (summaries) {
       summaries--;
       summaryWeights.shift();
+      summaryCounts.shift();
     }
   }
 }

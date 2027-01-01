@@ -12,6 +12,7 @@ import { DEFAULT_EXTERNAL_API, normalizeExternalApi, type BackgroundExecutor, ty
 import { ROLE_SLUG, SUBAGENT_TIERS, type SubagentTier } from './roles.js';
 import { IMAGE_ID } from './images.js';
 import { helperAccessOf, imageHostsOf, plainVariables, type HelperAccess, type HelperVariableStore } from './helper-host.js';
+import { parsePairedHistory, type PairedHistory } from './paired-history.js';
 
 /** Engines that run as CodexHost threads: they can be bound, direct a story or take delegated work. */
 export const THREAD_HARNESSES = ['claude-code', 'antigravity', 'codex'] as const;
@@ -199,6 +200,9 @@ export type Story = {
   summaryPrompt: string;
   /** Ask for the memory summary only as the selected preset does, instead of the built-in contract. */
   presetSummary: boolean;
+  /** Tell older floors through the chapter summaries an imported chat brought, where they still match. */
+  layeredSummary: boolean;
+  pairedHistory?: PairedHistory;
   /** World info: let triggered entries trigger others, and match keys as whole words. */
   loreRecursion: boolean; loreWholeWords: boolean;
   /** Custom tags no regex consumed: folded, shown as written, or removed from the reader. */
@@ -267,7 +271,7 @@ export function normalizeBackgroundTier(raw: unknown): SubagentTier | undefined 
 // The per-story settings that can also be set once for every new story.
 export const STORY_DEFAULT_KEYS = [
   'dispatchMode', 'writerRole', 'memoryEnabled', 'recentFullFloors', 'historyFloors', 'summaryFloors',
-  'summaryLength', 'summaryPrompt', 'presetSummary', 'loreRecursion', 'loreWholeWords', 'unknownTagMode', 'richDisplayEnabled',
+  'summaryLength', 'summaryPrompt', 'presetSummary', 'layeredSummary', 'loreRecursion', 'loreWholeWords', 'unknownTagMode', 'richDisplayEnabled',
   'ejsEnabled', 'authorsNoteDepth', 'authorsNoteRole', 'authorsNoteInterval',
 ] as const;
 export type StoryDefaultKey = typeof STORY_DEFAULT_KEYS[number];
@@ -285,6 +289,7 @@ const STORY_DEFAULT_CHECKS: Record<StoryDefaultKey, (v: unknown) => boolean> = {
   summaryLength: v => intIn(v, ...CONTEXT_LIMITS.summaryLength),
   summaryPrompt: v => typeof v === 'string' && Buffer.byteLength(v) <= SUMMARY_PROMPT_BYTES,
   presetSummary: isBool,
+  layeredSummary: isBool,
   loreRecursion: isBool,
   loreWholeWords: isBool,
   unknownTagMode: v => UNKNOWN_TAG_MODES.includes(v as UnknownTagMode),
@@ -417,14 +422,22 @@ export function storyDefaults() {
     personaId: null, authorsNote: '', authorsNoteEnabled: false, initState: {},
     authorsNoteDepth: null as number | null, authorsNoteRole: 'system' as Role, authorsNoteInterval: 1,
     historyFloors: 16, summaryFloors: 40, summaryLength: 200, summaryPrompt: '', presetSummary: false,
+    layeredSummary: false,
     loreRecursion: true, loreWholeWords: true, unknownTagMode: 'fold' as UnknownTagMode,
   };
 }
 
+// Returns no key at all for a missing or damaged record.
+function storedHistory(raw: unknown) {
+  const pairedHistory = parsePairedHistory(raw);
+  return pairedHistory ? { pairedHistory } : {};
+}
+
 export function readStories(file: string, warnings: string[] = []): Story[] {
   const stories = readJson<Story[]>(file, warnings, [], Array.isArray);
-  return stories.map(s => ({
+  return stories.map(({ pairedHistory, ...s }) => ({
     ...storyDefaults(), ...s, cardId: s.cardId || s.id,
+    ...storedHistory(pairedHistory),
     backgroundExecutor: s.backgroundExecutor === 'external_api' ? 'external_api' : 'director',
     richDisplayEnabled: s.richDisplayEnabled === true, richBridgeEnabled: s.richBridgeEnabled === true,
     imageHosts: imageHostsOf(s.imageHosts),
@@ -442,6 +455,7 @@ export function readStories(file: string, warnings: string[] = []): Story[] {
     summaryLength: clampInt(s.summaryLength, CONTEXT_LIMITS.summaryLength, 200),
     summaryPrompt: typeof s.summaryPrompt === 'string' ? s.summaryPrompt : '',
     presetSummary: s.presetSummary === true,
+    layeredSummary: s.layeredSummary === true,
     loreRecursion: s.loreRecursion !== false, loreWholeWords: s.loreWholeWords !== false,
     unknownTagMode: UNKNOWN_TAG_MODES.includes(s.unknownTagMode) ? s.unknownTagMode : 'fold',
     card: { ...s.card,

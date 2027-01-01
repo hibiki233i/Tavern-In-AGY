@@ -101,6 +101,9 @@ const UNKNOWN_TAG_MODES = [
 // where: which way the length fields lie from this switch.
 const presetSummaryHint = (where) => `开启后只用预设自己的摘要要求，${where}的长度和额外要求不生效；没选预设时仍用内置要求。`
   + '能识别 <memory_summary>、<wave_summary>、<summary>，其他格式的楼层以后按正文开头节选。表格接管长期记忆时仍以表格为准，不受此开关影响。';
+const chapterSummaryHint = (info) => '开启记忆摘要后，用导入聊天里已有的章节总结代替较早楼层的逐楼摘要，一段算一条。'
+  + (!info ? '' : `本周目记录了 ${info.chapters} 段，当前可用 ${info.usable} 段。`)
+  + '正文改过或换了候选，对不上的部分自动退回逐楼摘要。只复用，不会生成新的总结。';
 const MIB = 1024 * 1024;
 const MAX_JSON_BYTES = 512 * 1024;
 // Stage eight: an import too large for one 2 MiB Host message goes up in chunks.
@@ -5139,9 +5142,19 @@ export function mount(container, api, context) {
       const other = str(result.archiveCardName);
       say(`已${isArchive ? '还原' : '导入'} ${floors} 楼，现在打开的是新周目「${runName(result.story)}」。`
         + (skipped ? `有 ${skipped} 行无法识别，已跳过。` : '')
+        + chaptersFound(result.story)
+        + (result.chaptersDropped === true ? '聊天里带有章节总结，但没有通过核对，这次没有采用，较早楼层仍用逐楼摘要。'
+          + '常见原因是正文或开场对不上、聊天里夹着系统消息或无法读取的行，或记录超出上限。' : '')
         + (other ? `这份存档原本属于《${other}》，已按当前角色卡续接。` : ''));
       focusNext = 'chat-import';
     }, { scope: 'desk' });
+  }
+
+  function chaptersFound(story) {
+    const info = story.pairedHistoryInfo;
+    if (!info) return '';
+    return `带有 ${info.chapters} 段章节总结，当前可用 ${info.usable} 段`
+      + (story.layeredSummary ? '。' : '，可在「本故事」里开启「复用章节总结」。');
   }
 
   // Both formats leave in chunks, so an archive is never capped by one Host message.
@@ -9908,6 +9921,13 @@ export function mount(container, api, context) {
           onchange: (on) => configure({ presetSummary: on }, !on ? '摘要改回内置要求。'
             : story.presetId ? '摘要改为只按预设的要求输出。' : '已开启。本故事还没选预设，暂时仍用内置要求。'),
         }) : null,
+        'layeredSummary' in story ? toggleRow({
+          focus: 'layered-summary', checked: story.layeredSummary === true, title: '复用章节总结',
+          meta: chapterSummaryHint(story.pairedHistoryInfo ?? { chapters: 0, usable: 0 }),
+          onchange: (on) => configure({ layeredSummary: on }, !on ? '不再复用章节总结，改回逐楼摘要。'
+            : story.pairedHistoryInfo?.usable ? `已开启，当前可用 ${story.pairedHistoryInfo.usable} 段章节总结。`
+              : '已开启。本周目暂时没有可用的章节总结，仍用逐楼摘要。'),
+        }) : null,
         toggleRow({
           focus: 'lore-recursion', checked: story.loreRecursion !== false, title: '世界书递归扫描',
           meta: '被触发的词条内容也参与扫描，可以再触发别的词条。',
@@ -10681,7 +10701,8 @@ export function mount(container, api, context) {
       fieldRow('写手子体', id('writerRole'), select('writerRole', roleOptions, '写手子体', 'new-role')),
       h('div', { class: 'ts-entries' },
         flagRow('memoryEnabled', '长期记忆摘要', '每楼附一段小总结，较早的楼层只带摘要，省上下文。'),
-        'presetSummary' in v ? flagRow('presetSummary', '由预设提供摘要', presetSummaryHint('下面')) : null),
+        'presetSummary' in v ? flagRow('presetSummary', '由预设提供摘要', presetSummaryHint('下面')) : null,
+        'layeredSummary' in v ? flagRow('layeredSummary', '复用章节总结', chapterSummaryHint()) : null),
       h('div', { class: 'ts-note-place' },
         savedNumber('new-recent', '开记忆时保留全文的最近楼数', v.recentFullFloors ?? 10, 1, 50,
           (n) => set({ recentFullFloors: n }, `开记忆时保留最近 ${n} 楼全文。`, 'new-recent')),

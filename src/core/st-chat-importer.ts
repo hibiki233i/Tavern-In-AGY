@@ -11,6 +11,10 @@ export interface StChatImportOptions {
   maxBytes?: number;
   /** Also return every alternative reply (`swipes`) with its own reasoning and stat_data. */
   includeSwipes?: boolean;
+  /** Keep the messages 柏宝书 hid from the model after summarizing them; their prose is still the chat. */
+  restoreBookHidden?: boolean;
+  /** Also return the header metadata and the rows each turn was built from. */
+  includeSources?: boolean;
 }
 
 export interface ImportedStChatResult {
@@ -23,6 +27,7 @@ export interface ImportedStChatResult {
   statDataTurnCount: number;
   characterName?: string;
   userName?: string;
+  sources?: { metadata: unknown; opening?: RawStMessage; turns: { users: RawStMessage[]; reply: RawStMessage | null }[] };
 }
 
 interface RawStMessage {
@@ -80,9 +85,16 @@ function greetingsMatch(a: string, b: string): boolean {
   return prefixLen >= 24 && na.slice(0, prefixLen) === nb.slice(0, prefixLen);
 }
 
+// is_system is how 柏宝书 keeps a summarized message out of the prompt. Its notices carry other flags.
+function isBookHidden(msg: RawStMessage) {
+  const extra = record(msg.extra);
+  return extra?.bbs_hidden === true && !extra.bbs_omit && !extra.bbs_internal_notice &&
+    !extra.tavern_hidden_turn && !extra.type;
+}
+
 // SillyTavern saves the opening with {{char}} / {{user}} (and the legacy <BOT> / <USER>) already
 // replaced, while a card keeps the macros. Compare against both forms.
-function greetingForms(greeting: string, names: { char?: string; user?: string }): string[] {
+export function greetingForms(greeting: string, names: { char?: string; user?: string }): string[] {
   const filled = greeting
     .replace(/\{\{char\}\}|<BOT>/gi, () => names.char ?? '{{char}}')
     .replace(/\{\{user\}\}|<USER>/gi, () => names.user ?? '{{user}}');
@@ -258,6 +270,7 @@ export function parseSillyTavernChatJsonl(
   let characterName: string | undefined;
   let userName: string | undefined;
   let chatVariables: Record<string, unknown> | undefined;
+  let metadata: unknown;
 
   if (isMetadataHeaderLine(parsedObjects[0])) {
     const meta = parsedObjects[0];
@@ -266,6 +279,7 @@ export function parseSillyTavernChatJsonl(
     }
     const headerName = readUserName(meta.user_name);
     userName = headerName === 'unused' ? undefined : headerName;
+    metadata = meta.chat_metadata;
     const vars = record(record(meta.chat_metadata)?.variables);
     if (vars) chatVariables = sanitizePlainObject(vars) as Record<string, unknown>;
     cursor = 1;
@@ -279,7 +293,7 @@ export function parseSillyTavernChatJsonl(
       skippedInvalidLines += 1;
       continue;
     }
-    if (item.is_system === true) {
+    if (item.is_system === true && !(options.restoreBookHidden && isBookHidden(item))) {
       skippedSystemCount += 1;
       continue;
     }
@@ -313,6 +327,9 @@ export function parseSillyTavernChatJsonl(
   let pendingUserDate: unknown;
   let pendingUserName: string | undefined;
   let pendingUserState: Record<string, unknown> | undefined;
+  let pendingUserRows: RawStMessage[] = [];
+  const sources: ImportedStChatResult['sources'] = options.includeSources
+    ? { metadata, ...(msgStart && { opening: messages[0] }), turns: [] } : undefined;
   const defaultUserName = userName ?? readUserName(options.fallbackUserName);
 
   const commitTurn = (userMessage: string | undefined, aiMsg: RawStMessage | null) => {
@@ -344,7 +361,9 @@ export function parseSillyTavernChatJsonl(
   };
 
   const flushTurn = (aiMsg: RawStMessage | null) => {
+    sources?.turns.push({ users: pendingUserRows, reply: aiMsg });
     commitTurn(pendingUserParts.length > 0 ? pendingUserParts.join('\n\n') : undefined, aiMsg);
+    pendingUserRows = [];
     pendingUserParts = [];
     pendingUserDate = undefined;
     pendingUserName = undefined;
@@ -360,6 +379,7 @@ export function parseSillyTavernChatJsonl(
       pendingUserName = name;
       pendingUserState = readState(msg, 0, record(msg.extra)) ?? pendingUserState;
       pendingUserParts.push(typeof msg.mes === 'string' ? msg.mes : '');
+      pendingUserRows.push(msg);
       if (pendingUserDate === undefined) {
         pendingUserDate = msg.send_date;
       }
@@ -381,5 +401,6 @@ export function parseSillyTavernChatJsonl(
     statDataTurnCount,
     characterName,
     userName,
+    ...(sources && { sources }),
   };
 }

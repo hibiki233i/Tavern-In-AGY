@@ -47,7 +47,7 @@ async function jobReply(method, params) {
   if (method === 'bg.stop' && key === jobs.get(id)?.key) jobs.delete(id);
   return {...story,backgroundJob:jobs.get(id) ?? null};
 }
-const allowed = new Set(['image.open','export.chunk','export.abort','floor.selectCandidate','floors.page','card.favorite','card.page','card.replacePreview','card.replace','defaults.save','upload.begin','upload.chunk','upload.abort','story.branch','library','get','story.configure','floor.edit','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
+const allowed = new Set(['image.open','export.chunk','export.abort','floor.selectCandidate','floors.page','card.favorite','card.page','card.replacePreview','card.replace','defaults.save','upload.begin','upload.chunk','upload.abort','story.importChat','story.branch','library','get','story.configure','floor.edit','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
 const server = createServer(async (req, res) => {
   if (req.headers.host === new URL(origin).host) {
     if (req.url === '/' || req.url === '/?sidebar') return res.end(html);
@@ -593,6 +593,53 @@ test('the preset-summary switch round-trips for this story and for new stories',
   await done;
   assert.equal((await rpc.library()).defaults.story.presetSummary, true);
   assert.equal((await rpc.create({json:JSON.stringify({data:{name:'新舟',first_mes:'hi'}})})).presetSummary, true);
+});
+
+test('an imported chat reports its chapter summaries and the reuse switch round-trips', async t => {
+  const leaf = n => ({id:'l'+n, text:`第${n}次见闻，记下了这一程的经过。`, swipe:0});
+  const jsonl = [{chat_metadata:{baibai_book:{summaries:[{id:'p1',level:1,childIds:['l1','l2'],text:'众人渡河。'}]}}},
+    {mes:'hi'}, ...Array.from({length:10},(_,i)=>[{is_user:true,mes:'行'+i},
+      {mes:'文'+i, extra:{bbs_leaf:leaf(i+1), tavern_memory_summary:leaf(i+1).text}}]).flat()]
+    .map(row=>JSON.stringify(row)).join('\n');
+  const story = await rpc.create({json:JSON.stringify({data:{name:'渡口',first_mes:'hi'}})});
+  const {page} = await reader(t,story);
+  const desk = async tab => {
+    await page.locator('[data-focus="desk-open"]').click();
+    await page.getByRole('tab',{name:tab}).click();
+  };
+  const saved = () => page.waitForResponse(res=>res.url()===origin+'/rpc' &&
+    ['story.configure','defaults.save'].includes(res.request().postDataJSON().method));
+  await desk('本故事');
+  const chooser = page.waitForEvent('filechooser');
+  await page.locator('[data-focus="chat-import"]').click();
+  await (await chooser).setFiles({name:'旧聊天.jsonl', mimeType:'application/jsonl', buffer:Buffer.from(jsonl)});
+  await page.locator('.ts-notice').filter({hasText:'带有 1 段章节总结，当前可用 1 段，可在「本故事」里开启'}).waitFor();
+  const own = page.locator('[data-focus="layered-summary"]');
+  assert.equal(await own.isChecked(), false);
+  await page.getByText('本周目记录了 1 段，当前可用 1 段。').waitFor();
+  let done = saved();
+  await own.check();
+  await done;
+  await page.locator('.ts-notice').filter({hasText:'当前可用 1 段章节总结'}).waitFor();
+  assert.equal(calls.filter(c=>c.method==='story.configure').at(-1).params.layeredSummary, true);
+  await restartBackend();
+  await page.reload();
+  await desk('本故事');
+  assert.equal(await own.isChecked(), true);
+  await page.getByRole('tab',{name:'通用设定'}).click();
+  const fresh = page.locator('[data-focus="new-layeredSummary"]');
+  assert.equal(await fresh.isChecked(), false);
+  done = saved();
+  await fresh.check();
+  await done;
+  assert.equal((await rpc.library()).defaults.story.layeredSummary, true);
+  // A chat whose summaries fail the check says so instead of silently using none.
+  await page.getByRole('tab',{name:'本故事'}).click();
+  const again = page.waitForEvent('filechooser');
+  await page.locator('[data-focus="chat-import"]').click();
+  const commented = jsonl + '\n' + JSON.stringify({mes:'旁注',is_system:true});
+  await (await again).setFiles({name:'旁注.jsonl', mimeType:'application/jsonl', buffer:Buffer.from(commented)});
+  await page.locator('.ts-notice').filter({hasText:'聊天里带有章节总结，但没有通过核对，这次没有采用'}).waitFor();
 });
 
 test('preset scripts can mount dependencies in the local Tavern document and import ST modules',async t=>{
