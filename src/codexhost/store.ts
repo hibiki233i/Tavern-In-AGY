@@ -32,7 +32,9 @@ export const THREAD_ID = /^[a-zA-Z0-9][\w-]{0,127}$/;
 export const MODEL_OPTION = /^[a-zA-Z0-9._:~-]{1,96}$/;
 export type WriterConfig = { model?: string; thinking?: string };
 export type DirectorBinding = WriterConfig & { thread: string; harness: ThreadHarness; createdAt: number };
-type WriterMetadata = WriterConfig & { writerRole?: string; writerThread?: string };
+type WriterMetadata = WriterConfig & { writerRole?: string; writerThread?: string;
+  /** model and thinking were read back from the writer's session; requested* is what was asked, where that differs. */
+  modelVerified?: true; requestedModel?: string; requestedThinking?: string };
 export type Pending = WriterMetadata & {
   /** external: the backend's own call to the external API, kept in memory only. */
   dispatchKind?: 'direct' | 'director' | 'external'; stage?: 'dispatching' | 'writing';
@@ -85,10 +87,13 @@ export function floorParts(f: Floor) {
   ];
 }
 
-export function writerMetadata({ model, thinking, writerRole, writerThread }: WriterMetadata): WriterMetadata {
+export function writerMetadata({ model, thinking, writerRole, writerThread, modelVerified, requestedModel,
+  requestedThinking }: WriterMetadata): WriterMetadata {
   return {
     ...(model === undefined ? {} : { model }), ...(thinking === undefined ? {} : { thinking }),
     ...(writerRole === undefined ? {} : { writerRole }), ...(writerThread === undefined ? {} : { writerThread }),
+    ...(modelVerified ? { modelVerified } : {}), ...(requestedModel === undefined ? {} : { requestedModel }),
+    ...(requestedThinking === undefined ? {} : { requestedThinking }),
   };
 }
 
@@ -107,7 +112,8 @@ export function candidatesOf(floor: Floor): Candidate[] {
 }
 
 export function activateCandidate(floor: Floor, candidates: Candidate[], index: number): Floor {
-  const { model, thinking, writerRole, writerThread, reasoning, imported, image, hidden, ...base } = floor;
+  const { model, thinking, writerRole, writerThread, modelVerified, requestedModel, requestedThinking,
+    reasoning, imported, image, hidden, ...base } = floor;
   const { harness, text, state, memorySummary, matchedLoreCount, durationMs } = candidates[index];
   return { ...base, candidates, activeCandidate: index, harness, text, state,
     memorySummary, matchedLoreCount, durationMs, ...sourceOf(candidates[index]), ...writerMetadata(candidates[index]) };
@@ -276,6 +282,8 @@ export type Library = {
   backgroundModels: Partial<Record<ThreadHarness, WriterConfig>>;
   /** The native subagent tier for background jobs when the director runs on Antigravity. */
   backgroundTier?: SubagentTier;
+  /** Dispatch writers with --watch false, so the director is not woken again when one finishes. */
+  skipWriterNotice?: true;
 };
 
 /** Built-in background model where the director's own model is not used. Other harnesses reuse the director's. */
@@ -408,6 +416,7 @@ export function readLibrary(file: string, warnings: string[] = []): Library {
   library.backgroundModels = normalizeWriterDefaults(library.backgroundModels);
   library.backgroundTier = normalizeBackgroundTier(library.backgroundTier);
   if (!library.backgroundTier) delete library.backgroundTier;
+  if (library.skipWriterNotice !== true) delete library.skipWriterNotice;
   for (const persona of library.personas) if (persona.avatar !== undefined && !IMAGE_ID.test(persona.avatar)) delete persona.avatar;
   try { library.externalApi = normalizeExternalApi(DEFAULT_EXTERNAL_API, library.externalApi ?? {}); }
   catch {

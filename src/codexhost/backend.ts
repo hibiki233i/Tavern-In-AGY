@@ -70,6 +70,8 @@ type Reply = {
 export type Runner = (args: string[], input?: string, timeoutMs?: number) => Promise<Reply>;
 const macCli = '/Applications/codexhost.app/Contents/MacOS/codexhost';
 const RPC_BUDGET_MS = 8_000;
+/** What the optional model lookup must leave of a poll's budget for the commit that follows it. */
+const COMMIT_RESERVE_MS = 1_500;
 
 // Host 0.47.1 kills the backend after 10 s. Share one deadline across all CLI calls in an RPC.
 function rpcRunner(run: Runner) {
@@ -313,10 +315,12 @@ type BackgroundMeta = Pick<BackgroundJob, 'targetOrdinal' | 'sheetUids' | 'input
   'imageTarget' | 'imageBase' | 'helperRequest' | 'helperClaimHash' | 'goalsPrefix'>;
 // An image job skips the analyzer's role and model and is delegated to the chosen image harness.
 type Delegate = { harness: Harness; model?: string; thinking?: string };
-function listedWriter(req: Directed, list: Reply) {
-  return list.threads?.find(t => t.title === req.writerTaskName && t.harnessId === req.harness &&
-    typeof t.threadId === 'string' && THREAD_ID.test(t.threadId) && t.threadId !== req.directorThread);
+// More than one only if the director ran the dispatch command twice: the first is read, a stop tries them all.
+function listedWriters(req: Directed, list: Reply) {
+  return list.threads?.filter(t => t.title === req.writerTaskName && t.harnessId === req.harness &&
+    typeof t.threadId === 'string' && THREAD_ID.test(t.threadId) && t.threadId !== req.directorThread) ?? [];
 }
+const listedWriter = (req: Directed, list: Reply) => listedWriters(req, list)[0];
 
 function dispatchedWriter(req: Directed, list: Reply, director: Reply) {
   const child = listedWriter(req, list);
@@ -336,6 +340,28 @@ function directorId(req: Directed) {
 
 function listChildren(req: Directed, run: Runner) {
   return run(['thread', 'list', '--parent', directorId(req), '--limit', '10']);
+}
+type WriterCommand = WriterConfig & { key: string; harness: Harness; role: string; taskName: string; cwd: string;
+  taskFile: string };
+// Spelled out in every dispatch, so a director that read an older role file runs the same command. The two
+// CODEXHOST variables stay literal for its shell; the paths were checked by prepareHandoff.
+function delegateCommand(c: WriterCommand, watch: boolean) {
+  if (!ROLE_SLUG.test(c.role) || [c.model, c.thinking].some(v => v && !MODEL_OPTION.test(v)))
+    throw Error('写手角色或模型配置无效。');
+  // 'none' and 'default' mean no option, as the dispatch line has always had them.
+  const option = (name: string, value?: string) => value && value !== 'default' ? ` --${name} "${value}"` : '';
+  return `"$CODEXHOST_CLI_PATH" delegate start --harness "${c.harness}"` +
+    option('role', c.role === 'none' ? undefined : c.role) + option('model', c.model) + option('thinking', c.thinking) +
+    ` --task-name "${c.taskName}" --cwd "${c.cwd}" --parent-thread "$CODEXHOST_THREAD_ID"` +
+    ` --watch ${watch} --task-file "${c.taskFile}" --request-id "${c.key}"`;
+}
+const RUN_ONCE = '只执行一次下面这条命令，原样照抄，失败也不重试：';
+
+// A model or level as a session list reports it, without the backend prefix a catalog id may carry.
+function reportedOption(value: unknown, harness: string) {
+  if (typeof value !== 'string') return;
+  const id = value.startsWith(harness + '/') ? value.slice(harness.length + 1) : value;
+  return MODEL_OPTION.test(id) ? id : undefined;
 }
 function check(reply:Reply, harness:Harness, thread:string) {
   if (reply.harnessId !== harness || reply.threadId !== thread) throw Error('线程或后端不匹配。');
@@ -588,6 +614,8 @@ export class Studio {
   private readonly externalRuns = new ExternalRuns();
   /** Finished helper generations, until the reader collects them. Never written to disk. */
   private readonly helperResults = new Map<string, { id: string; request: string; text: string; claimHash?: string }>();
+  /** One model lookup per turn, shared by concurrent polls and by a retried commit. */
+  private readonly modelLookups = new Map<string, Promise<Partial<Pending> | undefined>>();
   /** v0.11: the Gemini App writer's bridge, MCP config and AX helper. */
   readonly gemini: GeminiApp;
   constructor(private readonly dir: string, private run: Runner = cli(), private codexhostDir?: string,
@@ -800,6 +828,7 @@ export class Studio {
       if (v.backgroundTier === null) changes.backgroundTier = undefined;
       else changes.backgroundTier = subagentTier(v.backgroundTier as Story['subagentTier']);
     }
+    if (v.skipWriterNotice !== undefined) changes.skipWriterNotice = flag(v.skipWriterNotice as boolean) || undefined;
     this.updateLibrary(changes);
     return this.defaultsView();
   }
@@ -811,6 +840,7 @@ export class Studio {
       writers: this.data.writerDefaults, director: this.directorDefault(), builtInDirector: DEFAULT_DIRECTOR,
       background: this.data.backgroundModels, builtInBackground: BACKGROUND_DEFAULTS,
       backgroundTier: this.data.backgroundTier ?? BACKGROUND_TIER_DEFAULT, builtInBackgroundTier: BACKGROUND_TIER_DEFAULT,
+      skipWriterNotice: !!this.data.skipWriterNotice,
     } };
   }
   // Background jobs: the model set in 通用设定, else the built-in one, else the director's own.
@@ -2431,9 +2461,10 @@ export class Studio {
     return this.save({...reserved,preferredHarness:h,pending:{...pending,turnId:ack.turnId}});
   }
   private prepareHandoff(tier: boolean) {
-    // These paths are embedded literally in a single line and quoted by the director.
-    if (/[\x00-\x1f\x7f-\x9f\u2028\u2029"$`\\]| (?:taskFile|outFile|handoff)=/.test(this.handoffDir))
-      throw Error('调度目录含不安全字符。');
+    // These paths are embedded literally in a single line and quoted by the director. A writer session's
+    // command also names the working directory.
+    const unsafe = /[\x00-\x1f\x7f-\x9f\u2028\u2029"$`\\]| (?:taskFile|outFile|handoff)=/;
+    if (unsafe.test(this.handoffDir) || (!tier && unsafe.test(this.workspaceDir))) throw Error('调度目录含不安全字符。');
     ensureManagedRoles(this.codexhostDir);
     if (!tier) privateDir(this.workspaceDir);
     privateDir(this.handoffDir);
@@ -2544,7 +2575,8 @@ export class Studio {
     const fallback = saved?.model || saved?.thinking ? saved : shared;
     const config: WriterConfig = tier ? { model: 'subagent:' + tier } : writerConfig({
       model: p.model ?? fallback?.model ?? (h === 'antigravity' ? DEFAULT_DIRECTOR.model : undefined),
-      thinking: p.thinking ?? fallback?.thinking,
+      // A saved thinking level belongs to its saved model: another model may not offer it.
+      thinking: p.thinking ?? (p.model === undefined || p.model === fallback?.model ? fallback?.thinking : undefined),
     });
     const { prompt, matchedLore, summarySource } = await this.composeTurn(s, input, mode === 'regenerate',
       this.writerBudget(s, p), p.promptParts);
@@ -2574,10 +2606,13 @@ export class Studio {
       pending.stage = 'dispatching';
       pending.writerTaskName = '酒馆写手-' + key.slice(0, 8);
       next.writerModels = { ...s.writerModels, [h]: config };
-      directive = `[TAVERN_DISPATCH] turnKey=${key} role=${inlineWriter ? 'none' : writerRole} harness=${h}` +
+      const role = inlineWriter ? 'none' : writerRole;
+      const command = delegateCommand({ ...config, key, harness: h, role, taskName: pending.writerTaskName,
+        cwd: this.workspaceDir, taskFile }, !this.data.skipWriterNotice);
+      directive = `[TAVERN_DISPATCH] turnKey=${key} role=${role} harness=${h}` +
         ` model=${config.model ?? 'default'} thinking=${config.thinking ?? 'default'}` +
         ` taskName=${pending.writerTaskName} cwd=${this.workspaceDir} taskFile=${taskFile}\n` +
-        '请按 story-director 规则直接派发该写手子会话，不要读取 taskFile，不要自行撰写正文。';
+        '请按 story-director 规则直接派发该写手子会话，不要读取 taskFile，不要自行撰写正文。' + RUN_ONCE + '\n' + command;
     }
     writeFileSync(taskFile, task, { mode: 0o600, flag: 'wx' });
     try {
@@ -2637,17 +2672,21 @@ export class Studio {
     } else if (delegate) {
       const what = kind === 'image_gen' ? '配图' : '助手';
       job.writerTaskName = '酒馆' + what + '-' + key.slice(0, 8);
+      const command = delegateCommand({ ...delegate, key, role: 'none', taskName: job.writerTaskName,
+        cwd: this.workspaceDir, taskFile }, !this.data.skipWriterNotice);
       directive = `[TAVERN_DISPATCH] turnKey=${key} role=none harness=${delegate.harness}` +
         ` model=${delegate.model ?? 'default'} thinking=${delegate.thinking ?? 'default'}` +
         ` taskName=${job.writerTaskName} cwd=${this.workspaceDir} taskFile=${taskFile}\n` +
-        `请按 story-director 规则直接派发该${what}子会话，不要读取 taskFile，不要自行产出结果。`;
+        `请按 story-director 规则直接派发该${what}子会话，不要读取 taskFile，不要自行产出结果。` + RUN_ONCE + '\n' + command;
     } else {
       job.writerTaskName = '酒馆分析-' + key.slice(0, 8);
       const bg = this.backgroundModel(harness, director);
+      const command = delegateCommand({ ...bg, key, harness, role: 'story-analyzer', taskName: job.writerTaskName,
+        cwd: this.workspaceDir, taskFile }, !this.data.skipWriterNotice);
       directive = `[TAVERN_DISPATCH] turnKey=${key} role=story-analyzer harness=${harness}` +
         ` model=${bg.model ?? 'default'} thinking=${bg.thinking ?? 'default'}` +
         ` taskName=${job.writerTaskName} cwd=${this.workspaceDir} taskFile=${taskFile}\n` +
-        '请按 story-director 规则直接派发该分析子会话，不要读取 taskFile，不要自行产出结果。';
+        '请按 story-director 规则直接派发该分析子会话，不要读取 taskFile，不要自行产出结果。' + RUN_ONCE + '\n' + command;
     }
     writeFileSync(taskFile, task, { mode: 0o600, flag: 'wx' });
     try { this.saveRequest(s, job); }
@@ -3276,8 +3315,45 @@ export class Studio {
     if (reply.status !== 'completed' || reply.turn?.status !== 'completed' || !req.writerTurnId ||
         reply.result?.availability !== 'available' || !reply.result.text?.trim())
       throw Error('写手子会话未返回有效正文，未写入。请打开写手会话查看或放弃本轮。');
-    return 'kind' in req ? completeBackground!(story, req, reply.result.text) :
-      this.completeTurn(story, req, req.writerThread!, req.writerTurnId, reply.result.text, true);
+    if ('kind' in req) return completeBackground!(story, req, reply.result.text);
+    let lookup = this.modelLookups.get(req.key);
+    if (!lookup) {
+      this.modelLookups.set(req.key, lookup = this.lookupModel(req, run, started));
+      while (this.modelLookups.size > 16) this.modelLookups.delete(this.modelLookups.keys().next().value!);
+    }
+    const actual = await lookup;
+    // Stopped, discarded or committed by another poll while the sessions were being listed.
+    const latest = this.get(p);
+    if (latest.pending !== story.pending) return latest;
+    const saved = this.completeTurn(latest, { ...req, ...actual }, req.writerThread!, req.writerTurnId,
+      reply.result.text, true);
+    this.modelLookups.delete(req.key);
+    return saved;
+  }
+  /**
+   * What the writer's session says it ran on. Only a record for the floor: it never throws, is given less
+   * than the poll has left and answers nothing rather than hold the reply back.
+   */
+  private async lookupModel(req: Pending, run: Runner, started: number): Promise<Partial<Pending> | undefined> {
+    const room = RPC_BUDGET_MS - COMMIT_RESERVE_MS - (performance.now() - started);
+    if (room < 500) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const reply = await Promise.race([
+        run(['thread', 'list', '--cwd', this.workspaceDir, '--limit', '100']),
+        new Promise<undefined>(done => { timer = setTimeout(() => done(undefined), room); }),
+      ]);
+      const row: Record<string, unknown> | undefined = reply?.threads
+        ?.find(t => t?.threadId === req.writerThread && t?.harnessId === req.harness);
+      const model = reportedOption(row?.model, req.harness);
+      if (!model) return;
+      const thinking = reportedOption(row!.thinking, req.harness);
+      // A level the session did not report stays a request, never the level it ran on.
+      return { model, thinking, modelVerified: true,
+        requestedModel: req.model === model ? undefined : req.model,
+        requestedThinking: req.thinking === thinking ? undefined : req.thinking };
+    } catch { return; }
+    finally { clearTimeout(timer); }
   }
   private completeTurn(current: Story, req: Pending, thread: string, turnId: string, rawText: string,
     recoverProtectedPaths: boolean) {
@@ -3339,6 +3415,13 @@ export class Studio {
       check(ack, threadTarget(reply.harnessId!), reply.threadId!);
       if (!ack.cancelled || ack.turnId !== turnId) throw Error('未确认停止，请查看原线程。');
     };
+    const stopChild = async (child: ReturnType<typeof listedWriters>[number]) => {
+      const writer = await this.readWriter({ ...req, writerThread: child.threadId, writerTurnId: child.turnId }, run);
+      await cancel(writer, child.turnId ?? writer.turn?.turnId);
+    };
+    // Extra same-named children. Nothing they write can be committed, so none of them may hold up the stop,
+    // and they run side by side so that one failing or hanging leaves the others their time.
+    const stopExtras = (children: ReturnType<typeof listedWriters>) => Promise.allSettled(children.map(stopChild));
     const stopCurrentDirector = async () => {
       if (!active()) return;
       const director = await this.readDirector(req, run);
@@ -3357,16 +3440,21 @@ export class Studio {
         await cancel(writer, child.writerTurnId ?? writer.turn?.turnId);
       }
       if (req.directorTurnId && director.turn?.turnId === req.directorTurnId) await stopCurrentDirector();
+      // Last, so the cleanup cannot use up the time the director's own stop needs.
+      if (active()) await stopExtras(listedWriters(req, list).filter(t => t.threadId !== child?.writerThread));
     } else if (req.stage === 'writing') {
       const writer = await this.readWriter(req, run);
       await cancel(writer, req.writerTurnId ?? writer.turn?.turnId);
-    } else {
-      const child = listedWriter(req, await listChildren(req, run));
-      if (child && active()) {
-        const writer = await this.readWriter({ ...req, writerThread: child.threadId, writerTurnId: child.turnId }, run);
-        await cancel(writer, child.turnId ?? writer.turn?.turnId);
+      if (active()) {
+        const extras = await listChildren(req, run)
+          .then(list => listedWriters(req, list).filter(t => t.threadId !== req.writerThread)).catch(() => []);
+        if (active()) await stopExtras(extras);
       }
+    } else {
+      const [first, ...extras] = listedWriters(req, await listChildren(req, run));
+      if (first && active()) await stopChild(first);
       await stopCurrentDirector();
+      if (active()) await stopExtras(extras);
     }
     if (!active()) return this.get(stopping);
     const ref = { id: stopping.id, key: req.key };
@@ -3625,6 +3713,8 @@ function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbS
     analyzerSummary: addons.analyzerSummary(s, archive), dueBackground: addons.computeDueBackground(s, db, archive, opening),
     ...(s.pendingPlotPlan && { pendingPlotPlan: s.pendingPlotPlan }),
     ...(s.backgroundJob && { backgroundJob: s.backgroundJob }),
+    // Floors from this backend say whether their model was checked, so the reader may word it either way.
+    modelCheck: true,
     memoryEnabled: s.memoryEnabled, recentFullFloors: s.recentFullFloors,
     historyFloors: s.historyFloors, summaryFloors: s.summaryFloors, summaryLength: s.summaryLength,
     summaryPrompt: s.summaryPrompt, presetSummary: s.presetSummary, layeredSummary: s.layeredSummary,

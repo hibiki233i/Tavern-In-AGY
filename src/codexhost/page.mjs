@@ -346,7 +346,9 @@ function shortModel(id) {
   const raw = str(id);
   if (!raw.startsWith(SUBAGENT_PREFIX)) return bareModel(raw);
   const tier = raw.slice(SUBAGENT_PREFIX.length).trim() || 'inherit';
-  return `原生子代理 · ${SUBAGENT_TIERS.find((t) => t.id === tier)?.short ?? tier}`;
+  const short = SUBAGENT_TIERS.find((t) => t.id === tier)?.short ?? tier;
+  // A tier is only asked for: nothing reports which model the subagent ran on.
+  return `原生子代理 · ${tier === 'inherit' ? short : `请求 ${short}`}`;
 }
 const modelKey = (value) => bareModel(value).toLowerCase().replace(/[\s_]+/g, '-');
 const thinkingName = (id) => THINKING_NAMES.get(id) ?? id;
@@ -7970,11 +7972,24 @@ export function mount(container, api, context) {
   function modelNote(item) {
     const model = shortModel(item?.model);
     if (!model) return null;
-    const thinking = str(item.thinking);
     const role = str(item.writerRole);
-    const title = [`模型 ${model}`, thinking ? `思考 ${thinkingName(thinking)}` : '', role ? `写手子体 ${roleName(role)}` : '']
-      .filter(Boolean).join('，');
+    const title = [...modelFacts(item, model), role ? `写手子体 ${roleName(role)}` : ''].filter(Boolean).join('，');
     return h('span', { class: 'ts-model-note', title, text: model });
+  }
+
+  // What the tooltip may claim. Only a backend reporting modelCheck tells a name read back from the writer's
+  // session apart from the one asked for; an older one keeps the plain wording.
+  function modelFacts(item, model) {
+    const thinking = str(item.thinking) ? thinkingName(str(item.thinking)) : '';
+    if (str(item.model).startsWith(SUBAGENT_PREFIX)) return [model, '书房无法核实子代理实际用的模型'];
+    if (item.modelVerified === true) {
+      const asked = bareModel(item.requestedModel);
+      const askedThinking = str(item.requestedThinking) ? thinkingName(str(item.requestedThinking)) : '';
+      return [asked ? `请求 ${asked}，实际 ${model}` : `实际模型 ${model}`,
+        askedThinking ? `请求思考 ${askedThinking}${thinking ? `，实际 ${thinking}` : ''}` : thinking && `思考 ${thinking}`];
+    }
+    if (state.story?.modelCheck === true) return [`请求的模型 ${model}`, thinking && `请求思考 ${thinking}`];
+    return [`模型 ${model}`, thinking && `思考 ${thinking}`];
   }
 
   // The floor's own commands, set after its colophon like marginalia: drafts stay readable,
@@ -9214,9 +9229,10 @@ export function mount(container, api, context) {
       class: `ts-choice ts-writer-model ts-writer-tier${tiered ? '' : ' is-fixed'}`,
       'aria-label': '子代理模型档位', 'data-focus': 'subagent-tier',
       disabled: state.busy || state.writerSaving || Boolean(jobOf(story)) || !tiered,
-      title: tiered
-        ? 'Antigravity 原生子代理使用的模型档位；「继承导演」与导演用同一个模型'
-        : `${handName(director?.harness)} 的原生子代理沿用导演自己的模型`,
+      title: (tiered
+        ? '档位只是向导演引擎提出的请求，书房无法核实子代理实际用的模型；「继承导演」请求与导演用同一个模型。'
+        : `${handName(director?.harness)} 的原生子代理只能继承导演，书房无法核实它实际用的模型。`)
+        + '要指定具体模型，请用子会话模式。',
       onchange: (event) => pickTier(event.target.value),
     },
     (tiered ? SUBAGENT_TIERS : SUBAGENT_TIERS.slice(0, 1)).map((t) => h('option', { value: t.id, text: t.label })));
@@ -9890,7 +9906,8 @@ export function mount(container, api, context) {
     select.value = directed ? 'director' : 'direct';
     if (!directed) {
       return part('导演与调度', select,
-        h('p', { class: 'ts-hint', text: '每个后端要各自绑定一个专用会话；回滚、编辑或换稿之后，要重新绑定新会话。' }));
+        h('p', { class: 'ts-hint', text: '每个后端要各自绑定一个专用会话；回滚、编辑或换稿之后，要重新绑定新会话。'
+          + '模型和思考深度由绑定的会话自己决定，书房不传模型。' }));
     }
 
     const director = state.director;
@@ -9924,10 +9941,12 @@ export function mount(container, api, context) {
         : harness
           ? `每一轮由导演调用 ${handName(harness)} 的原生子代理执笔，写完即销毁，侧栏不会多出子会话；执笔后端固定为导演所在的 ${handName(harness)}。`
           : '每一轮由导演调用自己引擎的原生子代理执笔，写完即销毁；导演就位后，执笔后端会固定为导演所在的后端。';
+      const tierNote = execution === 'thread' ? '' : '子代理的档位只是请求，书房无法核实实际用的模型；要指定具体模型，请用子会话模式。';
       modeField = [
         h('label', { class: 'ts-label', for: modeId, text: '导演派发方式' }),
         modeSelect,
-        h('p', { class: 'ts-hint', text: harness || execution === 'subagent' ? explain : `${explain}原生子代理要等导演就位后才能选用。` }),
+        h('p', { class: 'ts-hint', text: (harness || execution === 'subagent' ? explain : `${explain}原生子代理要等导演就位后才能选用。`)
+          + tierNote }),
       ];
     }
 
@@ -10946,7 +10965,7 @@ export function mount(container, api, context) {
             `${name} 写手默认思考深度改为${value ? thinkingName(value) : '默认'}。`))));
     });
     return part('写手模型',
-      h('p', { class: 'ts-hint', text: '每一轮由酒馆导演派出的写手用这里的模型。还没在底栏选过模型的故事（包括新故事）都用它；在底栏为某个故事换了模型、或已经用这个后端写过一轮的故事，会记住自己的选择。' }),
+      h('p', { class: 'ts-hint', text: '每一轮由酒馆导演派出的写手用这里的模型。还没在底栏选过模型的故事（包括新故事）都用它；在底栏为某个故事换了模型、或已经用这个后端写过一轮的故事，会记住自己的选择。直连专用线程的故事由绑定的会话决定模型，不用这里的设定。' }),
       rows);
   }
 
@@ -10975,6 +10994,14 @@ export function mount(container, api, context) {
       h('p', { class: 'ts-hint', text: director
         ? `现在的导演会话：${handName(director.harness)}${director.model ? `，${shortModel(director.model)}` : ''}。改了上面的配置后，点「重建默认导演」才会用上。`
         : '还没有导演会话。点「启动默认导演」会按上面的配置新建一个，所有故事共用。' }),
+      // Only a backend that reports the setting can save it.
+      typeof d.skipWriterNotice === 'boolean' ? h('div', { class: 'ts-entries' }, toggleRow({
+        focus: 'director-skip-notice', checked: d.skipWriterNotice, title: '写手完稿后不再唤醒导演',
+        meta: '默认关闭：写手写完会再唤醒一次导演报信。开启后导演派出写手就结束，每轮少唤醒它一次，下一轮不用等它收尾；'
+          + '代价是导演窗口里不再出现「写手已完成」，书房照常自己读取结果。只对子会话派发（含后台任务）有效，原生子代理和 Gemini App 不受影响。',
+        onchange: (on) => saveDefaults({ skipWriterNotice: on },
+          on ? '写手完稿后不再唤醒导演。' : '写手完稿后照旧唤醒导演。', 'director-skip-notice'),
+      })) : null,
       h('div', { class: 'ts-archive' },
         h('button', {
           class: 'ts-ghost', type: 'button', 'data-focus': 'general-director-create', disabled: state.busy,
@@ -11021,7 +11048,7 @@ export function mount(container, api, context) {
       h('p', { class: 'ts-hint', text: '剧情规划、填表、档案分析这些后台任务由导演另开会话去跑，用这里的模型。按导演所在的后端分别设定。' }),
       rows,
       fieldRow('Antigravity 原生子代理档位', `ts-bg-tier-${uid}`, tierPick,
-        '故事选了「原生子代理」方式、导演又在 Antigravity 上时，后台任务用这个档位。'));
+        '故事选了「原生子代理」方式、导演又在 Antigravity 上时，后台任务按这个档位请求子代理。书房无法核实它实际用的模型；要指定具体模型，请用子会话模式。'));
   }
 
   function newStoryPart(d) {

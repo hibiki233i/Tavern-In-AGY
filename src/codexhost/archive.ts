@@ -28,6 +28,7 @@ const candidate = z.object({
   hidden: z.literal(true).optional(),
   matchedLoreCount: z.number().int().min(0).optional(), durationMs: z.number().min(0).optional(),
   model: option.optional(), thinking: option.optional(), writerRole: z.string().regex(ROLE_SLUG).optional(),
+  modelVerified: z.literal(true).optional(), requestedModel: option.optional(), requestedThinking: option.optional(),
 });
 
 // key, thread and writerThread belonged to the original playthrough's sessions and are not restored.

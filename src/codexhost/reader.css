@@ -590,7 +590,12 @@
 .ts-model-note {
   color: color-mix(in srgb, var(--hand) 50%, var(--ts-ink-muted));
   font-size: 11.5px;
-  overflow-wrap: anywhere;
+  /* One line in the colophon; the tooltip carries a long name in full. */
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Pending: the stripe fills top to bottom like ink soaking into paper. */

@@ -54,6 +54,8 @@ let live;
 let beforeHiding = false;
 // A case that sets this answers like a backend from before the preview explained itself.
 let beforeBreakdown = false;
+// A case that sets this answers like a backend from before it checked which model a writer ran on.
+let beforeModelCheck = false;
 const liveMethods = new Set(['start','sync','qrf.planStart','bg.sync','bg.stop','bg.discard','goals.save','goals.clear']);
 const server = createServer(async (req, res) => {
   if (req.headers.host === new URL(origin).host) {
@@ -92,6 +94,8 @@ const server = createServer(async (req, res) => {
         if (live?.oldBackend) value = JSON.parse(JSON.stringify(value, (key, item) => key === 'plotGoals' ? undefined : item));
         if (beforeHiding) value = JSON.parse(JSON.stringify(value, (key, item) => key === 'hiddenFloorCount' ? undefined : item));
         if (beforeBreakdown && method === 'previewDetail') delete value.breakdown;
+        if (beforeModelCheck) value = JSON.parse(JSON.stringify(value,
+          (key, item) => key === 'modelCheck' || key === 'skipWriterNotice' ? undefined : item));
         return res.end(JSON.stringify({value}));
       } catch (error) { return res.end(JSON.stringify({error:error.message})); }
     }
@@ -113,6 +117,7 @@ beforeEach(async () => {
   live = undefined;
   beforeHiding = false;
   beforeBreakdown = false;
+  beforeModelCheck = false;
   await restartBackend();
 });
 
@@ -1548,4 +1553,73 @@ test('an older backend keeps the plain context preview', async t => {
   beforeBreakdown = false;
   await openPreview(page);
   await sheet.locator('[data-part="history"]').waitFor();
+});
+
+test('reader floor tails word actual and requested models, and a long name stays inside a narrow sidebar', async t => {
+  const long = 'claude-opus-with-a-very-long-dated-preview-name-that-no-sidebar-can-fit-20270101';
+  const floor = more => ({harness:'claude-code',input:'',text:'河面起雾。',state:{},...more});
+  const json = JSON.stringify({version:1,floors:[
+    floor({model:long,thinking:'low',modelVerified:true,requestedModel:'opus',requestedThinking:'high'}),
+    floor({model:'sonnet',modelVerified:true}),
+    floor({model:'haiku',thinking:'high'}),
+    floor({harness:'antigravity',model:'subagent:pro'}),
+    floor({harness:'antigravity',model:'subagent:inherit'}),
+  ]});
+  const empty = await rpc.create({json:JSON.stringify({data:{name:'渡口',first_mes:'hi'}})});
+  const {story} = await rpc['story.importArchive']({id:empty.id,revision:empty.revision,json});
+  const {page} = await reader(t,story,true);
+  await page.setViewportSize({width:340,height:800});
+  const notes = page.locator('.ts-colophon .ts-model-note');
+  await notes.nth(4).waitFor();
+  assert.deepEqual(await notes.allTextContents(),
+    [long,'sonnet','haiku','原生子代理 · 请求 Pro','原生子代理 · 继承导演']);
+  const titles = await notes.evaluateAll(els => els.map(el => el.title));
+  assert.ok(titles[0].startsWith(`请求 opus，实际 ${long}，请求思考 `), titles[0]);
+  assert.match(titles[0], /，实际 /);
+  assert.ok(titles[1].startsWith('实际模型 sonnet'), titles[1]);
+  assert.ok(titles[2].startsWith('请求的模型 haiku，请求思考 '), titles[2]);
+  assert.match(titles[3], /^原生子代理 · 请求 Pro，书房无法核实/);
+  assert.match(titles[4], /^原生子代理 · 继承导演，书房无法核实/);
+  const fit = await notes.first().evaluate(el => ({clipped:el.scrollWidth > el.clientWidth,
+    right:el.getBoundingClientRect().right, ellipsis:getComputedStyle(el).textOverflow}));
+  assert.equal(fit.clipped, true);
+  assert.equal(fit.ellipsis, 'ellipsis');
+  assert.ok(fit.right <= 340, String(fit.right));
+  // Nothing in the manuscript is pushed sideways by the name.
+  assert.equal(await page.locator('.ts-floor').first().evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  // An older backend cannot say what was checked: its floors keep the plain wording.
+  beforeModelCheck = true;
+  await page.reload();
+  await notes.nth(4).waitFor();
+  assert.ok((await notes.nth(2).getAttribute('title')).startsWith('模型 haiku，思考 '));
+});
+
+test('reader saves the writer-notice switch, and an older backend shows none', async t => {
+  const story = await rpc.create({json:JSON.stringify({data:{name:'渡口',first_mes:'hi'}})});
+  const {page} = await reader(t,story,true);
+  await page.setViewportSize({width:340,height:800});
+  const general = async () => {
+    await page.locator('[data-focus="desk-open"]').click();
+    await page.getByRole('tab',{name:'通用设定'}).click();
+    await page.locator('[data-focus="default-director-hand"]').waitFor();
+  };
+  await general();
+  const toggle = page.locator('[data-focus="director-skip-notice"]');
+  assert.equal(await toggle.isChecked(), false);
+  assert.match(await page.locator('label.ts-entry').filter({has:toggle}).textContent(),
+    /少唤醒它一次[\s\S]*不再出现「写手已完成」[\s\S]*原生子代理和 Gemini App 不受影响/);
+  const done = page.waitForResponse(res => res.url()===origin+'/rpc' &&
+    res.request().postDataJSON().method === 'defaults.save');
+  await toggle.check();
+  await done;
+  assert.deepEqual(calls.filter(c => c.method === 'defaults.save').at(-1).params, {skipWriterNotice:true});
+  await restartBackend();
+  await page.reload();
+  await general();
+  assert.equal(await toggle.isChecked(), true);
+  beforeModelCheck = true;
+  await page.reload();
+  await general();
+  assert.equal(await toggle.count(), 0);
 });

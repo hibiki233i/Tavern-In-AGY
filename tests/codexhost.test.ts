@@ -1548,6 +1548,7 @@ it('installs only the three private native roles, refreshes them and lists valid
     if (i === 0) {
       expect(source).toContain('"$CODEXHOST_CLI_PATH" delegate start');
       expect(source).toContain('--parent-thread "$CODEXHOST_THREAD_ID" --watch true --task-file');
+      expect(source).toContain('--request-id "<turnKey>"');
       expect(source).toContain('[TAVERN_DISPATCHED]');
       expect(source).toContain('[TAVERN_SUBAGENT_DISPATCH]');
       expect(source).toContain('2. 严格按 <taskFile> 中的角色与任务要求产出完整结果（续写正文、剧情细纲、表格编辑或档案分析），禁止调用终端或读写任何其他文件。');
@@ -1614,7 +1615,10 @@ it('sends only a dispatch line and fixed instruction, then reads the listed chil
   expect(prompt).toContain('铜色船票只能用一次');
   expect(sent).toEqual(['[TAVERN_DISPATCH] turnKey=' + key +
     ' role=custom harness=claude-code model=opus-4.6:1~a thinking=high taskName=酒馆写手-' + key.slice(0, 8) +
-    ' cwd=' + workspace + ' taskFile=' + file + '\n请按 story-director 规则直接派发该写手子会话，不要读取 taskFile，不要自行撰写正文。']);
+    ' cwd=' + workspace + ' taskFile=' + file + '\n请按 story-director 规则直接派发该写手子会话，不要读取 taskFile，不要自行撰写正文。' +
+    '只执行一次下面这条命令，原样照抄，失败也不重试：\n"$CODEXHOST_CLI_PATH" delegate start --harness "claude-code" --role "custom"' +
+    ' --model "opus-4.6:1~a" --thinking "high" --task-name "酒馆写手-' + key.slice(0, 8) + '" --cwd "' + workspace +
+    '" --parent-thread "$CODEXHOST_THREAD_ID" --watch true --task-file "' + file + '" --request-id "' + key + '"']);
   expect(sent[0]).not.toMatch(/青禾|船票|渡口/);
   expect((await studio.sync(params)).pending?.stage).toBe('dispatching');
   children.push({ threadId: 'wrong', harnessId: 'codex', title: pending!.writerTaskName! },
