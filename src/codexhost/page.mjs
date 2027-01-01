@@ -98,6 +98,9 @@ function applyReading(node, reading) {
 const UNKNOWN_TAG_MODES = [
   ['fold', '折叠成可展开的小标签（默认）'], ['keep', '原样显示'], ['hide', '从正文里隐藏'],
 ];
+// where: which way the length fields lie from this switch.
+const presetSummaryHint = (where) => `开启后只用预设自己的摘要要求，${where}的长度和额外要求不生效；没选预设时仍用内置要求。`
+  + '能识别 <memory_summary>、<wave_summary>、<summary>，其他格式的楼层以后按正文开头节选。表格接管长期记忆时仍以表格为准，不受此开关影响。';
 const MIB = 1024 * 1024;
 const MAX_JSON_BYTES = 512 * 1024;
 // Stage eight: an import too large for one 2 MiB Host message goes up in chunks.
@@ -5025,8 +5028,12 @@ export function mount(container, api, context) {
   function saveSummaryAsk() {
     const ask = state.desk.summaryAsk;
     if (!ask || ask.text.trim() === ask.base || state.busy) return;
-    configure({ summaryPrompt: ask.text }, ask.text.trim() ? '摘要要求已保存，从下一楼起生效。' : '已清空摘要的额外要求。');
+    configure({ summaryPrompt: ask.text }, !ask.text.trim() ? '已清空摘要的额外要求。'
+      : presetAsksSummary(state.story) ? '摘要要求已保存。本故事由预设提供摘要，暂不生效。' : '摘要要求已保存，从下一楼起生效。');
   }
+
+  // False too for a backend that reports no presetSummary, and with no preset selected.
+  const presetAsksSummary = (story) => story?.presetSummary === true && !!story.presetId;
 
   function saveNote() {
     const note = state.desk.note;
@@ -9880,7 +9887,8 @@ export function mount(container, api, context) {
         savedNumber('ctx-summaries', '摘要最多几条', story.summaryFloors ?? 40, 0, 200,
           (n) => configure({ summaryFloors: n }, n ? `记忆摘要最多带入 ${n} 条。` : '不再带入较早楼层的摘要。')),
         savedNumber('ctx-summary-length', '每条摘要约几字', story.summaryLength ?? 200, 50, 1000,
-          (n) => configure({ summaryLength: n }, `每楼摘要改为约 ${n} 字。`))),
+          (n) => configure({ summaryLength: n }, presetAsksSummary(story)
+            ? `已记下每楼约 ${n} 字。本故事由预设提供摘要，暂不生效。` : `每楼摘要改为约 ${n} 字。`))),
       h('p', { class: 'ts-hint', text: memory
         ? '开着记忆摘要时，最近几楼用上面「保留全文的最近楼数」，再往前按摘要条数带入。上下文超过 256 KiB 时仍会先去掉最早的楼层。'
         : '摘要条数和长度在开启记忆摘要后生效。上下文超过 256 KiB 时仍会先去掉最早的楼层。' }),
@@ -9895,6 +9903,11 @@ export function mount(container, api, context) {
       }),
       h('div', { class: 'ts-row ts-row-end' }, save),
       h('div', { class: 'ts-entries' },
+        'presetSummary' in story ? toggleRow({
+          focus: 'preset-summary', checked: story.presetSummary === true, title: '由预设提供摘要', meta: presetSummaryHint('上面'),
+          onchange: (on) => configure({ presetSummary: on }, !on ? '摘要改回内置要求。'
+            : story.presetId ? '摘要改为只按预设的要求输出。' : '已开启。本故事还没选预设，暂时仍用内置要求。'),
+        }) : null,
         toggleRow({
           focus: 'lore-recursion', checked: story.loreRecursion !== false, title: '世界书递归扫描',
           meta: '被触发的词条内容也参与扫描，可以再触发别的词条。',
@@ -10667,7 +10680,8 @@ export function mount(container, api, context) {
       ], '调度方式', 'new-dispatch')),
       fieldRow('写手子体', id('writerRole'), select('writerRole', roleOptions, '写手子体', 'new-role')),
       h('div', { class: 'ts-entries' },
-        flagRow('memoryEnabled', '长期记忆摘要', '每楼附一段小总结，较早的楼层只带摘要，省上下文。')),
+        flagRow('memoryEnabled', '长期记忆摘要', '每楼附一段小总结，较早的楼层只带摘要，省上下文。'),
+        'presetSummary' in v ? flagRow('presetSummary', '由预设提供摘要', presetSummaryHint('下面')) : null),
       h('div', { class: 'ts-note-place' },
         savedNumber('new-recent', '开记忆时保留全文的最近楼数', v.recentFullFloors ?? 10, 1, 50,
           (n) => set({ recentFullFloors: n }, `开记忆时保留最近 ${n} 楼全文。`, 'new-recent')),

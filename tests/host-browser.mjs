@@ -47,7 +47,7 @@ async function jobReply(method, params) {
   if (method === 'bg.stop' && key === jobs.get(id)?.key) jobs.delete(id);
   return {...story,backgroundJob:jobs.get(id) ?? null};
 }
-const allowed = new Set(['image.open','export.chunk','export.abort','floor.selectCandidate','floors.page','card.favorite','card.page','card.replacePreview','card.replace','upload.begin','upload.chunk','upload.abort','story.branch','library','get','story.configure','floor.edit','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
+const allowed = new Set(['image.open','export.chunk','export.abort','floor.selectCandidate','floors.page','card.favorite','card.page','card.replacePreview','card.replace','defaults.save','upload.begin','upload.chunk','upload.abort','story.branch','library','get','story.configure','floor.edit','helper.chunk','helper.store','helper.worldbook','helper.messages','helper.library']);
 const server = createServer(async (req, res) => {
   if (req.headers.host === new URL(origin).host) {
     if (req.url === '/' || req.url === '/?sidebar') return res.end(html);
@@ -561,6 +561,38 @@ test('Gemini App and the external API can be picked as writers, the API even bef
   assert.equal(rows.size, 1);
   assert.deepEqual(await pills.locator('.ts-hand-short').allTextContents(), ['Claude','AGY','Codex','Gemini','API']);
   await side.page.getByRole('radio',{name:'外部 API'}).waitFor();
+});
+
+test('the preset-summary switch round-trips for this story and for new stories', async t => {
+  const {preset} = await rpc['preset.import']({name:'合成预设',json:JSON.stringify({main_prompt:'用 <summary></summary> 写小结。'})});
+  const story = await rpc['story.configure']({...await rpc.create({json:JSON.stringify({data:{name:'渡口',first_mes:'hi'}})}),
+    presetId:preset.id, memoryEnabled:true});
+  const {page} = await reader(t,story);
+  const saved = () => page.waitForResponse(res=>res.url()===origin+'/rpc' &&
+    ['story.configure','defaults.save'].includes(res.request().postDataJSON().method));
+  const desk = async () => {
+    await page.locator('[data-focus="desk-open"]').click();
+    await page.getByRole('tab',{name:'本故事'}).click();
+  };
+  await desk();
+  const own = page.locator('[data-focus="preset-summary"]');
+  assert.equal(await own.isChecked(), false);
+  let done = saved();
+  await own.check();
+  await done;
+  assert.deepEqual(calls.filter(c=>c.method==='story.configure').at(-1).params.presetSummary, true);
+  await restartBackend();
+  await page.reload();
+  await desk();
+  assert.equal(await own.isChecked(), true);
+  await page.getByRole('tab',{name:'通用设定'}).click();
+  const fresh = page.locator('[data-focus="new-presetSummary"]');
+  assert.equal(await fresh.isChecked(), false);
+  done = saved();
+  await fresh.check();
+  await done;
+  assert.equal((await rpc.library()).defaults.story.presetSummary, true);
+  assert.equal((await rpc.create({json:JSON.stringify({data:{name:'新舟',first_mes:'hi'}})})).presetSummary, true);
 });
 
 test('preset scripts can mount dependencies in the local Tavern document and import ST modules',async t=>{

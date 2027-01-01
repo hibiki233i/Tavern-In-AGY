@@ -10,6 +10,7 @@ import { isHostEjsLoaded, renderDisplayText } from '../src/codexhost/composer.js
 import { loreEntryFrom, storeLibraryVariables } from '../src/codexhost/helper-host.js';
 import { ExternalRuns, maskApiKey, type ProxyFn } from '../src/codexhost/external-api.js';
 import { activate, Studio, SETUP, cli, type Runner } from '../src/codexhost/backend.js';
+import type { GeminiApp } from '../src/codexhost/gemini.js';
 import { newTableDb, applyTableFillOutput, tableForPrefix } from '../src/codexhost/memory-addons.js';
 import { parseLorebookJson } from '../src/core/lorebook-engine.js';
 import { nativeWorldInfo } from '../src/core/world-info.js';
@@ -5396,4 +5397,234 @@ it('retains distinct run names, books, favorites and shared avatar if a multi-ru
     embeddedLorebook:{entries:[{content:'铜色船票只能用一次。'}]}});
   expect(reload.get(b).card.avatarImage).toEqual(reload.get(a).card.avatarImage);
   expect(reload.cardPage({favorites:true}).cards).toMatchObject([{id:a.cardId,favorite:true}]);
+});
+
+const BUILTIN_SUMMARY = '请在正文末尾、<update> 之前或之外，用 <memory_summary>...</memory_summary> 包裹';
+const PRESET_SUMMARY = '小总结只按本轮预设的要求输出一份，沿用预设格式。本轮预设未要求时省略，不沿用此前轮次的摘要规则。';
+const TABLE_SUMMARY = '本轮由表格维护长期记忆，请省略楼层摘要。';
+const ROLE_SUMMARY = '、<memory_summary>本楼摘要</memory_summary>';
+const occurrences = (text: string, part: string) => text.split(part).length - 1;
+const summaryPreset = (studio: Studio, name = '摘要预设') => studio.importPreset({ name,
+  json: JSON.stringify({ main_prompt: '正文后用 <summary>一句话</summary> 写小结。' }) });
+
+function summaryFixture() {
+  const base = directorFixture();
+  const proxy = vi.fn<ProxyFn>().mockImplementation(() => new Promise(() => {}));
+  const gemini = { ready: () => true, helper: () => join(base.dir, 'gemini', 'gemini-ax'), refresh: vi.fn(),
+    sweep: vi.fn(() => 0), check: vi.fn(() => true), stop: vi.fn(() => true), forget: vi.fn(), recordUsage: vi.fn() };
+  const studio = new Studio(base.dir, base.run, base.host, proxy, gemini as unknown as GeminiApp);
+  return { ...base, studio, proxy, setup: () => studio.setupDirector({ mode: 'create' }) };
+}
+type WritingPath = 'direct' | 'thread' | 'subagent' | 'external' | 'gemini';
+// What actually leaves the backend for one turn: the task text, the system message and the director's line.
+async function sendTurn(f: ReturnType<typeof summaryFixture>, path: WritingPath) {
+  const { studio, cc, selection } = f;
+  const turn = (extra: object) => ({ ...selection, revision: studio.get(cc).revision, ...extra });
+  const handoff = (file: string) => readFileSync(join(f.handoff, file), 'utf8');
+  if (path === 'direct') {
+    await studio.bind({ ...cc, revision: studio.get(cc).revision });
+    await studio.start({ ...cc, revision: studio.get(cc).revision });
+    return { task: f.sent.at(-1)!, system: '', directive: '' };
+  }
+  if (path === 'external') {
+    studio.saveExternalApi({ settings: externalSettings, apiKey: privateKey });
+    await studio.start(turn({ harness: 'external-api' }));
+    const { messages } = (f.proxy.mock.calls.at(-1)![0] as unknown as
+      { payload: { messages: { content: string }[] } }).payload;
+    expect(messages).toHaveLength(2);
+    return { system: messages[0].content, task: messages[1].content, directive: '' };
+  }
+  const { pending } = await studio.start(turn(path === 'gemini' ? { harness: 'gemini-app' }
+    : { dispatchMode: 'director', directorMode: path, harness: path === 'subagent' ? 'antigravity' : 'claude-code' }));
+  return { task: handoff(pending!.handoffFile!), system: '', directive: f.sent.at(-1)! };
+}
+
+it.each((['direct', 'thread', 'subagent', 'external', 'gemini'] as const).flatMap(path =>
+  (['builtin', 'none', 'preset', 'table'] as const).map(source => [path, source] as const)))(
+  'sends %s writers only the %s summary rule', async (path, source) => {
+    const f = summaryFixture(), { studio, cc, host } = f;
+    await f.setup();
+    const preset = summaryPreset(studio);
+    const s = studio.configure({ ...cc, presetId: preset.id, memoryEnabled: source !== 'none',
+      presetSummary: source !== 'builtin',
+      ...(source === 'table' && { memoryLongTermMode: 'table_db_takeover' as const, tableDbConfig: { enabled: true } }) });
+    if (source === 'table') studio.editTable({ ...s, sheetUid, cells: ['雨天'] }, 'addRow');
+    const sent = await sendTurn(f, path);
+    const everything = [sent.system, sent.task].join('\n');
+    const replaced = source === 'preset' || source === 'table';
+    expect(sent.task).toContain('查看船票');
+    expect(occurrences(everything, BUILTIN_SUMMARY)).toBe(source === 'builtin' ? 1 : 0);
+    expect(occurrences(everything, PRESET_SUMMARY)).toBe(source === 'preset' ? 1 : 0);
+    expect(occurrences(everything, TABLE_SUMMARY)).toBe(source === 'table' ? 1 : 0);
+    if (replaced) expect(everything).not.toContain('<memory_summary>');
+    if (path === 'direct') return;
+    const full = readRoleInstructions('story-writer', host);
+    expect(full).toContain(ROLE_SUMMARY);
+    const expected = replaced ? full.replace(ROLE_SUMMARY, '') : full;
+    if (path === 'external') expect(sent.system).toBe(expected);
+    else if (path === 'subagent') expect(sent.task.startsWith(expected + '\n\n')).toBe(true);
+    else if (path === 'gemini') expect(sent.task).toContain('\n' + expected + '\n\n');
+    else if (replaced) {
+      expect(sent.directive).toContain('role=none harness=claude-code');
+      expect(sent.task.startsWith(expected + '\n\n')).toBe(true);
+    } else {
+      // CodexHost applies the untouched managed role itself, so the task file holds only the turn.
+      expect(sent.directive).toContain('role=story-writer harness=claude-code');
+      expect(sent.task).not.toContain('只续写一楼');
+    }
+    expect(studio.get(cc).writerRole).toBe('story-writer');
+  });
+
+it('leaves a custom writer role as written when the preset provides the summary', async () => {
+  const f = summaryFixture(), { studio, cc, host } = f;
+  await f.setup();
+  const body = '自定义写手' + ROLE_SUMMARY;
+  writeFileSync(join(host, 'roles', 'sailor.md'),
+    '---\nname: 水手\ndescription: 航行\nharnessId: codex\navatar: builtin:writer-otter\naccentColor: mist\n---\n' + body);
+  studio.configure({ ...cc, presetId: summaryPreset(studio).id, memoryEnabled: true, presetSummary: true,
+    writerRole: 'sailor' });
+  expect((await sendTurn(f, 'external')).system).toBe(body);
+});
+
+it('keeps old saves and the switched-off story on the built-in summary request, word for word', async () => {
+  const { cc, dir, studio, sent } = fixture();
+  const preset = summaryPreset(studio);
+  studio.configure({ ...cc, memoryEnabled: true, presetId: preset.id });
+  const file = join(dir, 'stories-v1.json');
+  const [saved] = JSON.parse(readFileSync(file, 'utf8'));
+  expect(saved.presetSummary).toBe(false);
+  delete saved.presetSummary;
+  writeFileSync(file, JSON.stringify([saved]));
+  const old = new Studio(dir);
+  const view = old.view(old.get(cc));
+  expect(view.presetSummary).toBe(false);
+  expect(JSON.parse(JSON.stringify(view))).toStrictEqual(view);
+  const params = { ...cc, revision: saved.revision };
+  const prompt = old.preview(params);
+  expect(prompt.endsWith('标签内填写有效的 JSON Patch 数组。\n' + BUILTIN_SUMMARY +
+    '约 150–250 字的客观剧情小总结。')).toBe(true);
+  expect(occurrences(prompt, BUILTIN_SUMMARY)).toBe(1);
+  expect(prompt).not.toContain(PRESET_SUMMARY);
+  writeFileSync(file, JSON.stringify([{ ...saved, presetSummary: 'yes' }]));
+  expect(new Studio(dir).get(cc).presetSummary).toBe(false);
+  expect(sent).toEqual([]);
+});
+
+it('follows the switch, the bound preset and the table on the very next turn', async () => {
+  const { cc, studio, sent, finish } = fixture();
+  const first = summaryPreset(studio), second = summaryPreset(studio, '另一套');
+  studio.configure({ ...cc, memoryEnabled: true, presetSummary: true, summaryPrompt: '记下人物关系' });
+  await studio.bind({ ...cc, revision: studio.get(cc).revision });
+  const next = async (change: object) => {
+    studio.configure({ ...cc, revision: studio.get(cc).revision, ...change });
+    await studio.start({ ...cc, revision: studio.get(cc).revision });
+    const text = sent.at(-1)!;
+    finish(cc.thread, '靠岸。');
+    await studio.sync(cc);
+    return text;
+  };
+  const builtin = (text: string) => {
+    expect(occurrences(text, BUILTIN_SUMMARY)).toBe(1);
+    expect(text).toContain('摘要的额外要求：记下人物关系');
+    expect(text).not.toContain(PRESET_SUMMARY);
+  };
+  const fromPreset = (text: string) => {
+    expect(occurrences(text, PRESET_SUMMARY)).toBe(1);
+    expect(text).not.toContain(BUILTIN_SUMMARY);
+    expect(text).not.toMatch(/摘要的额外要求|字的客观剧情小总结/);
+  };
+  // The switch alone, with no preset, must not leave the story without a summary request.
+  builtin(await next({}));
+  fromPreset(await next({ presetId: first.id }));
+  fromPreset(await next({}));
+  builtin(await next({ presetSummary: false }));
+  fromPreset(await next({ presetSummary: true, presetId: second.id }));
+  builtin(await next({ presetId: null }));
+  // Hybrid memory keeps floor summaries, so the switch still decides.
+  const s = studio.configure({ ...cc, revision: studio.get(cc).revision, presetId: first.id,
+    memoryLongTermMode: 'hybrid_both', tableDbConfig: { enabled: true } });
+  studio.editTable({ ...s, sheetUid, cells: ['雨天'] }, 'addRow');
+  fromPreset(await next({}));
+  builtin(await next({ presetSummary: false }));
+});
+
+it.each(['summary', 'wave_summary', 'memory_summary'])(
+  'saves a preset-format <%s> receipt and recalls it once', async tag => {
+    const { cc, studio, sent, finish, dir } = fixture();
+    studio.configure({ ...cc, memoryEnabled: true, presetSummary: true, recentFullFloors: 1,
+      presetId: summaryPreset(studio).id });
+    await studio.bind({ ...cc, revision: studio.get(cc).revision });
+    for (const reply of [`船离岸了。\n<${tag}>旅人交出铜票</${tag}>`, '雾散了。']) {
+      await studio.start({ ...cc, revision: studio.get(cc).revision });
+      finish(cc.thread, reply);
+      await studio.sync(cc);
+    }
+    const saved = new Studio(dir).get(cc);
+    expect(saved.floors.map(f => f.memorySummary)).toEqual(['旅人交出铜票', undefined]);
+    await studio.start({ ...cc, revision: studio.get(cc).revision, input: '上岸' });
+    expect(occurrences(sent.at(-1)!, '旅人交出铜票')).toBe(1);
+    expect(sent.at(-1)).toContain('[第 1 楼摘要] 旅人交出铜票');
+  });
+
+it('stores one summary from a doubled receipt and excerpts a floor whose preset wrote none', async () => {
+  const { cc, studio, sent, finish } = fixture();
+  studio.configure({ ...cc, memoryEnabled: true, presetSummary: true, recentFullFloors: 1,
+    presetId: summaryPreset(studio).id });
+  await studio.bind({ ...cc, revision: studio.get(cc).revision });
+  const turn = async (reply: string) => {
+    await studio.start({ ...cc, revision: studio.get(cc).revision });
+    finish(cc.thread, reply);
+    return studio.sync(cc);
+  };
+  await turn('船离岸了。<memory_summary>内置那份</memory_summary><summary>预设那份</summary>');
+  const saved = await turn('雾气很重，看不见对岸。');
+  expect(saved.floors[0].memorySummary).toBe('内置那份');
+  expect(saved.draft).toBeUndefined();
+  expect((await turn('靠岸。')).floors[1].memorySummary).toBeUndefined();
+  await studio.start({ ...cc, revision: studio.get(cc).revision });
+  const prompt = sent.at(-1)!;
+  expect(occurrences(prompt, '内置那份')).toBe(1);
+  expect(prompt).not.toContain('预设那份');
+  expect(prompt).toContain('[第 2 楼摘要] 雾气很重，看不见对岸。');
+});
+
+it('stores the preset-summary switch, its new-story default and the copy a branch takes', async () => {
+  const { cc, dir } = fixture();
+  const { call } = api(dir);
+  expect((await call('get', cc)).presetSummary).toBe(false);
+  expect((await call('library')).defaults.story.presetSummary).toBe(false);
+  for (const presetSummary of ['yes', 1, null]) {
+    await expect(call('story.configure', { ...cc, presetSummary })).rejects.toThrow();
+    await expect(call('defaults.save', { story: { presetSummary } })).rejects.toThrow();
+  }
+  await call('defaults.save', { story: { presetSummary: true } });
+  expect((await api(dir).call('library')).defaults.story.presetSummary).toBe(true);
+  expect((await call('get', cc)).presetSummary).toBe(false);
+  const created = await call('create', { json: JSON.stringify(card) });
+  const made = created.view ?? created;
+  expect(made.presetSummary).toBe(true);
+  const changed = await call('story.configure', { ...cc, presetSummary: true });
+  expect(changed.presetSummary).toBe(true);
+  expect((await api(dir).call('get', cc)).presetSummary).toBe(true);
+  await call('defaults.save', { story: null });
+  const branch = await call('story.branch', { id: cc.id, revision: changed.revision, fromFloor: 0 });
+  expect(branch.story.presetSummary).toBe(true);
+});
+
+it('still leaves room for the inlined thread writer when the history fills the task file', async () => {
+  const f = summaryFixture(), { studio, cc } = f;
+  await f.setup();
+  studio.configure({ ...cc, presetId: summaryPreset(studio).id, memoryEnabled: true, presetSummary: true,
+    recentFullFloors: 20 });
+  const jsonl = [{ chat_metadata: {} }, ...Array.from({ length: 12 }, (_, i) => [
+    { is_user: true, mes: '第' + i + '次登船' }, { mes: '浪'.repeat(10_000) }]).flat()].map(x => JSON.stringify(x)).join('\n');
+  const imported = studio.importChat({ id: cc.id, revision: studio.get(cc).revision, jsonl });
+  const story = { id: imported.story.id };
+  const { pending } = await studio.start({ ...story, revision: studio.get(story).revision, harness: 'claude-code',
+    input: '查看船票', dispatchMode: 'director', directorMode: 'thread' });
+  const task = readFileSync(join(f.handoff, pending!.handoffFile!), 'utf8');
+  expect(f.sent.at(-1)).toContain('role=none');
+  expect(Buffer.byteLength(task)).toBeLessThanOrEqual(256 * 1024);
+  expect(Buffer.byteLength(task)).toBeGreaterThan(200 * 1024);
+  expect(occurrences(task, PRESET_SUMMARY)).toBe(1);
 });

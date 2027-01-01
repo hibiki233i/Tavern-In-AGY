@@ -12,7 +12,7 @@ import { compilePreset, compareInChatDepthBlocks } from '../core/preset-parser.j
 import { applyRegexScripts, closeDanglingCotTags, foldUnknownCustomTags, resolveRegexScripts,
   sanitizeStaticHtml, splitFloorSegments, stripInitVarBlocks, type FloorSegment } from '../core/regex-engine.js';
 import { blankSpans, findProtectedSpans, removeSpans, type TextSpan } from '../core/text-ranges.js';
-import type { Lorebook, LorebookEntry, RegexScript } from '../core/types.js';
+import type { Lorebook, LorebookEntry, Preset, RegexScript } from '../core/types.js';
 import { getEffectiveDbBoundaryOrdinal, hasAnyDbDataRows } from '../core/table-db-engine.js';
 import type { PendingPlotPlan, StoryTableDatabaseState } from '../core/table-db-types.js';
 import { buildTableDatabaseLorebook } from '../core/table-db-worldbook.js';
@@ -153,6 +153,19 @@ export function tableTakesOver(s: Story, options: MemoryContext) {
     s.tableDbConfig.enabled && hasAnyDbDataRows(options.tableDbState);
 }
 
+/** Who asks for this turn's floor summary. Both the prompt and the managed writer role follow it. */
+export type SummarySource = 'table' | 'preset' | 'builtin' | 'none';
+
+export function summarySource(s: Story, preset: Preset | null, options: MemoryContext): SummarySource {
+  if (!s.memoryEnabled) return 'none';
+  if (tableTakesOver(s, options)) return 'table';
+  // With no preset there is nobody else to ask, so the built-in request stays.
+  return s.presetSummary && preset ? 'preset' : 'builtin';
+}
+
+// A bound thread still holds earlier turns' requests, so this goes out every turn, as the built-in one does.
+const PRESET_SUMMARY_LINE = '小总结只按本轮预设的要求输出一份，沿用预设格式。本轮预设未要求时省略，不沿用此前轮次的摘要规则。';
+
 export type PromptPart = { role: 'system' | 'user' | 'assistant'; content: string };
 const partRole = (role: unknown): PromptPart['role'] => role === 'user' || role === 'assistant' ? role : 'system';
 
@@ -291,9 +304,10 @@ export function planningContext(s: Story, input: string, library: Library, optio
 export function composePrompt(s: Story, input: string, library: Library, options: PromptOptions = {}) {
   const { card, player } = s;
   const turn = prepareTurn(s, input, library, options);
-  const { ctx, floors, opening, action, hits, names, preset, persona, takeover, history,
+  const { ctx, floors, opening, action, hits, names, preset, persona, history,
     summaryWeights, limit, renderEjs, expand } = turn;
   let { summaries } = turn;
+  const summary = summarySource(s, preset, options);
   const plan = options.plotPlan;
   const promoted: typeof hits = [];
   if (plan?.loreIndexDigest && plan.promotedLoreCodes?.length) {
@@ -366,8 +380,8 @@ export function composePrompt(s: Story, input: string, library: Library, options
     ...blocks.filter(b => b.depth <= 0).map(b => ({ role: partRole(b.role), content: b.text })),
     sys(compiled?.trailingPostBlocks.join('\n\n') || expand(card.postHistoryInstructions)),
     sys(outputRules),
-    sys(takeover ? '本轮由表格维护长期记忆，请省略楼层摘要。' : ''),
-    sys(s.memoryEnabled && !takeover ? summaryInstruction(s) : ''),
+    sys(summary === 'table' ? '本轮由表格维护长期记忆，请省略楼层摘要。' : ''),
+    sys(summary === 'builtin' ? summaryInstruction(s) : summary === 'preset' ? PRESET_SUMMARY_LINE : ''),
   ];
   if (injections) tailParts.push(...injections.finish().map(sys));
   const tail = tailParts.map(part => part.content).filter(Boolean);
@@ -423,7 +437,8 @@ export function composePrompt(s: Story, input: string, library: Library, options
     const bytes = Buffer.byteLength(prompt);
     if (bytes <= limit) {
       return { prompt, parts, bytes, truncatedFloors: floors.length - history.length,
-        matchedLore, presetName: preset?.name ?? null, ejsEvaluated: turn.evaluated(), filteredHitCount, paddingApplied: !!padding };
+        matchedLore, presetName: preset?.name ?? null, ejsEvaluated: turn.evaluated(), filteredHitCount, paddingApplied: !!padding,
+        summarySource: summary };
     }
     if (!history.length && matchedLore.length)
       throw Error('本轮设定、命中世界书、输入与角色指令合计超过 256 KiB，请精简设定或停用部分词条。');

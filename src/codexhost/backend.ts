@@ -30,7 +30,7 @@ import { parseRegexImportJson } from '../core/regex-parser.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
 import { initialVariables, templateBooks } from './prompt-template.js';
 import { composePrompt, planningContext, promptFromParts, ensureHostEjsLoaded, hasEjsInStory, macroContext, displayTemplates, renderDisplayText, renderPlayerInput, renderOpening, resolveInitState,
-  isHostEjsLoaded, renderHostEjs, tableTakesOver, VIEW_LIMIT, viewError } from './composer.js';
+  isHostEjsLoaded, renderHostEjs, VIEW_LIMIT, viewError, type SummarySource } from './composer.js';
 import { activateCandidate, byId, candidatesOf, characterVariables, checkSize, floorMessages, floorParts, harnesses, readLibrary, readStories,
   MODEL_OPTION, resources, storeCard, storyDefaults, THREAD_ID, writeJson, writerMetadata,
   IMAGE_DEFAULTS, IMAGE_HARNESSES, normalizeImageSettings, type ImageTarget,
@@ -133,7 +133,7 @@ type Configuration = Revision & AddonConfig & Partial<Pick<Story,
   'authorsNote' | 'authorsNoteEnabled' | 'authorsNoteDepth' | 'authorsNoteRole' | 'authorsNoteInterval' |
   'greetingIndex' | 'ejsEnabled' | 'richDisplayEnabled' | 'imageHosts' |
   'backgroundExecutor' | 'richBridgeEnabled' | 'helperAccess' |
-  'historyFloors' | 'summaryFloors' | 'summaryLength' | 'summaryPrompt' |
+  'historyFloors' | 'summaryFloors' | 'summaryLength' | 'summaryPrompt' | 'presetSummary' |
   'loreRecursion' | 'loreWholeWords' | 'unknownTagMode'>>;
 type Create = { json?: string; png?: string; player?: string; personaId?: string };
 type Import = { json: string; name?: string };
@@ -1418,6 +1418,7 @@ export class Studio {
         throw Error('摘要要求不能超过 4 KiB。');
       next.summaryPrompt = p.summaryPrompt.trim();
     }
+    if (p.presetSummary !== undefined) next.presetSummary = flag(p.presetSummary);
     if (p.loreRecursion !== undefined) next.loreRecursion = flag(p.loreRecursion);
     if (p.loreWholeWords !== undefined) next.loreWholeWords = flag(p.loreWholeWords);
     if (p.unknownTagMode !== undefined) {
@@ -2322,7 +2323,14 @@ export class Studio {
       if (!bridged(s) || !helperAccessOf(s.helperAccess).requestHook) throw Error('本故事没有允许脚本改写请求。');
       Object.assign(composed, promptFromParts(s, chatParts(override, 512 * 1024), budget.byteLimit));
     }
-    return { ...composed, takeover: tableTakesOver(s, memory) };
+    return composed;
+  }
+  // The managed writer's static rule would ask for a second summary beside the table's or the preset's.
+  // A custom role is the user's own text and stays as written.
+  private writerInstructions(writerRole: string, source: SummarySource) {
+    const instructions = readRoleInstructions(writerRole, this.codexhostDir);
+    return writerRole === 'story-writer' && (source === 'table' || source === 'preset')
+      ? instructions.replace('、<memory_summary>本楼摘要</memory_summary>', '') : instructions;
   }
   /** The turn's request as role-tagged parts, before it is sent: what a request hook may rewrite. */
   async helperRequest(p: Dispatch & { regenerate?: boolean }) {
@@ -2384,8 +2392,9 @@ export class Studio {
     this.gemini.sweep(this.activeKeys());
     if (/[\x00-\x1f\x7f-\x9f"$`\\]| (?:helper|handoff)=/.test(helper)) throw Error('Gemini 助手路径含不安全字符。');
     const writerRole = writerSlug(p.writerRole ?? s.writerRole ?? 'story-writer');
-    const { prompt, matchedLore } = await this.composeTurn(s, input, mode === 'regenerate', this.writerBudget(s, p), p.promptParts);
-    const instructions = readRoleInstructions(writerRole, this.codexhostDir);
+    const { prompt, matchedLore, summarySource } = await this.composeTurn(s, input, mode === 'regenerate',
+      this.writerBudget(s, p), p.promptParts);
+    const instructions = this.writerInstructions(writerRole, summarySource);
     const key = randomUUID(), nonce = newNonce();
     const message = geminiMessage({ key, nonce, title: geminiTitle(s.card.name, s.floors.length + (mode === 'regenerate' ? 0 : 1)),
       task: instructions ? instructions + '\n\n' + prompt : prompt });
@@ -2427,12 +2436,9 @@ export class Studio {
     const apiKey = readApiKey(this.dir);
     const writerRole = writerSlug(p.writerRole ?? s.writerRole ?? 'story-writer');
     ensureManagedRoles(this.codexhostDir);
-    const { prompt, matchedLore, takeover } = await this.composeTurn(s, input, mode === 'regenerate',
+    const { prompt, matchedLore, summarySource } = await this.composeTurn(s, input, mode === 'regenerate',
       this.writerBudget(s, p), p.promptParts);
-    let instructions = readRoleInstructions(writerRole, this.codexhostDir);
-    // As for a director's inline writer: the table takes over the summary, so the role does not ask for one.
-    if (takeover && writerRole === 'story-writer')
-      instructions = instructions.replace('、<memory_summary>本楼摘要</memory_summary>', '');
+    const instructions = this.writerInstructions(writerRole, summarySource);
     if (Buffer.byteLength(instructions) + Buffer.byteLength(prompt) > REPLY_LIMIT)
       throw Error('角色指令与本轮任务合计超过 256 KiB，请精简。');
     if (this.get(s) !== s) throw Error('存档已变更，请刷新。');
@@ -2483,13 +2489,11 @@ export class Studio {
       model: p.model ?? fallback?.model ?? (h === 'antigravity' ? DEFAULT_DIRECTOR.model : undefined),
       thinking: p.thinking ?? fallback?.thinking,
     });
-    const { prompt, matchedLore, takeover } = await this.composeTurn(s, input, mode === 'regenerate',
+    const { prompt, matchedLore, summarySource } = await this.composeTurn(s, input, mode === 'regenerate',
       this.writerBudget(s, p), p.promptParts);
-    // Inline the managed writer during takeover so thread delegation cannot append its static summary rule again.
-    const inlineWriter = takeover && writerRole === 'story-writer';
-    let instructions = tier || inlineWriter ? readRoleInstructions(writerRole, this.codexhostDir) : '';
-    if (inlineWriter)
-      instructions = instructions.replace('、<memory_summary>本楼摘要</memory_summary>', '');
+    // Thread delegation would apply the managed role as written, static summary rule included, so inline it.
+    const inlineWriter = (summarySource === 'table' || summarySource === 'preset') && writerRole === 'story-writer';
+    const instructions = tier || inlineWriter ? this.writerInstructions(writerRole, summarySource) : '';
     const task = instructions ? instructions + '\n\n' + prompt : prompt;
     if (Buffer.byteLength(task) > REPLY_LIMIT) throw Error('角色指令与本轮任务合计超过 256 KiB，请精简。');
     const current = await this.directorPreflight(director, run);
@@ -3498,7 +3502,7 @@ function view(s: Story, data: Library, db: ReturnType<typeof addons.readTableDbS
     ...(s.backgroundJob && { backgroundJob: s.backgroundJob }),
     memoryEnabled: s.memoryEnabled, recentFullFloors: s.recentFullFloors,
     historyFloors: s.historyFloors, summaryFloors: s.summaryFloors, summaryLength: s.summaryLength,
-    summaryPrompt: s.summaryPrompt, loreRecursion: s.loreRecursion, loreWholeWords: s.loreWholeWords,
+    summaryPrompt: s.summaryPrompt, presetSummary: s.presetSummary, loreRecursion: s.loreRecursion, loreWholeWords: s.loreWholeWords,
     unknownTagMode: s.unknownTagMode,
     bindings: s.bindings, pending: s.pending ?? null, draft: s.draft ?? null,
     floors, state: s.floors.at(-1)?.state ?? s.initState,

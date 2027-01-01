@@ -197,6 +197,8 @@ export type Story = {
   summaryLength: number;
   /** Extra requirements for the memory summary, added after the built-in contract. */
   summaryPrompt: string;
+  /** Ask for the memory summary only as the selected preset does, instead of the built-in contract. */
+  presetSummary: boolean;
   /** World info: let triggered entries trigger others, and match keys as whole words. */
   loreRecursion: boolean; loreWholeWords: boolean;
   /** Custom tags no regex consumed: folded, shown as written, or removed from the reader. */
@@ -265,7 +267,7 @@ export function normalizeBackgroundTier(raw: unknown): SubagentTier | undefined 
 // The per-story settings that can also be set once for every new story.
 export const STORY_DEFAULT_KEYS = [
   'dispatchMode', 'writerRole', 'memoryEnabled', 'recentFullFloors', 'historyFloors', 'summaryFloors',
-  'summaryLength', 'summaryPrompt', 'loreRecursion', 'loreWholeWords', 'unknownTagMode', 'richDisplayEnabled',
+  'summaryLength', 'summaryPrompt', 'presetSummary', 'loreRecursion', 'loreWholeWords', 'unknownTagMode', 'richDisplayEnabled',
   'ejsEnabled', 'authorsNoteDepth', 'authorsNoteRole', 'authorsNoteInterval',
 ] as const;
 export type StoryDefaultKey = typeof STORY_DEFAULT_KEYS[number];
@@ -282,6 +284,7 @@ const STORY_DEFAULT_CHECKS: Record<StoryDefaultKey, (v: unknown) => boolean> = {
   summaryFloors: v => intIn(v, ...CONTEXT_LIMITS.summaryFloors),
   summaryLength: v => intIn(v, ...CONTEXT_LIMITS.summaryLength),
   summaryPrompt: v => typeof v === 'string' && Buffer.byteLength(v) <= SUMMARY_PROMPT_BYTES,
+  presetSummary: isBool,
   loreRecursion: isBool,
   loreWholeWords: isBool,
   unknownTagMode: v => UNKNOWN_TAG_MODES.includes(v as UnknownTagMode),
@@ -413,7 +416,7 @@ export function storyDefaults() {
     greetingIndex: 0, presetId: null, lorebookIds: [], embeddedLorebookEnabled: true,
     personaId: null, authorsNote: '', authorsNoteEnabled: false, initState: {},
     authorsNoteDepth: null as number | null, authorsNoteRole: 'system' as Role, authorsNoteInterval: 1,
-    historyFloors: 16, summaryFloors: 40, summaryLength: 200, summaryPrompt: '',
+    historyFloors: 16, summaryFloors: 40, summaryLength: 200, summaryPrompt: '', presetSummary: false,
     loreRecursion: true, loreWholeWords: true, unknownTagMode: 'fold' as UnknownTagMode,
   };
 }
@@ -438,6 +441,7 @@ export function readStories(file: string, warnings: string[] = []): Story[] {
     summaryFloors: clampInt(s.summaryFloors, CONTEXT_LIMITS.summaryFloors, 40),
     summaryLength: clampInt(s.summaryLength, CONTEXT_LIMITS.summaryLength, 200),
     summaryPrompt: typeof s.summaryPrompt === 'string' ? s.summaryPrompt : '',
+    presetSummary: s.presetSummary === true,
     loreRecursion: s.loreRecursion !== false, loreWholeWords: s.loreWholeWords !== false,
     unknownTagMode: UNKNOWN_TAG_MODES.includes(s.unknownTagMode) ? s.unknownTagMode : 'fold',
     card: { ...s.card,
